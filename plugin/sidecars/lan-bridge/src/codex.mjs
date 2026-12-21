@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   accessSync, closeSync, constants, lstatSync, openSync, readdirSync, readFileSync,
   readSync, statSync, watch,
@@ -89,8 +90,10 @@ function readLines(path, size, tail, consume) {
   } finally { closeSync(fd); }
 }
 
+const execFileAsync = promisify(execFile);
 const string = (value) => typeof value === 'string' ? value : '';
 const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEnd();
+const internalCollabPromptRe = /^(?:READ-ONLY\s+(?:TECHNICAL|ARCHITECTURE)\s+DISCUSSION|Perform a strict read-only code review|You are collaborating with Antigravity|Read docs\/[A-Z0-9_]+\.md\b)/i;
 
 function extractImages(text) {
   if (!text.includes('![')) return [];
@@ -153,6 +156,7 @@ function ingest(tail, row, offset, mtime, stops) {
     tail.id = 'codex:' + raw;
     tail.sessionId = p.session_id;
     tail.source = p.source;
+    tail.originator = p.originator;
     if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
   } else if (row.type === 'turn_context') {
     if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
@@ -203,6 +207,7 @@ export class Codex {
     this.evictedOffsets = new Map();
     this.summaries = new Map();
     this.transcripts = new Map();
+    this.desktopIds = new Set();
     this.activeRuns = new Map();
     this.children = new Set();
   }
@@ -304,20 +309,26 @@ export class Codex {
     const before = tail.items.length;
     const stops = [];
     readLines(path, st.size, tail, (row, offset) => ingest(tail, row, offset, st.mtime, stops));
-    const { id, sessionId, source, firstUser, lastText } = tail;
+    const { id, sessionId, source, originator, firstUser, lastText } = tail;
     if (!id) return;
     const raw = id.slice(6);
     const title = this.titles.get(raw);
     const prev = this.summaries.get(id);
     if (this.initialScan && tail.state === 'running' && !this.activeRuns.has(id)
         && Date.now() - st.mtimeMs > this.staleRunningMs) tail.state = 'idle';
-    if (source === 'subagent' || title === 'Guardian review' ||
+    const isInternalCollab =
+      originator === 'codex_exec' &&
+      !this.activeRuns.has(id) &&
+      internalCollabPromptRe.test(firstUser ?? '');
+    if (source === 'subagent' || title === 'Guardian review' || isInternalCollab ||
         (sessionId && raw !== sessionId && firstUser === undefined) ||
         (lastText === undefined && !prev)) {
-      if (source === 'subagent' || title === 'Guardian review') tail.items.length = 0;
+      if (source === 'subagent' || title === 'Guardian review' || isInternalCollab) tail.items.length = 0;
       this.forget(id);
       return;
     }
+    const isDesktop = originator === 'Codex Desktop' || source === 'vscode';
+    if (isDesktop) this.desktopIds.add(id);
     // Only new lifecycle records can override a state set by spawn/close.
     const lifecycleChanged = tail.state !== undefined;
     const state = prev?.runState === 'cancelling' && tail.state !== 'idle'
@@ -348,7 +359,7 @@ export class Codex {
     return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
   }
 
-  sendMessage(id, text, model) {
+  async sendMessage(id, text, model) {
     const raw = id.slice(6);
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
     if (model !== undefined && model !== null && model !== '') {
@@ -359,6 +370,25 @@ export class Codex {
     if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
     if (this.activeRuns.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy');
     const cwd = directory(session.projectPath) ? session.projectPath : homedir();
+    // For Codex Desktop sessions without a model override, try official `codex queue --resume`
+    // first so messages integrate directly into the running Codex Desktop thread.
+    if (this.desktopIds.has(id) && !model && this.bin && !this.closed) {
+      try {
+        await execFileAsync(
+          this.bin,
+          ['queue', '--thread', raw, '--message', text, '--resume', '-C', cwd],
+          { cwd, env: { ...process.env, CODEX_HOME: this.dir }, timeout: 15000 }
+        );
+        this.update(id, {
+          runState: 'running',
+          lastMessagePreview: firstLine(text).slice(0, 240),
+          updatedAt: new Date().toISOString(),
+        });
+        return { ok: true, conversationId: id, provider: 'codex', via: 'codex-queue' };
+      } catch {
+        // Fall back to `codex exec resume` if local app-server daemon isn't reachable.
+      }
+    }
     const args = ['exec', 'resume', '--all', '--json', '--skip-git-repo-check', ...(model ? ['-m', model] : []), raw, '-'];
     return this.launch(args, cwd, text, { id });
   }
