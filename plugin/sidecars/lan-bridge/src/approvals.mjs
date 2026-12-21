@@ -232,7 +232,7 @@ export class Approvals {
     const writing = /write|edit|replace|patch|delete|create/i.test(toolName);
     const highRiskCommand = patterns('highRiskPatterns').some(matches);
     const high = highRiskCommand || (writing && outside(path, hook.cwd, roots));
-    if ((override.autoApproveSafe ?? this.rules.autoApproveSafe) && !highRiskCommand) {
+    if ((override.autoApproveSafe ?? this.rules.autoApproveSafe) && !high) {
       return { decision: 'allow', reason: 'Auto-approved non-high-risk action' };
     }
     if (this.mode === 'desk') return { decision: 'ask', reason: 'Desk mode active' };

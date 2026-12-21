@@ -177,6 +177,10 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         rules = nil
         notificationSettings = nil
         inFlightApprovalIds = []
+        quotaUsage = nil
+        workspaces = []
+        mediaCache.removeAll()
+        activeTranscriptIds.removeAll()
         for decision in decisions.values { decision.cancel() }
         decisions = [:]
         lastError = nil
@@ -473,11 +477,42 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return ok
     }
 
+    public var connectionChannelLabel: String {
+        switch connectionState {
+        case let .connected(endpoint):
+            if let remoteHost = activeProfile?.remoteEndpoint?.host, !remoteHost.isEmpty, endpoint.contains(remoteHost) {
+                return "VPS"
+            }
+            if let tsHost = activeProfile?.tailscaleHost, !tsHost.isEmpty, endpoint.contains(tsHost) {
+                return "私网"
+            }
+            return "LAN"
+        case .connecting:
+            return "连接中"
+        case .reconnecting:
+            return "重连中"
+        case .disconnected:
+            return "已断开"
+        }
+    }
+
     public func createConversation(prompt: String, title: String? = nil, provider: AgentProvider? = nil,
                                    cwd: String? = nil, sandbox: String? = nil,
                                    model: String? = nil, target: String? = nil) async -> Bool {
-        guard let bridge = client else { return false }
-        return await perform(bridge, {
+        let result = await createConversationAndReturnId(
+            prompt: prompt, title: title, provider: provider, cwd: cwd, sandbox: sandbox, model: model, target: target
+        )
+        return result.ok
+    }
+
+    public func createConversationAndReturnId(
+        prompt: String, title: String? = nil, provider: AgentProvider? = nil,
+        cwd: String? = nil, sandbox: String? = nil,
+        model: String? = nil, target: String? = nil
+    ) async -> (ok: Bool, conversationId: String?) {
+        guard let bridge = client else { return (false, nil) }
+        var createdId: String?
+        let ok = await perform(bridge, {
             try await bridge.createConversation(
                 prompt: prompt,
                 title: title,
@@ -487,7 +522,13 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 model: model,
                 target: target
             )
-        }) { _ in }
+        }) { id in
+            createdId = id
+        }
+        if ok {
+            await refreshAll()
+        }
+        return (ok, createdId)
     }
 
     public func refreshQuota(force: Bool = false) async {

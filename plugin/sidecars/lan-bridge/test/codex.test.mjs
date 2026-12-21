@@ -139,6 +139,39 @@ test('merged providers, indexed titles, safe typed transcripts, pagination and p
   assert.equal(events.filter((e) => e.type === 'transcript.delta').length, 1);
 });
 
+test('Codex rollout restores local Markdown images for users and assistants', (t) => {
+  const { path, options, events } = fixture(t);
+  const prompt = '看图 ![上传](/project/a.PNG) ![重复](file:///project/a.PNG) ![](/project/b.jpg)';
+  const output = '![结果](file:///project/my%20image.jpeg) ![](/project/c.webp)\n![](/project/d.gif) ![](/project/e.heic)';
+  const ignored = [
+    '![](https://example.org/a.png)', '![](relative.jpg)', '![](/a.pdf)', '[link](/a.png)',
+    '![](file:///bad%ZZ.png)', '![](file://example.org/a.png)', '![](//example.org/a.png)',
+    '![](/project/' + secret + '.png)', 'TOKEN="![](/private/key.png)"',
+  ].join(' ');
+  writeFileSync(path, jsonl(meta(),
+    item('UserMessage', { content: [{ type: 'input_text', text: prompt }] }),
+    item('AgentMessage', { content: [{ type: 'output_text', text: output }] }),
+    item('AgentMessage', { content: [{ type: 'Text', text: ignored }] })));
+  const c = new Conversations(options);
+  c.scan();
+  const items = c.transcript(id);
+  assert.equal(items[0].text, prompt);
+  assert.deepEqual(items[0].images, [
+    { path: '/project/a.PNG', mimeType: 'image/png' },
+    { path: '/project/b.jpg', mimeType: 'image/jpeg' },
+  ]);
+  assert.equal(items[1].text, output);
+  assert.deepEqual(items[1].images, [
+    { path: '/project/my image.jpeg', mimeType: 'image/jpeg' },
+    { path: '/project/c.webp', mimeType: 'image/webp' },
+    { path: '/project/d.gif', mimeType: 'image/gif' },
+    { path: '/project/e.heic', mimeType: 'image/heic' },
+  ]);
+  assert.ok(!Object.hasOwn(items[2], 'images'));
+  assert.doesNotMatch(JSON.stringify(events), /sk-abc|private\/key/);
+  assert.deepEqual(events.find((e) => e.type === 'transcript.delta').data.items, items);
+});
+
 test('filters private and empty rollouts before publishing any events, re-evaluates on append', (t) => {
   const { options, file, index, events } = fixture(t);
   writeFileSync(index, jsonl({ id: 'guardian', thread_name: 'Guardian review' }));

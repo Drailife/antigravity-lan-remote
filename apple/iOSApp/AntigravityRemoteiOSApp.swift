@@ -69,17 +69,17 @@ struct RootTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            ApprovalsView(store: store)
-                .tabItem {
-                    Label("审批", systemImage: "checkmark.shield")
-                }
-                .badge(store.pendingApprovals.count + store.pendingQuestions.count)
-                .tag(0)
-
-            ConversationsView(store: store)
+            ConversationsView(store: store, selectedTab: $selectedTab)
                 .tabItem {
                     Label("会话", systemImage: "bubble.left.and.bubble.right")
                 }
+                .tag(0)
+
+            ApprovalsView(store: store)
+                .tabItem {
+                    Label("待处理", systemImage: "checkmark.shield")
+                }
+                .badge(store.pendingApprovals.count + store.pendingQuestions.count)
                 .tag(1)
 
             SettingsView(store: store, discovery: discovery, watchBridge: watchBridge)

@@ -643,6 +643,115 @@ private struct ImageShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+func cleanMessageForCopy(_ source: String) -> String {
+    source
+        .replacingOccurrences(
+            of: #"\[用户从手机上传了\s*\d+\s*张图片[^\]]*\]"#,
+            with: "",
+            options: [.regularExpression]
+        )
+        .replacingOccurrences(
+            of: #"!\[[^\]]*\]\((?:file://)?/[^)\s]+\.(?:png|jpe?g|webp|gif|heic)\)"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+// MARK: - Compact Single-Line Quota Bar & Detail Sheet
+
+struct CompactQuotaBar: View {
+    let usage: QuotaUsage?
+    let isLoading: Bool
+    let onTap: () -> Void
+
+    private var geminiBuckets: (fiveH: QuotaBucket?, weekly: QuotaBucket?) {
+        guard let group = usage?.groups.first(where: { $0.name.lowercased().contains("gemini") }) ?? usage?.groups.first else {
+            return (nil, nil)
+        }
+        return (
+            group.buckets.first(where: { $0.window == "5h" }),
+            group.buckets.first(where: { $0.window == "weekly" })
+        )
+    }
+
+    private var lowestPercent: Int? {
+        usage?.groups.flatMap(\.buckets).map(\.remainingPercent).min()
+    }
+
+    private var isLow: Bool {
+        (lowestPercent ?? 100) < 20
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Image(systemName: isLow ? "exclamationmark.triangle.fill" : "gauge.with.dots.needle.67percent")
+                    .font(.caption.bold())
+                    .foregroundStyle(isLow ? .orange : .indigo)
+
+                Text("AGY 额度")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                if isLoading && usage == nil {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("同步中…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if let fiveH = geminiBuckets.fiveH, let weekly = geminiBuckets.weekly {
+                    HStack(spacing: 6) {
+                        quotaChip(label: "5h", percent: fiveH.remainingPercent)
+                        quotaChip(label: "周", percent: weekly.remainingPercent)
+                    }
+                } else if let err = usage?.error, !err.isEmpty {
+                    Text("暂不可用")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("点击查看")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                (isLow ? Color.orange.opacity(0.1) : Color(.secondarySystemGroupedBackground)),
+                in: RoundedRectangle(cornerRadius: 12)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke((isLow ? Color.orange.opacity(0.35) : Color.primary.opacity(0.06)), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func quotaChip(label: String, percent: Int) -> some View {
+        let tint: Color = percent >= 50 ? .green : (percent >= 20 ? .orange : .red)
+        return HStack(spacing: 3) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Text("\(percent)%")
+                .fontWeight(.semibold)
+                .monospacedDigit()
+                .foregroundStyle(tint)
+        }
+        .font(.caption2)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(tint.opacity(0.12), in: Capsule())
+    }
+}
+
 // MARK: - Quota Banner & Detail Sheet
 
 struct QuotaBannerCard: View {

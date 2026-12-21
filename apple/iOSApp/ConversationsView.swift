@@ -70,27 +70,63 @@ private func compactRelativeTime(_ date: Date) -> String {
     return formatter.string(from: date)
 }
 
+private func decodeIdSet(_ raw: String) -> Set<String> {
+    Set(raw.split(separator: "\n").map(String.init).filter { !$0.isEmpty })
+}
+
+private func encodeIdSet(_ set: Set<String>) -> String {
+    set.sorted().joined(separator: "\n")
+}
+
 struct ConversationsView: View {
     @Bindable var store: ApprovalStore
+    @Binding var selectedTab: Int
+
     @State private var filter: ProviderFilter = .all
-    @State private var groupByFolder = true
-    @State private var collapsedFolders: Set<String> = []
+    @State private var searchText = ""
+    @AppStorage("groupByFolder") private var groupByFolder = true
+    @AppStorage("pinnedConversationIds") private var pinnedIdsRaw = ""
+    @AppStorage("collapsedFolderIds") private var collapsedFoldersRaw = ""
     @State private var showNewConversationSheet = false
     @State private var showQuotaSheet = false
+    @State private var navigatedConversation: ConversationSummary?
+
+    private var pinnedIds: Set<String> { decodeIdSet(pinnedIdsRaw) }
+    private var collapsedFolders: Set<String> { decodeIdSet(collapsedFoldersRaw) }
+
+    private var pendingActionCount: Int {
+        store.pendingApprovals.count + store.pendingQuestions.count
+    }
 
     private var filteredConversations: [ConversationSummary] {
-        store.conversations.filter { conv in
-            switch filter {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return store.conversations.filter { conv in
+            let matchesProvider: Bool = switch filter {
             case .all: true
             case .antigravity: conv.effectiveProvider == .antigravity
             case .codex: conv.effectiveProvider == .codex
             }
+            guard matchesProvider else { return false }
+            guard !q.isEmpty else { return true }
+            if conv.title.lowercased().contains(q) { return true }
+            if (conv.lastMessagePreview ?? "").lowercased().contains(q) { return true }
+            if (conv.projectPath ?? "").lowercased().contains(q) { return true }
+            let providerName = conv.effectiveProvider == .codex ? "codex" : "antigravity"
+            return providerName.contains(q)
         }
+    }
+
+    private var pinnedConversations: [ConversationSummary] {
+        filteredConversations.filter { pinnedIds.contains($0.id) }
+    }
+
+    private var unpinnedConversations: [ConversationSummary] {
+        filteredConversations.filter { !pinnedIds.contains($0.id) }
     }
 
     private var folderGroups: [FolderGroup] {
         var buckets: [String: [ConversationSummary]] = [:]
-        for conv in filteredConversations {
+        for conv in unpinnedConversations {
             let trimmed = conv.projectPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let key = trimmed.isEmpty ? "__ungrouped__" : trimmed
             buckets[key, default: []].append(conv)
@@ -114,76 +150,126 @@ struct ConversationsView: View {
     var body: some View {
         NavigationStack {
             List {
-                if store.activeProfile != nil {
-                    Section {
-                        QuotaBannerCard(
-                            usage: store.quotaUsage,
-                            isLoading: store.isLoadingQuota,
-                            onTap: {
-                                showQuotaSheet = true
-                                if store.quotaUsage == nil {
-                                    Task { await store.refreshQuota() }
-                                }
-                            },
-                            onRefresh: {
-                                Task { await store.refreshQuota(force: true) }
-                            }
-                        )
-                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                        .listRowBackground(Color.clear)
-                    }
-                }
-
+                // Global Status + Pending Shortcut + Compact Quota
                 Section {
-                    Picker("AI 过滤", selection: $filter) {
-                        ForEach(ProviderFilter.allCases) { option in
-                            Text(option.label).tag(option)
+                    VStack(spacing: 8) {
+                        GlobalConnectionStrip(store: store) {
+                            selectedTab = 2
                         }
+
+                        if pendingActionCount > 0 {
+                            Button {
+                                selectedTab = 1
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.shield.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.orange)
+                                    Text("\(pendingActionCount) 项操作等待你的确认")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("去处理")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.orange)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.orange)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(.orange.opacity(0.35), lineWidth: 0.75)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if store.activeProfile != nil && filter != .codex {
+                            CompactQuotaBar(
+                                usage: store.quotaUsage,
+                                isLoading: store.isLoadingQuota,
+                                onTap: {
+                                    showQuotaSheet = true
+                                    if store.quotaUsage == nil {
+                                        Task { await store.refreshQuota() }
+                                    }
+                                }
+                            )
+                        }
+
+                        Picker("AI 过滤", selection: $filter) {
+                            ForEach(ProviderFilter.allCases) { option in
+                                Text(option.label).tag(option)
+                            }
+                        }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     .listRowBackground(Color.clear)
                 }
 
                 if filteredConversations.isEmpty {
                     ContentUnavailableView(
-                        filter == .codex ? "暂无 Codex 会话" : "暂无活跃会话",
-                        systemImage: "bubble.left.and.bubble.right",
-                        description: Text("连接 Mac 后会自动同步 Antigravity 与 Codex 会话，或点击右上角 + 发起新任务。")
+                        searchText.isEmpty ? (filter == .codex ? "暂无 Codex 会话" : "暂无活跃会话") : "没有匹配的会话",
+                        systemImage: searchText.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass",
+                        description: Text(searchText.isEmpty
+                                          ? "连接 Mac 后会自动同步 Antigravity 与 Codex 会话，或点击右上角 + 发起新任务。"
+                                          : "换个关键词试试，或清空搜索条件。")
                     )
-                } else if groupByFolder {
-                    ForEach(folderGroups) { group in
+                } else {
+                    if !pinnedConversations.isEmpty {
                         Section {
-                            if !collapsedFolders.contains(group.id) {
-                                ForEach(group.conversations) { conv in
-                                    NavigationLink {
-                                        ConversationDetailView(store: store, conversation: conv)
-                                    } label: {
-                                        ConversationRowView(conversation: conv, showFolder: false)
-                                    }
-                                }
+                            ForEach(pinnedConversations) { conv in
+                                conversationLinkRow(conv, showFolder: true, isPinned: true)
                             }
                         } header: {
-                            FolderSectionHeader(
-                                group: group,
-                                isCollapsed: collapsedFolders.contains(group.id)
-                            ) {
-                                toggleFolder(group.id)
+                            HStack(spacing: 5) {
+                                Image(systemName: "pin.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.indigo)
+                                Text("已置顶")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.primary)
+                                    .textCase(nil)
                             }
                         }
                     }
-                } else {
-                    ForEach(filteredConversations) { conv in
-                        NavigationLink {
-                            ConversationDetailView(store: store, conversation: conv)
-                        } label: {
-                            ConversationRowView(conversation: conv, showFolder: true)
+
+                    if groupByFolder {
+                        ForEach(folderGroups) { group in
+                            Section {
+                                if !collapsedFolders.contains(group.id) {
+                                    ForEach(group.conversations) { conv in
+                                        conversationLinkRow(conv, showFolder: false, isPinned: false)
+                                    }
+                                }
+                            } header: {
+                                FolderSectionHeader(
+                                    group: group,
+                                    isCollapsed: collapsedFolders.contains(group.id)
+                                ) {
+                                    toggleFolder(group.id)
+                                }
+                            }
+                        }
+                    } else {
+                        Section(pinnedConversations.isEmpty ? "" : "最近会话") {
+                            ForEach(unpinnedConversations) { conv in
+                                conversationLinkRow(conv, showFolder: true, isPinned: false)
+                            }
                         }
                     }
                 }
             }
             .listStyle(.insetGrouped)
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索会话、项目或消息")
             .navigationTitle("会话")
+            .navigationDestination(item: $navigatedConversation) { conv in
+                ConversationDetailView(store: store, conversation: conv)
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -207,20 +293,24 @@ struct ConversationsView: View {
             }
             .task(id: store.connectionState) {
                 if case .connected = store.connectionState {
-                    await store.refreshQuota()
-                    await store.refreshModelsAndWorkspaces()
+                    async let quotaTask: Void = store.refreshQuota()
+                    async let metaTask: Void = store.refreshModelsAndWorkspaces()
+                    _ = await (quotaTask, metaTask)
                 }
             }
             .refreshable {
                 await store.refreshAll()
-                await store.refreshQuota(force: true)
-                await store.refreshModelsAndWorkspaces(force: true)
+                async let quotaTask: Void = store.refreshQuota(force: true)
+                async let metaTask: Void = store.refreshModelsAndWorkspaces(force: true)
+                _ = await (quotaTask, metaTask)
             }
             .sheet(isPresented: $showNewConversationSheet) {
                 NewConversationSheet(
                     store: store,
                     defaultMode: filter == .codex ? .codex : .antigravityDesktop
-                )
+                ) { created in
+                    navigatedConversation = created
+                }
             }
             .sheet(isPresented: $showQuotaSheet) {
                 QuotaDetailSheet(
@@ -235,14 +325,83 @@ struct ConversationsView: View {
         }
     }
 
-    private func toggleFolder(_ id: String) {
-        withAnimation(.snappy(duration: 0.2)) {
-            if collapsedFolders.contains(id) {
-                collapsedFolders.remove(id)
-            } else {
-                collapsedFolders.insert(id)
+    @ViewBuilder
+    private func conversationLinkRow(_ conv: ConversationSummary, showFolder: Bool, isPinned: Bool) -> some View {
+        NavigationLink {
+            ConversationDetailView(store: store, conversation: conv)
+        } label: {
+            ConversationRowView(conversation: conv, showFolder: showFolder)
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                togglePin(conv.id)
+            } label: {
+                Label(isPinned ? "取消置顶" : "置顶", systemImage: isPinned ? "pin.slash" : "pin.fill")
+            }
+            .tint(.indigo)
+        }
+        .contextMenu {
+            Button {
+                togglePin(conv.id)
+            } label: {
+                Label(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin")
             }
         }
+    }
+
+    private func togglePin(_ id: String) {
+        var set = pinnedIds
+        if set.contains(id) { set.remove(id) } else { set.insert(id) }
+        pinnedIdsRaw = encodeIdSet(set)
+    }
+
+    private func toggleFolder(_ id: String) {
+        withAnimation(.snappy(duration: 0.2)) {
+            var set = collapsedFolders
+            if set.contains(id) { set.remove(id) } else { set.insert(id) }
+            collapsedFoldersRaw = encodeIdSet(set)
+        }
+    }
+}
+
+private struct GlobalConnectionStrip: View {
+    @Bindable var store: ApprovalStore
+    let onTap: () -> Void
+
+    private var dotColor: Color {
+        switch store.connectionState {
+        case .connected: .green
+        case .connecting, .reconnecting: .orange
+        case .disconnected: .red
+        }
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+                Text(store.hostName.isEmpty ? "未配对 Mac" : store.hostName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("· \(store.connectionChannelLabel)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if store.rules?.autoApproveSafe == true {
+                    Text("自动审批")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.indigo.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.indigo)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -251,6 +410,7 @@ struct ConversationsView: View {
 private struct NewConversationSheet: View {
     @Bindable var store: ApprovalStore
     let defaultMode: NewSessionMode
+    let onCreated: (ConversationSummary) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var mode: NewSessionMode = .antigravityDesktop
@@ -444,7 +604,7 @@ private struct NewConversationSheet: View {
         isCreating = true
         createError = nil
         Task {
-            let ok = await store.createConversation(
+            let result = await store.createConversationAndReturnId(
                 prompt: trimmedPrompt,
                 title: trimmedTitle.isEmpty ? nil : trimmedTitle,
                 provider: mode.provider,
@@ -454,8 +614,27 @@ private struct NewConversationSheet: View {
                 target: mode.target
             )
             isCreating = false
-            if ok {
+            if result.ok {
+                let targetConv: ConversationSummary?
+                if let newId = result.conversationId {
+                    targetConv = store.conversations.first(where: { $0.id == newId })
+                        ?? ConversationSummary(
+                            id: newId,
+                            title: trimmedTitle.isEmpty ? String(trimmedPrompt.prefix(40)) : trimmedTitle,
+                            projectPath: trimmedCwd.isEmpty ? nil : trimmedCwd,
+                            runState: .running,
+                            pendingApprovalCount: 0,
+                            lastMessagePreview: trimmedPrompt,
+                            updatedAt: Date(),
+                            provider: mode.provider
+                        )
+                } else {
+                    targetConv = nil
+                }
                 dismiss()
+                if let targetConv {
+                    onCreated(targetConv)
+                }
             } else {
                 createError = store.lastError ?? "发起任务失败，请检查 Mac 端连接。"
             }
@@ -545,9 +724,14 @@ private struct FolderSectionHeader: View {
                     .background(Color.secondary.opacity(0.14), in: Capsule())
                     .foregroundStyle(.secondary)
                 if group.hasRunning {
-                    Circle()
-                        .fill(.blue)
-                        .frame(width: 6, height: 6)
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(.blue)
+                            .frame(width: 5, height: 5)
+                        Text("运行中")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.blue)
+                    }
                 }
                 if group.pendingApprovalCount > 0 {
                     Text("\(group.pendingApprovalCount) 待审")
@@ -592,9 +776,26 @@ struct ConversationRowView: View {
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer()
-                    Text(compactRelativeTime(conversation.updatedAt))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    if conversation.runState == .running {
+                        HStack(spacing: 3) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("运行中")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.blue)
+                        }
+                    } else if conversation.pendingApprovalCount > 0 {
+                        Text("\(conversation.pendingApprovalCount) 待审")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(.orange.opacity(0.2), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text(compactRelativeTime(conversation.updatedAt))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
 
                 if let preview = conversation.lastMessagePreview, !preview.isEmpty {
@@ -604,35 +805,15 @@ struct ConversationRowView: View {
                         .lineLimit(2)
                 }
 
-                HStack(spacing: 6) {
-                    Text(conversation.effectiveProvider == .codex ? "Codex" : "Antigravity")
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(providerTint.opacity(0.14), in: Capsule())
-                        .foregroundStyle(providerTint)
-
-                    if showFolder, let project = conversation.projectPath, !project.isEmpty {
-                        Label(URL(fileURLWithPath: project).lastPathComponent, systemImage: "folder")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    if conversation.pendingApprovalCount > 0 {
-                        Text("\(conversation.pendingApprovalCount) 待审")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(.orange.opacity(0.2), in: Capsule())
-                            .foregroundStyle(.orange)
-                    }
+                if showFolder, let project = conversation.projectPath, !project.isEmpty {
+                    Label(URL(fileURLWithPath: project).lastPathComponent, systemImage: "folder")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
     }
 
     private var providerTint: Color {
@@ -644,7 +825,7 @@ struct ConversationRowView: View {
         case .running: .blue
         case .waitingApproval: .orange
         case .cancelling: .red
-        case .idle: .gray.opacity(0.6)
+        case .idle: .gray.opacity(0.5)
         }
     }
 }
@@ -656,6 +837,20 @@ private struct PendingUploadImage: Identifiable {
     let uiImage: UIImage
     let jpegData: Data
 }
+
+private struct QuickPromptChip: Identifiable {
+    let id: String
+    let label: String
+    let icon: String
+    let prompt: String
+}
+
+private let defaultQuickPrompts: [QuickPromptChip] = [
+    QuickPromptChip(id: "continue", label: "继续", icon: "play.fill", prompt: "继续完成当前任务。"),
+    QuickPromptChip(id: "summary", label: "总结进度", icon: "list.bullet.clipboard", prompt: "简要总结已完成内容、当前进度和下一步计划。"),
+    QuickPromptChip(id: "screenshot", label: "截屏看看", icon: "camera.viewfinder", prompt: "请截取当前 Mac 屏幕画面并展示给我查看。"),
+    QuickPromptChip(id: "test", label: "跑测试", icon: "checkmark.circle", prompt: "请运行当前项目相关测试并汇报结果。"),
+]
 
 private func compressImageForUpload(_ rawData: Data, maxDimension: CGFloat = 1800) -> PendingUploadImage? {
     guard let image = UIImage(data: rawData) else { return nil }
@@ -687,6 +882,10 @@ struct ConversationDetailView: View {
     @State private var isSending = false
     @State private var actionError: String?
     @State private var scrollToBottomTrigger = 0
+
+    private var liveConversation: ConversationSummary {
+        store.conversations.first(where: { $0.id == conversation.id }) ?? conversation
+    }
 
     private var modelOptions: [ModelOption] {
         conversation.effectiveProvider == .codex
@@ -726,11 +925,47 @@ struct ConversationDetailView: View {
             ConversationTranscriptListView(
                 store: store,
                 conversationId: conversation.id,
+                isRunning: liveConversation.runState == .running,
+                provider: conversation.effectiveProvider,
                 scrollToBottomTrigger: scrollToBottomTrigger
-            )
+            ) { quotedText in
+                let prefix = quotedText
+                    .split(separator: "\n")
+                    .prefix(3)
+                    .map { "> \($0)" }
+                    .joined(separator: "\n")
+                draft = draft.isEmpty ? "\(prefix)\n\n" : "\(draft)\n\(prefix)\n"
+            }
 
-            // Modern Composer with Model Selector Pill
+            // Modern Composer with Quick Commands, Photo Picker & Model Selector
             VStack(spacing: 6) {
+                if draft.isEmpty && pendingImages.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(defaultQuickPrompts) { chip in
+                                Button {
+                                    draft = chip.prompt
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: chip.icon)
+                                            .font(.system(size: 10))
+                                        Text(chip.label)
+                                            .font(.caption2.weight(.medium))
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                                    .foregroundStyle(.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 7)
+                    }
+                }
+
                 HStack(spacing: 8) {
                     Menu {
                         Button {
@@ -779,9 +1014,13 @@ struct ConversationDetailView: View {
                     }
 
                     Spacer()
+
+                    Text(store.connectionChannelLabel)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, 8)
+                .padding(.top, draft.isEmpty && pendingImages.isEmpty ? 2 : 8)
 
                 if !pendingImages.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -821,9 +1060,9 @@ struct ConversationDetailView: View {
                         matching: .images
                     ) {
                         Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 20))
+                            .font(.system(size: 19))
                             .foregroundStyle(.indigo)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 36, height: 36)
                             .background(Color.indigo.opacity(0.1), in: Circle())
                     }
                     .disabled(isSending || pendingImages.count >= 4)
@@ -942,31 +1181,38 @@ private struct ConversationRunningBanner: View {
     }
 
     var body: some View {
-        if live.effectiveProvider == .codex && (live.runState == .running || live.runState == .cancelling) {
+        if live.runState == .running || live.runState == .cancelling {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text(live.runState == .cancelling ? "正在停止 Codex 任务…" : "Codex 正在 Mac 上执行…")
+                Text(bannerText)
                     .font(.caption.bold())
                 Spacer()
-                Button(isCancelling ? "停止中…" : "停止", role: .destructive) {
-                    isCancelling = true
-                    actionError = nil
-                    Task {
-                        let ok = await store.cancelConversation(id: live.id)
-                        isCancelling = false
-                        if !ok { actionError = store.lastError }
+                if live.effectiveProvider == .codex {
+                    Button(isCancelling ? "停止中…" : "停止", role: .destructive) {
+                        isCancelling = true
+                        actionError = nil
+                        Task {
+                            let ok = await store.cancelConversation(id: live.id)
+                            isCancelling = false
+                            if !ok { actionError = store.lastError }
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .disabled(isCancelling || live.runState == .cancelling)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.small)
-                .disabled(isCancelling || live.runState == .cancelling)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.mint.opacity(0.14))
+            .padding(.vertical, 7)
+            .background((live.effectiveProvider == .codex ? Color.mint : Color.indigo).opacity(0.14))
         }
+    }
+
+    private var bannerText: String {
+        if live.runState == .cancelling { return "正在停止任务…" }
+        return live.effectiveProvider == .codex ? "Codex 正在 Mac 上执行…" : "Antigravity 正在思考与执行…"
     }
 }
 
@@ -985,7 +1231,7 @@ private struct ConversationApprovalBanner: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Button("Approve") {
+                Button("允许") {
                     Task {
                         _ = await store.decide(approvalId: topApproval.id, decision: .allow, reason: "Approved in conversation view")
                     }
@@ -994,7 +1240,7 @@ private struct ConversationApprovalBanner: View {
                 .tint(.green)
                 .controlSize(.small)
 
-                Button("Deny", role: .destructive) {
+                Button("拒绝", role: .destructive) {
                     Task {
                         _ = await store.decide(approvalId: topApproval.id, decision: .deny, reason: "Denied in conversation view")
                     }
@@ -1009,10 +1255,53 @@ private struct ConversationApprovalBanner: View {
     }
 }
 
+// MARK: - Grouped Transcript List (Tool Call Aggregation)
+
+private enum TranscriptDisplayEntry: Identifiable, Equatable {
+    case single(TranscriptItem)
+    case toolGroup(id: String, items: [TranscriptItem])
+
+    var id: String {
+        switch self {
+        case let .single(item): item.id
+        case let .toolGroup(id, _): id
+        }
+    }
+}
+
+private func groupTranscriptItems(_ items: ArraySlice<TranscriptItem>) -> [TranscriptDisplayEntry] {
+    var result: [TranscriptDisplayEntry] = []
+    var toolBuffer: [TranscriptItem] = []
+
+    func flushTools() {
+        guard !toolBuffer.isEmpty else { return }
+        if toolBuffer.count == 1, let only = toolBuffer.first {
+            result.append(.single(only))
+        } else if let first = toolBuffer.first {
+            result.append(.toolGroup(id: "tg_\(first.id)_\(toolBuffer.count)", items: toolBuffer))
+        }
+        toolBuffer.removeAll(keepingCapacity: true)
+    }
+
+    for item in items {
+        if item.kind == .toolCall || item.kind == .toolResult || item.kind == .status {
+            toolBuffer.append(item)
+        } else {
+            flushTools()
+            result.append(.single(item))
+        }
+    }
+    flushTools()
+    return result
+}
+
 private struct ConversationTranscriptListView: View {
     @Bindable var store: ApprovalStore
     let conversationId: String
+    let isRunning: Bool
+    let provider: AgentProvider
     let scrollToBottomTrigger: Int
+    let onQuote: (String) -> Void
 
     @State private var visibleCount = 40
     @State private var isAtBottom = true
@@ -1024,10 +1313,10 @@ private struct ConversationTranscriptListView: View {
         store.transcriptsByConversation[conversationId] ?? []
     }
 
-    private var visibleItems: ArraySlice<TranscriptItem> {
+    private var groupedEntries: [TranscriptDisplayEntry] {
         let count = allItems.count
         let start = max(0, count - visibleCount)
-        return allItems[start...]
+        return groupTranscriptItems(allItems[start...])
     }
 
     private var hiddenOlderCount: Int {
@@ -1038,7 +1327,7 @@ private struct ConversationTranscriptListView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
                         if hiddenOlderCount > 0 {
                             HStack {
                                 Spacer()
@@ -1058,10 +1347,29 @@ private struct ConversationTranscriptListView: View {
                             .padding(.bottom, 4)
                         }
 
-                        ForEach(visibleItems) { item in
-                            TranscriptItemRow(item: item, store: store)
-                                .equatable()
-                                .id(item.id)
+                        ForEach(groupedEntries) { entry in
+                            switch entry {
+                            case let .single(item):
+                                TranscriptItemRow(item: item, store: store, onQuote: onQuote)
+                                    .equatable()
+                                    .id(entry.id)
+                            case let .toolGroup(_, items):
+                                ToolActivityGroupRow(items: items)
+                                    .id(entry.id)
+                            }
+                        }
+
+                        if isRunning {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(provider == .codex ? "Codex 正在执行中…" : "Antigravity 正在思考中…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                         }
 
                         Color.clear
@@ -1086,13 +1394,13 @@ private struct ConversationTranscriptListView: View {
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                     unreadCount = 0
                 }
-                .onChange(of: allItems.last?.id) { oldId, newId in
-                    guard newId != nil, oldId != newId else { return }
-                    if isAtBottom || oldId == nil {
+                .onChange(of: allItems.count) { oldCount, newCount in
+                    guard newCount > oldCount else { return }
+                    if isAtBottom || oldCount == 0 {
                         proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                         unreadCount = 0
                     } else {
-                        unreadCount += 1
+                        unreadCount += (newCount - oldCount)
                     }
                 }
 
@@ -1123,9 +1431,76 @@ private struct ConversationTranscriptListView: View {
     }
 }
 
+private struct ToolActivityGroupRow: View {
+    let items: [TranscriptItem]
+    @State private var isExpanded = false
+
+    private var summaryText: String {
+        let lastText = items.last?.text ?? ""
+        if lastText.isEmpty {
+            return "\(items.count) 条工具记录"
+        }
+        return "\(items.count) 条工具记录 · \(lastText)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "wrench.and.screwdriver")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.indigo)
+                    Text(summaryText)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(.secondarySystemGroupedBackground).opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(items) { item in
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.indigo.opacity(0.8))
+                            Text(item.text)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color(.secondarySystemGroupedBackground).opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(.trailing, 24)
+    }
+}
+
 struct TranscriptItemRow: View, @MainActor Equatable {
     let item: TranscriptItem
     let store: ApprovalStore
+    let onQuote: (String) -> Void
     @State private var isExpanded = false
 
     static func == (lhs: TranscriptItemRow, rhs: TranscriptItemRow) -> Bool {
@@ -1184,6 +1559,13 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(Color.red.opacity(0.25), lineWidth: 0.75)
                 )
+                .contextMenu {
+                    Button {
+                        UIPasteboard.general.string = item.text
+                    } label: {
+                        Label("复制错误信息", systemImage: "doc.on.doc")
+                    }
+                }
                 Spacer(minLength: 32)
             }
 
@@ -1221,6 +1603,9 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                         in: RoundedRectangle(cornerRadius: 16)
                     )
                     .shadow(color: Color.indigo.opacity(0.16), radius: 4, y: 2)
+                    .contextMenu {
+                        messageContextMenu
+                    }
                 }
             } else {
                 HStack {
@@ -1251,8 +1636,28 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                             .stroke(Color.primary.opacity(0.06), lineWidth: 0.75)
                     )
                     .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
+                    .contextMenu {
+                        messageContextMenu
+                    }
                     Spacer(minLength: 24)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var messageContextMenu: some View {
+        let cleanFull = cleanMessageForCopy(item.text)
+        if !cleanFull.isEmpty {
+            Button {
+                UIPasteboard.general.string = cleanFull
+            } label: {
+                Label("复制全文", systemImage: "doc.on.doc")
+            }
+            Button {
+                onQuote(cleanFull)
+            } label: {
+                Label("引用到输入框", systemImage: "quote.bubble")
             }
         }
     }

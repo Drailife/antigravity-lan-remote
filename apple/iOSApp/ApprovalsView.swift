@@ -105,7 +105,7 @@ struct ApprovalsView: View {
                     }
                 }
             }
-            .navigationTitle("审批")
+            .navigationTitle("待处理")
             .refreshable {
                 await store.refreshAll()
             }
@@ -192,9 +192,9 @@ struct ApprovalsView: View {
     private var connectionDescription: String {
         switch store.connectionState {
         case let .connected(endpoint):
-            return "已直连 \(endpoint)"
+            return "\(store.connectionChannelLabel) 已连接 · \(endpoint)"
         case .connecting:
-            return "正在连接局域网 Bridge…"
+            return "正在连接 Mac Bridge…"
         case let .reconnecting(attempt):
             return "重连中（第 \(attempt) 次）…"
         case .disconnected:

@@ -129,7 +129,7 @@ public enum AgentProvider: String, Codable, Sendable, Equatable, Hashable, CaseI
     case codex
 }
 
-public struct ConversationSummary: Codable, Sendable, Equatable, Identifiable {
+public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var id: String
     public var provider: AgentProvider?
     public var effectiveProvider: AgentProvider { provider ?? .antigravity }

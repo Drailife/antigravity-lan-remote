@@ -6,6 +6,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { BridgeError, invalid } from './auth.mjs';
 import { redact } from './approvals.mjs';
 
@@ -91,6 +92,24 @@ function readLines(path, size, tail, consume) {
 const string = (value) => typeof value === 'string' ? value : '';
 const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEnd();
 
+function extractImages(text) {
+  if (!text.includes('![')) return [];
+  const images = [];
+  const seen = new Set();
+  for (const [, uri] of text.matchAll(/!\[[^\[\]\r\n]*\]\(([^)\r\n]+)\)/g)) {
+    let path = uri.trim();
+    if (path.startsWith('file://')) {
+      try { path = fileURLToPath(path); } catch { continue; }
+    }
+    if (!path.startsWith('/') || path.startsWith('//') || seen.has(path)) continue;
+    const ext = /\.(png|jpe?g|webp|gif|heic)$/i.exec(path)?.[1].toLowerCase();
+    if (!ext || path.includes('[REDACTED]') || redact(path) !== path) continue;
+    seen.add(path);
+    images.push({ path, mimeType: 'image/' + (ext === 'jpg' ? 'jpeg' : ext) });
+  }
+  return images;
+}
+
 function transcriptItem(item, conversationId, offset, timestamp) {
   if (!item) return;
   const base = {
@@ -102,9 +121,12 @@ function transcriptItem(item, conversationId, offset, timestamp) {
       const user = item.type === 'UserMessage';
       const types = user ? ['text', 'input_text'] : ['Text', 'text', 'output_text'];
       const content = Array.isArray(item.content) ? item.content : [];
-      const text = content.filter((v) => types.includes(v?.type) && typeof v.text === 'string')
+      const rawText = content.filter((v) => types.includes(v?.type) && typeof v.text === 'string')
         .map((v) => v.text).join('\n');
-      return { ...base, role: user ? 'user' : 'assistant', kind: 'text', text: redact(text) };
+      const text = redact(rawText);
+      const images = extractImages(text);
+      return { ...base, role: user ? 'user' : 'assistant', kind: 'text', text,
+        ...(images.length ? { images } : {}) };
     }
     case 'CommandExecution': {
       const command = item.parsed_cmd?.[0]?.cmd || item.command;

@@ -96,33 +96,35 @@ struct SettingsView: View {
                     .disabled(store.activeProfile == nil)
                 }
 
-                Section("Apple Watch 同步") {
-                    HStack {
-                        Text("配对状态")
-                        Spacer()
-                        Text(watchBridge.isPaired ? (watchBridge.isWatchAppInstalled ? "已安装 Watch App" : "未安装 Watch App") : "未配对 Apple Watch")
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Text("即时可达")
-                        Spacer()
-                        Text(watchBridge.isReachable ? "在线" : "后台/未直连")
-                            .foregroundStyle(.secondary)
-                    }
-                    if let lastSync = watchBridge.lastSyncAt {
+                if watchBridge.isPaired {
+                    Section("Apple Watch 同步") {
                         HStack {
-                            Text("最近同步")
+                            Text("配对状态")
                             Spacer()
-                            Text(lastSync, style: .relative)
+                            Text(watchBridge.isWatchAppInstalled ? "已安装 Watch App" : "未安装 Watch App")
                                 .foregroundStyle(.secondary)
                         }
-                    }
-                    Button("重新同步凭证到手表") {
-                        if let active = store.activeProfile {
-                            watchBridge.syncProfile(active)
+                        HStack {
+                            Text("即时可达")
+                            Spacer()
+                            Text(watchBridge.isReachable ? "在线" : "后台/未直连")
+                                .foregroundStyle(.secondary)
                         }
+                        if let lastSync = watchBridge.lastSyncAt {
+                            HStack {
+                                Text("最近同步")
+                                Spacer()
+                                Text(lastSync, style: .relative)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button("重新同步凭证到手表") {
+                            if let active = store.activeProfile {
+                                watchBridge.syncProfile(active)
+                            }
+                        }
+                        .disabled(store.activeProfile == nil || !watchBridge.isSupported)
                     }
-                    .disabled(store.activeProfile == nil || !watchBridge.isSupported)
                 }
 
                 Section("局域网与远程说明") {
@@ -526,6 +528,7 @@ struct RulesEditorView: View {
     @Bindable var store: ApprovalStore
     @State private var respectHostTurboMode = true
     @State private var autoAllowReadOnly = true
+    @State private var autoApproveSafe = false
     @State private var allowText = ""
     @State private var denyText = ""
     @State private var highRiskText = ""
@@ -534,6 +537,7 @@ struct RulesEditorView: View {
     var body: some View {
         Form {
             Section("基础策略") {
+                Toggle("自动审批非高危操作（仅拦截高危命令与跨目录写入）", isOn: $autoApproveSafe)
                 Toggle("跟随 Antigravity Turbo 模式（不弹窗）", isOn: $respectHostTurboMode)
                 Toggle("自动放行只读工具", isOn: $autoAllowReadOnly)
             }
@@ -568,6 +572,7 @@ struct RulesEditorView: View {
                     let updated = ApprovalRules(
                         autoAllowReadOnly: autoAllowReadOnly,
                         respectHostTurboMode: respectHostTurboMode,
+                        autoApproveSafe: autoApproveSafe,
                         readOnlyTools: current?.readOnlyTools ?? [],
                         allowCommandPatterns: splitLines(allowText),
                         denyCommandPatterns: splitLines(denyText),
@@ -585,6 +590,7 @@ struct RulesEditorView: View {
             if let rules = store.rules {
                 respectHostTurboMode = rules.respectHostTurboMode
                 autoAllowReadOnly = rules.autoAllowReadOnly
+                autoApproveSafe = rules.autoApproveSafe
                 allowText = rules.allowCommandPatterns.joined(separator: "\n")
                 denyText = rules.denyCommandPatterns.joined(separator: "\n")
                 highRiskText = rules.highRiskPatterns.joined(separator: "\n")
