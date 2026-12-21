@@ -18,30 +18,44 @@ private enum ProviderFilter: String, CaseIterable, Identifiable {
     }
 }
 
-private enum NewSessionMode: String, CaseIterable, Identifiable {
-    case antigravityDesktop
-    case antigravityCLI
-    case codex
+private enum SessionTarget: String, CaseIterable, Identifiable {
+    case desktop
+    case cli
 
     var id: String { rawValue }
-
     var label: String {
         switch self {
-        case .antigravityDesktop: "AGY 桌面"
-        case .antigravityCLI: "AGY CLI"
-        case .codex: "Codex"
+        case .desktop: "桌面端"
+        case .cli: "CLI"
+        }
+    }
+}
+
+private enum ModelPreferenceStore {
+    private static let convPrefix = "agy.selectedModel.conv."
+    private static let providerPrefix = "agy.selectedModel.provider."
+
+    static func model(forConversation id: String) -> String {
+        UserDefaults.standard.string(forKey: convPrefix + id) ?? ""
+    }
+
+    static func setModel(_ model: String, forConversation id: String) {
+        if model.isEmpty {
+            UserDefaults.standard.removeObject(forKey: convPrefix + id)
+        } else {
+            UserDefaults.standard.set(model, forKey: convPrefix + id)
         }
     }
 
-    var provider: AgentProvider {
-        self == .codex ? .codex : .antigravity
+    static func lastModel(forProvider provider: AgentProvider) -> String {
+        UserDefaults.standard.string(forKey: providerPrefix + provider.rawValue) ?? ""
     }
 
-    var target: String? {
-        switch self {
-        case .antigravityDesktop: "desktop"
-        case .antigravityCLI: "cli"
-        case .codex: nil
+    static func setLastModel(_ model: String, forProvider provider: AgentProvider) {
+        if model.isEmpty {
+            UserDefaults.standard.removeObject(forKey: providerPrefix + provider.rawValue)
+        } else {
+            UserDefaults.standard.set(model, forKey: providerPrefix + provider.rawValue)
         }
     }
 }
@@ -307,7 +321,7 @@ struct ConversationsView: View {
             .sheet(isPresented: $showNewConversationSheet) {
                 NewConversationSheet(
                     store: store,
-                    defaultMode: filter == .codex ? .codex : .antigravityDesktop
+                    defaultProvider: filter == .codex ? .codex : .antigravity
                 ) { created in
                     navigatedConversation = created
                 }
@@ -409,11 +423,12 @@ private struct GlobalConnectionStrip: View {
 
 private struct NewConversationSheet: View {
     @Bindable var store: ApprovalStore
-    let defaultMode: NewSessionMode
+    let defaultProvider: AgentProvider
     let onCreated: (ConversationSummary) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var mode: NewSessionMode = .antigravityDesktop
+    @State private var provider: AgentProvider = .antigravity
+    @State private var target: SessionTarget = .desktop
     @State private var title = ""
     @State private var prompt = ""
     @State private var cwd = ""
@@ -424,7 +439,7 @@ private struct NewConversationSheet: View {
     @State private var createError: String?
 
     private var modelOptions: [ModelOption] {
-        mode == .codex ? store.availableModels.codex : store.availableModels.antigravity
+        provider == .codex ? store.availableModels.codex : store.availableModels.antigravity
     }
 
     private var quickFolders: [WorkspaceFolder] {
@@ -445,16 +460,22 @@ private struct NewConversationSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("AI 引擎与运行模式") {
-                    Picker("运行模式", selection: $mode) {
-                        ForEach(NewSessionMode.allCases) { item in
+                Section("AI 引擎与运行方式") {
+                    Picker("AI 引擎", selection: $provider) {
+                        Text("Antigravity").tag(AgentProvider.antigravity)
+                        Text("Codex").tag(AgentProvider.codex)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: provider) { _, newProvider in
+                        selectedModel = ModelPreferenceStore.lastModel(forProvider: newProvider)
+                    }
+
+                    Picker("运行方式", selection: $target) {
+                        ForEach(SessionTarget.allCases) { item in
                             Text(item.label).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .onChange(of: mode) { _, _ in
-                        selectedModel = ""
-                    }
 
                     Text(modeHint)
                         .font(.caption)
@@ -527,7 +548,7 @@ private struct NewConversationSheet: View {
                         }
                     }
 
-                    if mode == .codex {
+                    if provider == .codex && target == .cli {
                         Picker("沙箱权限", selection: $sandbox) {
                             Text("读写工作区 (workspace-write)").tag("workspace-write")
                             Text("仅只读分析 (read-only)").tag("read-only")
@@ -573,7 +594,9 @@ private struct NewConversationSheet: View {
                 }
             }
             .task {
-                mode = defaultMode
+                provider = defaultProvider
+                target = .desktop
+                selectedModel = ModelPreferenceStore.lastModel(forProvider: defaultProvider)
                 await store.refreshModelsAndWorkspaces()
                 if cwd.isEmpty, let first = quickFolders.first {
                     cwd = first.path
@@ -586,13 +609,15 @@ private struct NewConversationSheet: View {
     }
 
     private var modeHint: String {
-        switch mode {
-        case .antigravityDesktop:
+        switch (provider, target) {
+        case (.antigravity, .desktop):
             "通过 Antigravity 桌面端发起新会话，会在 Mac 桌面端同步显示并支持持续双向追问。"
-        case .antigravityCLI:
+        case (.antigravity, .cli):
             "通过官方 agy CLI 在指定文件夹内独立运行，关闭桌面端时也可用。"
-        case .codex:
-            "通过本机 codex exec 在指定文件夹内后台执行，结果实时流式同步。"
+        case (.codex, .desktop):
+            "通过本机 Codex 桌面端守护服务（app-server）新建线程，与桌面端共享会话记录。"
+        case (.codex, .cli):
+            "通过本机 codex exec 在指定文件夹与沙箱内后台执行，结果实时流式同步。"
         }
     }
 
@@ -603,20 +628,24 @@ private struct NewConversationSheet: View {
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         isCreating = true
         createError = nil
+        ModelPreferenceStore.setLastModel(selectedModel, forProvider: provider)
         Task {
             let result = await store.createConversationAndReturnId(
                 prompt: trimmedPrompt,
                 title: trimmedTitle.isEmpty ? nil : trimmedTitle,
-                provider: mode.provider,
+                provider: provider,
                 cwd: trimmedCwd.isEmpty ? nil : trimmedCwd,
-                sandbox: mode == .codex ? sandbox : nil,
+                sandbox: provider == .codex ? sandbox : nil,
                 model: selectedModel.isEmpty ? nil : selectedModel,
-                target: mode.target
+                target: target.rawValue
             )
             isCreating = false
             if result.ok {
                 let targetConv: ConversationSummary?
                 if let newId = result.conversationId {
+                    if !selectedModel.isEmpty {
+                        ModelPreferenceStore.setModel(selectedModel, forConversation: newId)
+                    }
                     targetConv = store.conversations.first(where: { $0.id == newId })
                         ?? ConversationSummary(
                             id: newId,
@@ -626,7 +655,7 @@ private struct NewConversationSheet: View {
                             pendingApprovalCount: 0,
                             lastMessagePreview: trimmedPrompt,
                             updatedAt: Date(),
-                            provider: mode.provider
+                            provider: provider
                         )
                 } else {
                     targetConv = nil
@@ -970,6 +999,7 @@ struct ConversationDetailView: View {
                     Menu {
                         Button {
                             selectedModel = ""
+                            ModelPreferenceStore.setModel("", forConversation: conversation.id)
                         } label: {
                             HStack {
                                 Text("默认模型")
@@ -979,6 +1009,8 @@ struct ConversationDetailView: View {
                         ForEach(modelOptions) { option in
                             Button {
                                 selectedModel = option.id
+                                ModelPreferenceStore.setModel(option.id, forConversation: conversation.id)
+                                ModelPreferenceStore.setLastModel(option.id, forProvider: conversation.effectiveProvider)
                             } label: {
                                 HStack {
                                     Text(option.label)
@@ -1155,6 +1187,7 @@ struct ConversationDetailView: View {
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: conversation.id) {
+            selectedModel = ModelPreferenceStore.model(forConversation: conversation.id)
             if store.availableModels.antigravity.isEmpty {
                 await store.refreshModelsAndWorkspaces()
             }

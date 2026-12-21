@@ -352,8 +352,27 @@ export class Codex {
     }
   }
 
-  createConversation(prompt, title, { cwd, model, sandbox = 'workspace-write' }) {
+  hasDaemonSocket() {
+    try {
+      return statSync(join(this.dir, 'app-server-control', 'app-server-control.sock')).isSocket();
+    } catch {
+      return false;
+    }
+  }
+
+  createConversation(prompt, title, { cwd, model, sandbox = 'workspace-write', target } = {}) {
     const work = resolve(cwd ?? (directory(this.defaultCwd) ? this.defaultCwd : homedir()));
+    if (target === 'desktop' && this.hasDaemonSocket()) {
+      const fullPrompt = cwd ? `[工作目录: ${work}]\n\n${prompt}` : prompt;
+      const args = [
+        'exec', '--remote', 'unix://', '--json', '--color', 'never',
+        ...(model ? ['-m', model] : []), '-',
+      ];
+      return this.launch(args, work, fullPrompt, {
+        title: redact(title || firstLine(prompt)),
+        markDesktop: true,
+      });
+    }
     const args = ['exec', '--json', '--color', 'never', '-s', sandbox, '--skip-git-repo-check',
       '-C', work, ...(model ? ['-m', model] : []), '-'];
     return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
@@ -402,7 +421,7 @@ export class Codex {
     return { ok: true, conversationId: id, cancelled: true };
   }
 
-  launch(args, cwd, prompt, { id, title }) {
+  launch(args, cwd, prompt, { id, title, markDesktop = false }) {
     if (!this.bin || this.closed) throw unavailable();
     const env = { ...process.env, CODEX_HOME: this.dir };
     const child = spawn(this.bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
@@ -447,6 +466,7 @@ export class Codex {
           if (msg?.type !== 'thread.started' || typeof msg.thread_id !== 'string' || !msg.thread_id) return;
           clearTimeout(timeout);
           id = 'codex:' + msg.thread_id;
+          if (markDesktop) this.desktopIds.add(id);
           if (this.activeRuns.has(id)) {
             child.kill('SIGTERM');
             doneReject(new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy'));
