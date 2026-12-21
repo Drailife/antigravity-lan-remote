@@ -1,8 +1,9 @@
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, rmSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, hostname } from 'node:os';
+import { join, relative, isAbsolute } from 'node:path';
 import {
   Auth,
   BridgeError,
@@ -67,12 +68,12 @@ function errorBody(err) {
         : { code: 'INTERNAL_ERROR', message: 'Bridge could not complete the request', details: {} },
   };
 }
-async function readObject(req) {
+async function readObject(req, maxBytes = 1048576) {
   let n = 0;
   const parts = [];
   for await (const part of req) {
     n += part.length;
-    if (n > 1048576) throw invalid('Request body too large');
+    if (n > maxBytes) throw invalid('Request body too large');
     parts.push(part);
   }
   let obj;
@@ -90,10 +91,51 @@ function limit(url, fallback) {
   return n;
 }
 
+function remoteConfig(options, dataDir) {
+  const env = options.remoteProxyPort === undefined ? process.env : {};
+  let port = options.remoteProxyPort;
+  let file;
+  if (port === undefined && env.AGY_REMOTE_PROXY_PORT !== undefined) {
+    const value = env.AGY_REMOTE_PROXY_PORT;
+    port = value === '' ? null : /^\d+$/.test(value) ? Number(value) : NaN;
+  } else if (port === undefined) {
+    try {
+      file = readJson(join(dataDir, 'remote-proxy.json'), null);
+    } catch (error) {
+      // JSON.parse errors may quote the secret in the startup log.
+      if (error instanceof SyntaxError) throw new Error('Invalid JSON in remote-proxy.json');
+      throw error;
+    }
+    if (file?.enabled === true) port = file.port;
+  }
+  if (port == null || port === '') port = null;
+  else if (!Number.isSafeInteger(port) || port < 0 || port > 65535)
+    throw new Error('Invalid remote proxy port: expected an integer from 0 to 65535');
+  const host = (options.remoteProxyHost ?? env.AGY_REMOTE_PROXY_HOST ?? file?.host) || '127.0.0.1';
+  const loopbackBind =
+    host === 'localhost' ||
+    isLoopback(host) ||
+    (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) &&
+      host.split('.').every((part) => Number(part) <= 255));
+  if (port !== null && !loopbackBind)
+    throw new Error('Invalid remote proxy host: remote listener must bind to loopback only');
+  return {
+    port,
+    host,
+    secret: options.remoteProxySecret ?? env.AGY_REMOTE_PROXY_SECRET ?? file?.secret,
+    origin: options.remotePublicOrigin ?? env.AGY_REMOTE_PUBLIC_ORIGIN ?? file?.publicOrigin,
+  };
+}
+
 export class Bridge {
   constructor(options = {}) {
     this.options = options;
     this.dataDir = options.dataDir ?? dataDirectory();
+    const remote = remoteConfig(options, this.dataDir);
+    this.remoteProxyPort = remote.port;
+    this.remoteProxyHost = remote.host;
+    this.remoteProxySecret = remote.secret;
+    this.remotePublicOrigin = remote.origin;
     this.path = options.runtimePath ?? runtimeFile(this.dataDir);
     this.hostName = options.hostName ?? hostname();
     this.auth = new Auth({ ...options, dataDir: this.dataDir, hostName: this.hostName });
@@ -235,12 +277,24 @@ export class Bridge {
         throw notFound();
     }
   }
-  async handle(req, res, internal = false) {
+  checkRemote(req) {
+    if (this.remoteProxySecret && !sameSecret(req.headers['x-remote-proxy-secret'], this.remoteProxySecret))
+      throw forbidden();
+    const origin = req.headers.origin;
+    if (origin !== undefined && (!this.remotePublicOrigin || origin !== this.remotePublicOrigin))
+      throw forbidden();
+  }
+  async handle(req, res, kind = 'lan') {
     try {
+      const remote = kind === 'remote';
+      if (remote) this.checkRemote(req);
       const url = new URL(req.url, 'http://localhost');
-      if (internal) return await this.internal(req, res, url.pathname);
+      // Older in-process hook callers pass true for IPC.
+      if (kind === 'ipc' || kind === true) return await this.internal(req, res, url.pathname);
       const local = url.pathname.startsWith('/api/v1/local/');
-      checkAccess(req, local, this.options.allowPublicNetwork);
+      if (remote) {
+        if (local || !url.pathname.startsWith('/api/v1/')) throw forbidden();
+      } else checkAccess(req, local, this.options.allowPublicNetwork);
       const asset = staticFiles.get(url.pathname);
       if (req.method === 'GET' && asset) {
         const bytes = readFileSync(new URL('./ui/' + asset[0], import.meta.url));
@@ -254,22 +308,121 @@ export class Bridge {
       if (!url.pathname.startsWith('/api/v1/')) throw notFound();
       const path = url.pathname.slice(local ? '/api/v1/local/'.length : '/api/v1/'.length);
       const route = req.method + ' ' + path;
-      if (!local && route === 'GET health') return json(res, 200, this.health());
       const pair = !local && route === 'POST pair';
+      if (remote && pair) throw forbidden();
+      if (!local && route === 'GET health') {
+        if (remote) this.auth.authenticate(req.headers.authorization);
+        return json(res, 200, this.health());
+      }
       const auth = () =>
         local
           ? { isLocalAdmin: true, deviceId: null }
           : this.auth.authenticate(req.headers.authorization);
       if (!pair) auth();
-      const body = ['POST', 'PUT'].includes(req.method) ? await readObject(req) : {};
+      const isMediaUpload = !local && route === 'POST media/upload';
+      const body = ['POST', 'PUT'].includes(req.method)
+        ? await readObject(req, isMediaUpload ? 12 * 1024 * 1024 : 1048576)
+        : {};
       if (pair) return json(res, 200, this.auth.pair(body));
       // A device can be revoked while its request body is arriving.
       const actor = auth();
+      if (!local && route === 'GET media') {
+        return this.serveMedia(res, url.searchParams.get('path'));
+      }
+      if (isMediaUpload) {
+        return json(res, 200, this.saveUploadedMedia(body));
+      }
       const result = await this.api(route, url, body, actor);
       json(res, 200, result);
     } catch (err) {
       json(res, err instanceof BridgeError ? err.status : 500, errorBody(err));
     }
+  }
+  serveMedia(res, rawPath) {
+    if (!rawPath || typeof rawPath !== 'string' || !rawPath.startsWith('/')) {
+      throw invalid('Invalid media path');
+    }
+    const extMatch = rawPath.toLowerCase().match(/\.(png|jpe?g|webp|gif|heic)$/);
+    if (!extMatch) throw invalid('Unsupported media type');
+    let real;
+    try {
+      real = realpathSync(rawPath);
+    } catch {
+      throw notFound();
+    }
+    const home = homedir();
+    const allowedRoots = [
+      join(home, '.gemini', 'antigravity', 'brain'),
+      join(home, '.gemini', 'antigravity-cli', 'brain'),
+      join(home, '.codex'),
+      join(home, 'Documents'),
+      join(home, 'Projects'),
+      join(home, 'Code'),
+    ];
+    const inAllowedRoot = allowedRoots.some((root) => {
+      try {
+        const realRoot = realpathSync(root);
+        const rel = relative(realRoot, real);
+        return rel && !rel.startsWith('..') && !isAbsolute(rel);
+      } catch {
+        return false;
+      }
+    });
+    if (!inAllowedRoot) throw forbidden();
+    let st;
+    try {
+      st = statSync(real);
+    } catch {
+      throw notFound();
+    }
+    if (!st.isFile() || st.size > 15 * 1024 * 1024) throw invalid('Media file unavailable or too large');
+    const mimeMap = {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      gif: 'image/gif',
+      heic: 'image/heic',
+    };
+    const bytes = readFileSync(real);
+    res.writeHead(200, {
+      'content-type': mimeMap[extMatch[1]] || 'application/octet-stream',
+      'content-length': bytes.length,
+      'cache-control': 'private, max-age=3600',
+      'x-content-type-options': 'nosniff',
+    });
+    res.end(bytes);
+  }
+  saveUploadedMedia(body) {
+    const mimeMap = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/heic': 'heic',
+    };
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.toLowerCase().trim() : 'image/jpeg';
+    const ext = mimeMap[mimeType];
+    if (!ext) throw invalid('Unsupported image mimeType');
+    if (typeof body.dataBase64 !== 'string' || !body.dataBase64.trim()) {
+      throw invalid('Expected dataBase64');
+    }
+    const bytes = Buffer.from(body.dataBase64, 'base64');
+    if (!bytes.length || bytes.length > 8 * 1024 * 1024) {
+      throw invalid('Image must be between 1 byte and 8 MB');
+    }
+    const convId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+    const validConv = /^[A-Za-z0-9_-]{8,80}$/.test(convId) && !convId.startsWith('codex:');
+    const brainRoot = join(homedir(), '.gemini', 'antigravity', 'brain');
+    const dir = validConv
+      ? join(brainRoot, convId, '.user_uploaded')
+      : join(brainRoot, '_mobile_uploads');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const filename = `mobile_${Date.now()}_${randomBytes(4).toString('hex')}.${ext}`;
+    const targetPath = join(dir, filename);
+    writeFileSync(targetPath, bytes, { mode: 0o600 });
+    return { ok: true, path: targetPath, mimeType, size: bytes.length };
   }
   async api(route, url, body, actor) {
     const admin = actor.isLocalAdmin;
@@ -280,7 +433,9 @@ export class Bridge {
           return {
             ...this.health(),
             ...this.snapshot(),
+            codexAvailable: this.conversations.codexAvailable,
             port: this.lanPort,
+            remoteProxyPort: this.remoteProxyPort,
             webUiPort: this.webUiPort ?? this.lanPort,
             ...this.network,
             pairingSession: this.auth.active,
@@ -318,10 +473,18 @@ export class Bridge {
       case 'POST notifications/test':
         return this.notifications.testPush(this.hostName);
       case 'POST conversations':
-        return this.conversations.createConversation(body.prompt, body.title);
+        return this.conversations.createConversation(body.prompt, body.title, body);
     }
     const parts = route.split('/');
-    const id = parts[1];
+    let id = parts[1];
+    if (id && parts[0].endsWith(' conversations')) {
+      try {
+        id = decodeURIComponent(id);
+      } catch {
+        throw invalid('Invalid conversation ID');
+      }
+      if (/[\/\0]/.test(id)) throw invalid('Invalid conversation ID');
+    }
     if (id && parts.length === 2 && parts[0] === 'DELETE devices') {
       const result = this.auth.revoke(id);
       for (const peer of this.peers) if (peer.identity.deviceId === id) peer.close(1008);
@@ -332,8 +495,10 @@ export class Bridge {
         return { approval: this.approvals.decide(id, body, actor.deviceId ?? 'mac') };
       if (parts[0] === 'POST questions' && parts[2] === 'answer')
         return { question: this.questions.answer(id, body) };
+      if (parts[0] === 'POST conversations' && parts[2] === 'cancel')
+        return this.conversations.cancelConversation(id);
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'messages')
-        return this.conversations.sendMessage(id, body.text);
+        return this.conversations.sendMessage(id, body.text, { model: body.model, images: body.images });
       if (!admin && parts[0] === 'GET conversations' && parts[2] === 'transcript') {
         await this.conversations.refresh(id);
         return {
@@ -352,6 +517,7 @@ export class Bridge {
         return { devices: this.auth.list(this.online()) };
       case 'GET status':
         return {
+          codexAvailable: this.conversations.codexAvailable,
           mode: this.approvals.mode,
           hostName: this.hostName,
           bridgeId: this.auth.bridgeId,
@@ -369,6 +535,12 @@ export class Bridge {
       case 'GET conversations':
         await this.conversations.refresh();
         return { conversations: this.conversations.list(limit(url, 20)) };
+      case 'GET usage':
+        return this.conversations.fetchUsage(url.searchParams.get('refresh') === '1');
+      case 'GET models':
+        return this.conversations.fetchModels(url.searchParams.get('refresh') === '1');
+      case 'GET workspaces':
+        return this.conversations.listWorkspaces();
       default:
         throw notFound();
     }
@@ -404,12 +576,15 @@ export class Bridge {
       peer.send(this.envelope('error', errorBody(err).error));
     }
   }
-  connect(req, socket, head) {
+  connect(req, socket, head, kind = 'lan') {
     try {
+      const remote = kind === 'remote';
+      if (remote) this.checkRemote(req);
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname !== '/ws') throw notFound();
       const query = url.searchParams.has('ticket');
-      checkAccess(req, query, this.options.allowPublicNetwork);
+      if (remote && query) throw forbidden();
+      if (!remote) checkAccess(req, query, this.options.allowPublicNetwork);
       let actor;
       if (query) actor = this.auth.consumeTicket(url.searchParams.get('ticket'));
       else if (req.headers.authorization) actor = this.auth.authenticate(req.headers.authorization);
@@ -419,6 +594,7 @@ export class Bridge {
         if (!ticket || !offers.includes('agyremote.v1')) throw unauthorized();
         actor = this.auth.consumeTicket(ticket.slice('agyremote.ticket.'.length));
       }
+      if (remote && (actor.isLocalAdmin || !actor.deviceId)) throw forbidden();
       if (actor.isLocalAdmin) checkAccess(req, true, this.options.allowPublicNetwork);
       upgrade(req, socket);
       const peer = new Peer(
@@ -448,10 +624,10 @@ export class Bridge {
     }
   }
   async listen(host, port, kind) {
-    const handler = (req, res) => this.handle(req, res, kind === 'ipc');
+    const handler = (req, res) => this.handle(req, res, kind);
     const server =
       kind === 'lan' && this.tls ? https.createServer(this.tls, handler) : http.createServer(handler);
-    if (kind !== 'ipc') server.on('upgrade', (req, socket, head) => this.connect(req, socket, head));
+    if (kind !== 'ipc') server.on('upgrade', (req, socket, head) => this.connect(req, socket, head, kind));
     this.servers.push(server);
     return new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -475,6 +651,8 @@ export class Bridge {
         ? await this.listen('127.0.0.1', Number(aux), 'aux')
         : this.lanPort;
     this.webUiPort = webUiPort;
+    if (this.remoteProxyPort !== null)
+      this.remoteProxyPort = await this.listen(this.remoteProxyHost, this.remoteProxyPort, 'remote');
     this.conversations.start();
     await this.conversations.refresh();
     this.runtime = {
@@ -485,6 +663,7 @@ export class Bridge {
       ipcPort,
       ipcSecret: this.ipcSecret,
       lanPort: this.lanPort,
+      remoteProxyPort: this.remoteProxyPort,
       webUiPort,
       tlsEnabled: Boolean(this.tls),
       tlsFingerprint: this.tls?.fingerprint ?? null,

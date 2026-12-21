@@ -1,126 +1,642 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 import AntigravityRemoteShared
+
+private enum ProviderFilter: String, CaseIterable, Identifiable {
+    case all
+    case antigravity
+    case codex
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: "全部"
+        case .antigravity: "Antigravity"
+        case .codex: "Codex"
+        }
+    }
+}
+
+private enum NewSessionMode: String, CaseIterable, Identifiable {
+    case antigravityDesktop
+    case antigravityCLI
+    case codex
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .antigravityDesktop: "AGY 桌面"
+        case .antigravityCLI: "AGY CLI"
+        case .codex: "Codex"
+        }
+    }
+
+    var provider: AgentProvider {
+        self == .codex ? .codex : .antigravity
+    }
+
+    var target: String? {
+        switch self {
+        case .antigravityDesktop: "desktop"
+        case .antigravityCLI: "cli"
+        case .codex: nil
+        }
+    }
+}
+
+private struct FolderGroup: Identifiable {
+    let id: String
+    let name: String
+    let fullPath: String?
+    let conversations: [ConversationSummary]
+    let latestUpdatedAt: Date
+    let hasRunning: Bool
+    let pendingApprovalCount: Int
+}
+
+private func compactRelativeTime(_ date: Date) -> String {
+    let seconds = max(0, Int(Date().timeIntervalSince(date)))
+    if seconds < 60 { return "刚刚" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "\(minutes)分钟前" }
+    let hours = minutes / 60
+    if hours < 24 { return "\(hours)小时前" }
+    let days = hours / 24
+    if days < 7 { return "\(days)天前" }
+    let formatter = DateFormatter()
+    formatter.dateFormat = "MM-dd"
+    return formatter.string(from: date)
+}
 
 struct ConversationsView: View {
     @Bindable var store: ApprovalStore
+    @State private var filter: ProviderFilter = .all
+    @State private var groupByFolder = true
+    @State private var collapsedFolders: Set<String> = []
     @State private var showNewConversationSheet = false
-    @State private var newPrompt = ""
+    @State private var showQuotaSheet = false
+
+    private var filteredConversations: [ConversationSummary] {
+        store.conversations.filter { conv in
+            switch filter {
+            case .all: true
+            case .antigravity: conv.effectiveProvider == .antigravity
+            case .codex: conv.effectiveProvider == .codex
+            }
+        }
+    }
+
+    private var folderGroups: [FolderGroup] {
+        var buckets: [String: [ConversationSummary]] = [:]
+        for conv in filteredConversations {
+            let trimmed = conv.projectPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let key = trimmed.isEmpty ? "__ungrouped__" : trimmed
+            buckets[key, default: []].append(conv)
+        }
+        return buckets.map { key, list in
+            let sorted = list.sorted { $0.updatedAt > $1.updatedAt }
+            let name = key == "__ungrouped__" ? "其他会话" : URL(fileURLWithPath: key).lastPathComponent
+            return FolderGroup(
+                id: key,
+                name: name.isEmpty ? key : name,
+                fullPath: key == "__ungrouped__" ? nil : key,
+                conversations: sorted,
+                latestUpdatedAt: sorted.first?.updatedAt ?? .distantPast,
+                hasRunning: sorted.contains { $0.runState == .running },
+                pendingApprovalCount: sorted.reduce(0) { $0 + $1.pendingApprovalCount }
+            )
+        }
+        .sorted { $0.latestUpdatedAt > $1.latestUpdatedAt }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                if store.conversations.isEmpty {
+                if store.activeProfile != nil {
+                    Section {
+                        QuotaBannerCard(
+                            usage: store.quotaUsage,
+                            isLoading: store.isLoadingQuota,
+                            onTap: {
+                                showQuotaSheet = true
+                                if store.quotaUsage == nil {
+                                    Task { await store.refreshQuota() }
+                                }
+                            },
+                            onRefresh: {
+                                Task { await store.refreshQuota(force: true) }
+                            }
+                        )
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        .listRowBackground(Color.clear)
+                    }
+                }
+
+                Section {
+                    Picker("AI 过滤", selection: $filter) {
+                        ForEach(ProviderFilter.allCases) { option in
+                            Text(option.label).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
+                }
+
+                if filteredConversations.isEmpty {
                     ContentUnavailableView(
-                        "暂无活跃会话",
+                        filter == .codex ? "暂无 Codex 会话" : "暂无活跃会话",
                         systemImage: "bubble.left.and.bubble.right",
-                        description: Text("连接 Mac 后会自动同步 Antigravity 会话，或点击右上角 + 发起新任务。")
+                        description: Text("连接 Mac 后会自动同步 Antigravity 与 Codex 会话，或点击右上角 + 发起新任务。")
                     )
+                } else if groupByFolder {
+                    ForEach(folderGroups) { group in
+                        Section {
+                            if !collapsedFolders.contains(group.id) {
+                                ForEach(group.conversations) { conv in
+                                    NavigationLink {
+                                        ConversationDetailView(store: store, conversation: conv)
+                                    } label: {
+                                        ConversationRowView(conversation: conv, showFolder: false)
+                                    }
+                                }
+                            }
+                        } header: {
+                            FolderSectionHeader(
+                                group: group,
+                                isCollapsed: collapsedFolders.contains(group.id)
+                            ) {
+                                toggleFolder(group.id)
+                            }
+                        }
+                    }
                 } else {
-                    ForEach(store.conversations) { conv in
+                    ForEach(filteredConversations) { conv in
                         NavigationLink {
                             ConversationDetailView(store: store, conversation: conv)
                         } label: {
-                            ConversationRowView(conversation: conv)
+                            ConversationRowView(conversation: conv, showFolder: true)
                         }
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("会话")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        groupByFolder.toggle()
+                    } label: {
+                        Image(systemName: groupByFolder ? "folder.fill" : "clock")
+                            .symbolRenderingMode(.hierarchical)
+                    }
+                    .accessibilityLabel(groupByFolder ? "切换为按时间排序" : "切换为按文件夹分组")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showNewConversationSheet = true
                     } label: {
-                        Image(systemName: "plus")
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                            .symbolRenderingMode(.hierarchical)
                     }
                     .disabled(store.activeProfile == nil)
                 }
             }
+            .task(id: store.connectionState) {
+                if case .connected = store.connectionState {
+                    await store.refreshQuota()
+                    await store.refreshModelsAndWorkspaces()
+                }
+            }
             .refreshable {
                 await store.refreshAll()
+                await store.refreshQuota(force: true)
+                await store.refreshModelsAndWorkspaces(force: true)
             }
             .sheet(isPresented: $showNewConversationSheet) {
-                NavigationStack {
-                    Form {
-                        Section("新任务 Prompt") {
-                            TextEditor(text: $newPrompt)
-                                .frame(minHeight: 120)
-                        }
-                        Section {
-                            Text("提示：通过 agentapi new-conversation 发起新会话前，需在 ~/.gemini/config/config.json 为本 Sidecar 配置 projectId。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                NewConversationSheet(
+                    store: store,
+                    defaultMode: filter == .codex ? .codex : .antigravityDesktop
+                )
+            }
+            .sheet(isPresented: $showQuotaSheet) {
+                QuotaDetailSheet(
+                    usage: store.quotaUsage,
+                    isLoading: store.isLoadingQuota,
+                    onRefresh: {
+                        Task { await store.refreshQuota(force: true) }
+                    }
+                )
+                .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    private func toggleFolder(_ id: String) {
+        withAnimation(.snappy(duration: 0.2)) {
+            if collapsedFolders.contains(id) {
+                collapsedFolders.remove(id)
+            } else {
+                collapsedFolders.insert(id)
+            }
+        }
+    }
+}
+
+// MARK: - New Conversation Sheet (Folder + Model + Mode)
+
+private struct NewConversationSheet: View {
+    @Bindable var store: ApprovalStore
+    let defaultMode: NewSessionMode
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: NewSessionMode = .antigravityDesktop
+    @State private var title = ""
+    @State private var prompt = ""
+    @State private var cwd = ""
+    @State private var selectedModel = ""
+    @State private var sandbox = "workspace-write"
+    @State private var showFolderPicker = false
+    @State private var isCreating = false
+    @State private var createError: String?
+
+    private var modelOptions: [ModelOption] {
+        mode == .codex ? store.availableModels.codex : store.availableModels.antigravity
+    }
+
+    private var quickFolders: [WorkspaceFolder] {
+        if !store.workspaces.isEmpty {
+            return Array(store.workspaces.prefix(8))
+        }
+        var seen: Set<String> = []
+        var out: [WorkspaceFolder] = []
+        for conv in store.conversations {
+            guard let path = conv.projectPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !path.isEmpty, seen.insert(path).inserted else { continue }
+            out.append(WorkspaceFolder(path: path, name: URL(fileURLWithPath: path).lastPathComponent))
+            if out.count >= 8 { break }
+        }
+        return out
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("AI 引擎与运行模式") {
+                    Picker("运行模式", selection: $mode) {
+                        ForEach(NewSessionMode.allCases) { item in
+                            Text(item.label).tag(item)
                         }
                     }
-                    .navigationTitle("新建会话")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { showNewConversationSheet = false }
+                    .pickerStyle(.segmented)
+                    .onChange(of: mode) { _, _ in
+                        selectedModel = ""
+                    }
+
+                    Text(modeHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("工作文件夹") {
+                    HStack {
+                        Image(systemName: "folder.fill")
+                            .foregroundStyle(.blue)
+                        TextField("选择或输入 Mac 文件夹路径", text: $cwd)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .font(.subheadline)
+                        if !cwd.isEmpty {
+                            Button {
+                                cwd = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("发起") {
-                                let prompt = newPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !prompt.isEmpty else { return }
-                                Task {
-                                    let ok = await store.createConversation(prompt: prompt)
-                                    if ok {
-                                        newPrompt = ""
-                                        showNewConversationSheet = false
+                    }
+
+                    if !quickFolders.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(quickFolders) { folder in
+                                    let isSelected = cwd == folder.path
+                                    Button {
+                                        cwd = folder.path
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "folder")
+                                                .font(.caption2)
+                                            Text(folder.name)
+                                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            isSelected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                                     }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                            .disabled(newPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .padding(.vertical, 2)
                         }
                     }
+
+                    if store.workspaces.count > 4 {
+                        Button {
+                            showFolderPicker = true
+                        } label: {
+                            Label("浏览全部 Mac 文件夹（\(store.workspaces.count)）", systemImage: "folder.badge.gearshape")
+                                .font(.subheadline)
+                        }
+                    }
+                }
+
+                Section("模型设置") {
+                    Picker("模型", selection: $selectedModel) {
+                        Text("默认模型").tag("")
+                        ForEach(modelOptions) { option in
+                            Text(option.label).tag(option.id)
+                        }
+                    }
+
+                    if mode == .codex {
+                        Picker("沙箱权限", selection: $sandbox) {
+                            Text("读写工作区 (workspace-write)").tag("workspace-write")
+                            Text("仅只读分析 (read-only)").tag("read-only")
+                        }
+                    }
+                }
+
+                Section("任务内容") {
+                    TextField("标题（可选）", text: $title)
+                    ZStack(alignment: .topLeading) {
+                        if prompt.isEmpty {
+                            Text("输入你想让 AI 完成的任务…")
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 4)
+                        }
+                        TextEditor(text: $prompt)
+                            .frame(minHeight: 120)
+                    }
+                }
+
+                if let createError {
+                    Section {
+                        Label(createError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("新建会话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isCreating)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isCreating ? "发起中…" : "发起") {
+                        submit()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(isCreating || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .task {
+                mode = defaultMode
+                await store.refreshModelsAndWorkspaces()
+                if cwd.isEmpty, let first = quickFolders.first {
+                    cwd = first.path
+                }
+            }
+            .sheet(isPresented: $showFolderPicker) {
+                FolderPickerSheet(workspaces: store.workspaces, selectedPath: $cwd)
+            }
+        }
+    }
+
+    private var modeHint: String {
+        switch mode {
+        case .antigravityDesktop:
+            "通过 Antigravity 桌面端发起新会话，会在 Mac 桌面端同步显示并支持持续双向追问。"
+        case .antigravityCLI:
+            "通过官方 agy CLI 在指定文件夹内独立运行，关闭桌面端时也可用。"
+        case .codex:
+            "通过本机 codex exec 在指定文件夹内后台执行，结果实时流式同步。"
+        }
+    }
+
+    private func submit() {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else { return }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        isCreating = true
+        createError = nil
+        Task {
+            let ok = await store.createConversation(
+                prompt: trimmedPrompt,
+                title: trimmedTitle.isEmpty ? nil : trimmedTitle,
+                provider: mode.provider,
+                cwd: trimmedCwd.isEmpty ? nil : trimmedCwd,
+                sandbox: mode == .codex ? sandbox : nil,
+                model: selectedModel.isEmpty ? nil : selectedModel,
+                target: mode.target
+            )
+            isCreating = false
+            if ok {
+                dismiss()
+            } else {
+                createError = store.lastError ?? "发起任务失败，请检查 Mac 端连接。"
+            }
+        }
+    }
+}
+
+private struct FolderPickerSheet: View {
+    let workspaces: [WorkspaceFolder]
+    @Binding var selectedPath: String
+    @State private var searchText = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private var filtered: [WorkspaceFolder] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return workspaces }
+        return workspaces.filter {
+            $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered) { folder in
+                Button {
+                    selectedPath = folder.path
+                    dismiss()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.fill")
+                            .foregroundStyle(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(folder.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(folder.path)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
+                        if selectedPath == folder.path {
+                            Image(systemName: "checkmark")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "搜索文件夹名称或路径")
+            .navigationTitle("选择工作文件夹")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
                 }
             }
         }
     }
 }
 
-struct ConversationRowView: View {
-    let conversation: ConversationSummary
+// MARK: - Folder Header & Conversation Row
+
+private struct FolderSectionHeader: View {
+    let group: FolderGroup
+    let isCollapsed: Bool
+    let onToggle: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(stateColor)
-                .frame(width: 9, height: 9)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
+        Button(action: onToggle) {
+            HStack(spacing: 7) {
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Image(systemName: group.fullPath == nil ? "tray.fill" : "folder.fill")
+                    .font(.caption)
+                    .foregroundStyle(group.fullPath == nil ? Color.secondary : Color.blue)
+                Text(group.name)
+                    .font(.caption.bold())
+                    .foregroundStyle(.primary)
+                    .textCase(nil)
+                Text("\(group.conversations.count)")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.secondary)
+                if group.hasRunning {
+                    Circle()
+                        .fill(.blue)
+                        .frame(width: 6, height: 6)
+                }
+                if group.pendingApprovalCount > 0 {
+                    Text("\(group.pendingApprovalCount) 待审")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(.orange.opacity(0.2), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct ConversationRowView: View {
+    let conversation: ConversationSummary
+    var showFolder: Bool = true
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            ZStack {
+                Circle()
+                    .fill(providerTint.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                Image(systemName: conversation.effectiveProvider == .codex ? "terminal.fill" : "sparkles")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(providerTint)
+                Circle()
+                    .fill(stateColor)
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                    .offset(x: 12, y: 12)
+            }
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
                     Text(conversation.title)
-                        .font(.subheadline.bold())
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer()
-                    if conversation.pendingApprovalCount > 0 {
-                        Text("\(conversation.pendingApprovalCount) 待审")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.orange.opacity(0.2), in: Capsule())
-                            .foregroundStyle(.orange)
-                    }
+                    Text(compactRelativeTime(conversation.updatedAt))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                 }
+
                 if let preview = conversation.lastMessagePreview, !preview.isEmpty {
                     Text(preview)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
-                HStack {
-                    if let project = conversation.projectPath {
-                        Text(URL(fileURLWithPath: project).lastPathComponent)
+
+                HStack(spacing: 6) {
+                    Text(conversation.effectiveProvider == .codex ? "Codex" : "Antigravity")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(providerTint.opacity(0.14), in: Capsule())
+                        .foregroundStyle(providerTint)
+
+                    if showFolder, let project = conversation.projectPath, !project.isEmpty {
+                        Label(URL(fileURLWithPath: project).lastPathComponent, systemImage: "folder")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
+                            .lineLimit(1)
                     }
+
                     Spacer()
-                    Text(conversation.updatedAt, style: .relative)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+
+                    if conversation.pendingApprovalCount > 0 {
+                        Text("\(conversation.pendingApprovalCount) 待审")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(.orange.opacity(0.2), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
+    }
+
+    private var providerTint: Color {
+        conversation.effectiveProvider == .codex ? .mint : .indigo
     }
 
     private var stateColor: Color {
@@ -128,106 +644,283 @@ struct ConversationRowView: View {
         case .running: .blue
         case .waitingApproval: .orange
         case .cancelling: .red
-        case .idle: .gray
+        case .idle: .gray.opacity(0.6)
         }
     }
+}
+
+// MARK: - Conversation Detail View
+
+private struct PendingUploadImage: Identifiable {
+    let id = UUID()
+    let uiImage: UIImage
+    let jpegData: Data
+}
+
+private func compressImageForUpload(_ rawData: Data, maxDimension: CGFloat = 1800) -> PendingUploadImage? {
+    guard let image = UIImage(data: rawData) else { return nil }
+    let size = image.size
+    let longest = max(size.width, size.height)
+    let finalImage: UIImage
+    if longest > maxDimension, longest > 0 {
+        let scale = maxDimension / longest
+        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        finalImage = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    } else {
+        finalImage = image
+    }
+    guard let jpeg = finalImage.jpegData(compressionQuality: 0.82) else { return nil }
+    return PendingUploadImage(uiImage: finalImage, jpegData: jpeg)
 }
 
 struct ConversationDetailView: View {
     @Bindable var store: ApprovalStore
     let conversation: ConversationSummary
     @State private var draft = ""
+    @State private var selectedModel = ""
+    @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var pendingImages: [PendingUploadImage] = []
     @State private var isSending = false
+    @State private var actionError: String?
+    @State private var scrollToBottomTrigger = 0
 
-    private var items: [TranscriptItem] {
-        store.transcriptsByConversation[conversation.id] ?? []
+    private var modelOptions: [ModelOption] {
+        conversation.effectiveProvider == .codex
+            ? store.availableModels.codex
+            : store.availableModels.antigravity
     }
 
-    private var conversationApprovals: [ApprovalRequest] {
-        store.pendingApprovals.filter { $0.conversationId == conversation.id }
+    private var selectedModelLabel: String {
+        if selectedModel.isEmpty { return "默认模型" }
+        return modelOptions.first(where: { $0.id == selectedModel })?.label ?? selectedModel
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let topApproval = conversationApprovals.first {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("待审批：\(topApproval.toolName)")
-                            .font(.caption.bold())
-                        Text(topApproval.redactedPreview)
-                            .font(.caption2.monospaced())
-                            .lineLimit(1)
-                    }
+            ConversationRunningBanner(store: store, conversation: conversation, actionError: $actionError)
+
+            if let actionError, !actionError.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(actionError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
                     Spacer()
-                    Button("Approve") {
+                    Button("关闭") { self.actionError = nil }
+                        .font(.caption2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.red.opacity(0.08))
+            }
+
+            ConversationApprovalBanner(store: store, conversationId: conversation.id)
+
+            ConversationTranscriptListView(
+                store: store,
+                conversationId: conversation.id,
+                scrollToBottomTrigger: scrollToBottomTrigger
+            )
+
+            // Modern Composer with Model Selector Pill
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Menu {
+                        Button {
+                            selectedModel = ""
+                        } label: {
+                            HStack {
+                                Text("默认模型")
+                                if selectedModel.isEmpty { Image(systemName: "checkmark") }
+                            }
+                        }
+                        ForEach(modelOptions) { option in
+                            Button {
+                                selectedModel = option.id
+                            } label: {
+                                HStack {
+                                    Text(option.label)
+                                    if selectedModel == option.id { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                                .font(.caption2)
+                            Text(selectedModelLabel)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.indigo.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.indigo)
+                    }
+
+                    if let project = conversation.projectPath, !project.isEmpty {
+                        HStack(spacing: 3) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 10))
+                            Text(URL(fileURLWithPath: project).lastPathComponent)
+                                .font(.caption2)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+
+                if !pendingImages.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(pendingImages) { img in
+                                ZStack(alignment: .topTrailing) {
+                                    Image(uiImage: img.uiImage)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 60, height: 60)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                        )
+                                    Button {
+                                        pendingImages.removeAll { $0.id == img.id }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 16))
+                                            .symbolRenderingMode(.palette)
+                                            .foregroundStyle(.white, .black.opacity(0.7))
+                                    }
+                                    .offset(x: 4, y: -4)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 2)
+                    }
+                }
+
+                HStack(alignment: .bottom, spacing: 8) {
+                    PhotosPicker(
+                        selection: $photoPickerItems,
+                        maxSelectionCount: max(1, 4 - pendingImages.count),
+                        matching: .images
+                    ) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 20))
+                            .foregroundStyle(.indigo)
+                            .frame(width: 34, height: 34)
+                            .background(Color.indigo.opacity(0.1), in: Circle())
+                    }
+                    .disabled(isSending || pendingImages.count >= 4)
+                    .onChange(of: photoPickerItems) { _, newItems in
+                        guard !newItems.isEmpty else { return }
+                        let picked = newItems
+                        photoPickerItems = []
                         Task {
-                            _ = await store.decide(approvalId: topApproval.id, decision: .allow, reason: "Approved in conversation view")
+                            for item in picked {
+                                if pendingImages.count >= 4 { break }
+                                if let data = try? await item.loadTransferable(type: Data.self),
+                                   let compressed = compressImageForUpload(data) {
+                                    pendingImages.append(compressed)
+                                }
+                            }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .controlSize(.small)
 
-                    Button("Deny", role: .destructive) {
+                    TextField(
+                        conversation.effectiveProvider == .codex ? "向 Codex 发送追问…" : "向 Antigravity 发送追问…",
+                        text: $draft,
+                        axis: .vertical
+                    )
+                    .lineLimit(1...5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18)
+                            .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
+                    )
+
+                    let canSend = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
+                    Button {
+                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let imagesToSend = pendingImages
+                        guard !text.isEmpty || !imagesToSend.isEmpty else { return }
+                        isSending = true
+                        actionError = nil
+                        let modelToUse = selectedModel.isEmpty ? nil : selectedModel
                         Task {
-                            _ = await store.decide(approvalId: topApproval.id, decision: .deny, reason: "Denied in conversation view")
+                            var uploaded: [TranscriptImage] = []
+                            for img in imagesToSend {
+                                if let item = await store.uploadMedia(
+                                    data: img.jpegData,
+                                    mimeType: "image/jpeg",
+                                    conversationId: conversation.id
+                                ) {
+                                    uploaded.append(item)
+                                } else {
+                                    actionError = store.lastError ?? "图片上传失败"
+                                    isSending = false
+                                    return
+                                }
+                            }
+                            let ok = await store.sendMessage(
+                                conversationId: conversation.id,
+                                text: text,
+                                model: modelToUse,
+                                images: uploaded
+                            )
+                            if ok {
+                                draft = ""
+                                pendingImages = []
+                                scrollToBottomTrigger += 1
+                            } else {
+                                actionError = store.lastError ?? "发送失败"
+                            }
+                            isSending = false
+                        }
+                    } label: {
+                        if isSending {
+                            ProgressView()
+                                .frame(width: 34, height: 34)
+                        } else {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 32))
+                                .foregroundStyle(canSend ? Color.indigo : Color.secondary.opacity(0.4))
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.small)
+                    .disabled(isSending || !canSend)
                 }
-                .padding(10)
-                .background(.orange.opacity(0.14))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
             }
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(items) { item in
-                            TranscriptItemRow(item: item)
-                                .id(item.id)
-                        }
-                    }
-                    .padding()
-                }
-                .onChange(of: items.count) { _, _ in
-                    if let last = items.last {
-                        withAnimation {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                TextField("向当前会话发送追问…", text: $draft, axis: .vertical)
-                    .lineLimit(1...4)
-                    .textFieldStyle(.roundedBorder)
-                Button {
-                    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return }
-                    isSending = true
-                    Task {
-                        let ok = await store.sendMessage(conversationId: conversation.id, text: text)
-                        if ok { draft = "" }
-                        isSending = false
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.title2)
-                }
-                .disabled(isSending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(10)
-            .background(.bar)
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .top) { Divider() }
         }
+        .background(Color(.systemGroupedBackground))
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
-        .task {
+        .task(id: conversation.id) {
+            if store.availableModels.antigravity.isEmpty {
+                await store.refreshModelsAndWorkspaces()
+            }
             await store.loadTranscript(conversationId: conversation.id)
+            scrollToBottomTrigger += 1
             await store.subscribeTranscript(conversationId: conversation.id)
         }
         .onDisappear {
@@ -238,74 +931,327 @@ struct ConversationDetailView: View {
     }
 }
 
-struct TranscriptItemRow: View {
+private struct ConversationRunningBanner: View {
+    @Bindable var store: ApprovalStore
+    let conversation: ConversationSummary
+    @Binding var actionError: String?
+    @State private var isCancelling = false
+
+    private var live: ConversationSummary {
+        store.conversations.first(where: { $0.id == conversation.id }) ?? conversation
+    }
+
+    var body: some View {
+        if live.effectiveProvider == .codex && (live.runState == .running || live.runState == .cancelling) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(live.runState == .cancelling ? "正在停止 Codex 任务…" : "Codex 正在 Mac 上执行…")
+                    .font(.caption.bold())
+                Spacer()
+                Button(isCancelling ? "停止中…" : "停止", role: .destructive) {
+                    isCancelling = true
+                    actionError = nil
+                    Task {
+                        let ok = await store.cancelConversation(id: live.id)
+                        isCancelling = false
+                        if !ok { actionError = store.lastError }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+                .disabled(isCancelling || live.runState == .cancelling)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.mint.opacity(0.14))
+        }
+    }
+}
+
+private struct ConversationApprovalBanner: View {
+    @Bindable var store: ApprovalStore
+    let conversationId: String
+
+    var body: some View {
+        if let topApproval = store.pendingApprovals.first(where: { $0.conversationId == conversationId }) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("待审批：\(topApproval.toolName)")
+                        .font(.caption.bold())
+                    Text(topApproval.redactedPreview)
+                        .font(.caption2.monospaced())
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("Approve") {
+                    Task {
+                        _ = await store.decide(approvalId: topApproval.id, decision: .allow, reason: "Approved in conversation view")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .controlSize(.small)
+
+                Button("Deny", role: .destructive) {
+                    Task {
+                        _ = await store.decide(approvalId: topApproval.id, decision: .deny, reason: "Denied in conversation view")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            }
+            .padding(10)
+            .background(.orange.opacity(0.14))
+        }
+    }
+}
+
+private struct ConversationTranscriptListView: View {
+    @Bindable var store: ApprovalStore
+    let conversationId: String
+    let scrollToBottomTrigger: Int
+
+    @State private var visibleCount = 40
+    @State private var isAtBottom = true
+    @State private var unreadCount = 0
+
+    private let bottomAnchorId = "__bottom_anchor__"
+
+    private var allItems: [TranscriptItem] {
+        store.transcriptsByConversation[conversationId] ?? []
+    }
+
+    private var visibleItems: ArraySlice<TranscriptItem> {
+        let count = allItems.count
+        let start = max(0, count - visibleCount)
+        return allItems[start...]
+    }
+
+    private var hiddenOlderCount: Int {
+        max(0, allItems.count - visibleCount)
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if hiddenOlderCount > 0 {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    visibleCount += 40
+                                } label: {
+                                    Label("加载更早消息（还有 \(hiddenOlderCount) 条）", systemImage: "arrow.up.circle")
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                        .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                            }
+                            .padding(.bottom, 4)
+                        }
+
+                        ForEach(visibleItems) { item in
+                            TranscriptItemRow(item: item, store: store)
+                                .equatable()
+                                .id(item.id)
+                        }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(bottomAnchorId)
+                            .onAppear {
+                                isAtBottom = true
+                                unreadCount = 0
+                            }
+                            .onDisappear {
+                                isAtBottom = false
+                            }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+                .defaultScrollAnchor(.bottom)
+                .refreshable {
+                    await store.loadTranscript(conversationId: conversationId)
+                }
+                .onChange(of: scrollToBottomTrigger) { _, _ in
+                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    unreadCount = 0
+                }
+                .onChange(of: allItems.last?.id) { oldId, newId in
+                    guard newId != nil, oldId != newId else { return }
+                    if isAtBottom || oldId == nil {
+                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                        unreadCount = 0
+                    } else {
+                        unreadCount += 1
+                    }
+                }
+
+                if !isAtBottom && !allItems.isEmpty {
+                    Button {
+                        withAnimation(.snappy(duration: 0.25)) {
+                            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                        }
+                        unreadCount = 0
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down")
+                                .font(.caption.bold())
+                            Text(unreadCount > 0 ? "\(unreadCount) 条新消息" : "回到底部")
+                                .font(.caption.bold())
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.indigo.opacity(0.35), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                    }
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+}
+
+struct TranscriptItemRow: View, @MainActor Equatable {
     let item: TranscriptItem
+    let store: ApprovalStore
+    @State private var isExpanded = false
+
+    static func == (lhs: TranscriptItemRow, rhs: TranscriptItemRow) -> Bool {
+        lhs.item == rhs.item
+    }
+
+    private var isLongMessage: Bool {
+        item.kind == .text && item.text.count > 2200
+    }
+
+    private var displayText: String {
+        if isLongMessage && !isExpanded {
+            return String(item.text.prefix(1800)) + "\n…"
+        }
+        return item.text
+    }
 
     var body: some View {
         switch item.kind {
         case .toolCall, .toolResult, .status:
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: activityIcon)
-                    .font(.caption2)
+                    .font(.system(size: 10))
                     .foregroundStyle(activityTint)
                 Text(item.text)
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            .padding(.trailing, 32)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color(.secondarySystemGroupedBackground).opacity(0.8), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
+            )
+            .padding(.trailing, 28)
+
         case .error:
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("执行异常", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.bold())
+                        .font(.caption2.bold())
                         .foregroundStyle(.red)
                     Text(item.text)
-                        .font(.callout)
+                        .font(.system(size: 13))
                         .textSelection(.enabled)
                     Text(item.timestamp, style: .time)
-                        .font(.caption2)
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
                 .padding(10)
-                .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                Spacer(minLength: 40)
+                .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.red.opacity(0.25), lineWidth: 0.75)
+                )
+                Spacer(minLength: 32)
             }
+
         case .text:
             if item.role == .user {
                 HStack {
-                    Spacer(minLength: 44)
-                    VStack(alignment: .trailing, spacing: 4) {
-                        Text(item.text)
-                            .font(.callout)
-                            .foregroundStyle(.white)
-                            .textSelection(.enabled)
+                    Spacer(minLength: 42)
+                    VStack(alignment: .trailing, spacing: 5) {
+                        if let images = item.images, !images.isEmpty {
+                            AuthenticatedImageGrid(images: images, store: store)
+                        }
+                        if displayText != "[图片]" || (item.images?.isEmpty ?? true) {
+                            MarkdownMessageView(text: displayText, isUser: true)
+                                .equatable()
+                        }
+                        if isLongMessage {
+                            Button(isExpanded ? "收起" : "展开全文") {
+                                isExpanded.toggle()
+                            }
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white.opacity(0.9))
+                        }
                         Text(item.timestamp, style: .time)
-                            .font(.caption2)
+                            .font(.system(size: 10))
                             .foregroundStyle(.white.opacity(0.75))
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.vertical, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.indigo, Color.blue],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: RoundedRectangle(cornerRadius: 16)
+                    )
+                    .shadow(color: Color.indigo.opacity(0.16), radius: 4, y: 2)
                 }
             } else {
                 HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(LocalizedStringKey(item.text))
-                            .font(.callout)
-                            .textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let images = item.images, !images.isEmpty {
+                            AuthenticatedImageGrid(images: images, store: store)
+                        }
+                        if displayText != "[图片]" || (item.images?.isEmpty ?? true) {
+                            MarkdownMessageView(text: displayText, isUser: false)
+                                .equatable()
+                        }
+                        if isLongMessage {
+                            Button(isExpanded ? "收起" : "展开全文（共 \(item.text.count) 字）") {
+                                isExpanded.toggle()
+                            }
+                            .font(.caption2.bold())
+                            .foregroundStyle(.indigo)
+                        }
                         Text(item.timestamp, style: .time)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
-                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
-                    Spacer(minLength: 44)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.primary.opacity(0.06), lineWidth: 0.75)
+                    )
+                    .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
+                    Spacer(minLength: 24)
                 }
             }
         }
@@ -336,6 +1282,6 @@ struct TranscriptItemRow: View {
         if name.contains("command") || name.contains("checks") {
             return .purple
         }
-        return .blue
+        return .indigo
     }
 }

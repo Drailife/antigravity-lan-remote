@@ -1,8 +1,8 @@
 {
   "display_name": "LAN Remote Bridge",
   "description": "Local HTTP/WebSocket bridge for iOS and Apple Watch remote control, tool approval, and remote user questions.",
-  "command": "/bin/sh",
-  "args": ["./run-bridge.sh"],
+  "command": "node",
+  "args": ["./src/index.mjs"],
   "restart_policy": "always",
   "has_web_ui": true,
   "ui_config": {

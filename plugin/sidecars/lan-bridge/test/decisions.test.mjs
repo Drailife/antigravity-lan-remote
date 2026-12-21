@@ -128,12 +128,13 @@ test('workspace escape is high risk, mode switch releases all waiters, timeout a
 });
 test('remember exact escaped command and tool across restart; history bounded to 50', async (t) => {
   const { queue, config } = fixture(t);
-  for (const h of [cmd('build a.b[1]'), hook('inspect_work')]) {
+  for (const h of [cmd('build a.b[1]'), cmd('echo hello\n'), hook('inspect_work')]) {
     const result = queue.request(h);
     queue.decide(queue.list('pending')[0].id, { decision: 'allow', rememberRule: true }, 'phone');
     await result;
     assert.equal((await new Approvals(config).request(h)).decision, 'allow');
   }
+  assert.ok(queue.rules.allowCommandPatterns.every((pattern) => !/[\r\n]/.test(pattern)));
   for (let i = 0; i < 51; i++) {
     const result = queue.request(cmd('build axb1'));
     queue.decide(queue.list('pending')[0].id, { decision: 'deny' }, 'watch');

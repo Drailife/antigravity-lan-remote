@@ -357,7 +357,7 @@ test('agentapi is called with separate literal arguments; reports stderr and pro
   await c.sendMessage('conv', 'hello world');
   assert.equal((await c.createConversation('hello world', 'New title')).conversationId, 'new-id');
   assert.deepEqual(calls, [
-    ['agentapi', ['send-message', 'conv', 'hello world']],
+    ['agentapi', ['send-message', '--as-user', 'conv', 'hello world']],
     ['agentapi', ['new-conversation', 'hello world']],
   ]);
   const { conversations: broken } = setup(t, {

@@ -159,6 +159,7 @@ public enum BridgeClientError: Error, LocalizedError, Sendable, Equatable {
         case 404: return .notFound(message)
         case 409 where detail?.code == "APPROVAL_ALREADY_RESOLVED": return .approvalAlreadyResolved
         case 503 where detail?.code == "AGENTAPI_UNAVAILABLE": return .agentApiUnavailable(message)
+        case 502, 503, 504: return .network(message)
         default:
             if let code = detail?.code, code.hasPrefix("PAIR_CODE_") { return .pairError(code: code, message: message) }
             return .invalidRequest(message)

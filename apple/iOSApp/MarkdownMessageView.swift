@@ -1,0 +1,852 @@
+import SwiftUI
+import UIKit
+import AntigravityRemoteShared
+
+// MARK: - Lightweight Cached Markdown Renderer
+
+private enum MarkdownBlock: Equatable, Identifiable {
+    case heading(id: Int, level: Int, text: String)
+    case paragraph(id: Int, text: String)
+    case code(id: Int, language: String?, content: String)
+    case listItem(id: Int, marker: String, text: String)
+    case quote(id: Int, text: String)
+    case divider(id: Int)
+
+    var id: Int {
+        switch self {
+        case let .heading(id, _, _),
+             let .paragraph(id, _),
+             let .code(id, _, _),
+             let .listItem(id, _, _),
+             let .quote(id, _),
+             let .divider(id):
+            return id
+        }
+    }
+}
+
+@MainActor
+private final class MarkdownParseCache {
+    static let shared = MarkdownParseCache()
+    private var blocksCache: [Int: [MarkdownBlock]] = [:]
+    private var inlineCache: [Int: AttributedString] = [:]
+
+    func blocks(for text: String) -> [MarkdownBlock] {
+        let key = text.hashValue
+        if let hit = blocksCache[key] { return hit }
+        let parsed = Self.parseBlocks(text)
+        if blocksCache.count > 200 { blocksCache.removeAll(keepingCapacity: true) }
+        blocksCache[key] = parsed
+        return parsed
+    }
+
+    func inline(for text: String) -> AttributedString {
+        let key = text.hashValue
+        if let hit = inlineCache[key] { return hit }
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        let attr = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        if inlineCache.count > 400 { inlineCache.removeAll(keepingCapacity: true) }
+        inlineCache[key] = attr
+        return attr
+    }
+
+    private static func parseBlocks(_ source: String) -> [MarkdownBlock] {
+        // Strip local Markdown image links and mobile upload hints already rendered natively
+        let cleaned = source
+            .replacingOccurrences(
+                of: #"!\[[^\]]*\]\((?:file://)?/[^)\s]+\.(?:png|jpe?g|webp|gif|heic)\)"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .replacingOccurrences(
+                of: #"\[用户从手机上传了\s*\d+\s*张图片[^\]]*\]"#,
+                with: "",
+                options: [.regularExpression]
+            )
+        let lines = cleaned.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var result: [MarkdownBlock] = []
+        var nextId = 0
+        var i = 0
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                result.append(.paragraph(id: nextId, text: joined))
+                nextId += 1
+            }
+            paragraphBuffer.removeAll(keepingCapacity: true)
+        }
+
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // Fenced code block
+            if trimmed.hasPrefix("```") {
+                flushParagraph()
+                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                var codeLines: [String] = []
+                i += 1
+                while i < lines.count {
+                    if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                        i += 1
+                        break
+                    }
+                    codeLines.append(lines[i])
+                    i += 1
+                }
+                result.append(.code(id: nextId, language: lang.isEmpty ? nil : lang, content: codeLines.joined(separator: "\n")))
+                nextId += 1
+                continue
+            }
+
+            // Blank line ends paragraph
+            if trimmed.isEmpty {
+                flushParagraph()
+                i += 1
+                continue
+            }
+
+            // Horizontal rule
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                flushParagraph()
+                result.append(.divider(id: nextId))
+                nextId += 1
+                i += 1
+                continue
+            }
+
+            // Heading (# .. ####)
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix { $0 == "#" }
+                let level = hashes.count
+                if level >= 1 && level <= 4 {
+                    let rest = trimmed.dropFirst(level)
+                    if rest.first == " " {
+                        flushParagraph()
+                        result.append(.heading(id: nextId, level: level, text: String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)))
+                        nextId += 1
+                        i += 1
+                        continue
+                    }
+                }
+            }
+
+            // Blockquote
+            if trimmed.hasPrefix("> ") || trimmed == ">" {
+                flushParagraph()
+                var quoteLines: [String] = []
+                while i < lines.count {
+                    let qt = lines[i].trimmingCharacters(in: .whitespaces)
+                    if qt.hasPrefix("> ") {
+                        quoteLines.append(String(qt.dropFirst(2)))
+                        i += 1
+                    } else if qt == ">" {
+                        quoteLines.append("")
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                result.append(.quote(id: nextId, text: quoteLines.joined(separator: "\n")))
+                nextId += 1
+                continue
+            }
+
+            // Unordered list item
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushParagraph()
+                result.append(.listItem(id: nextId, marker: "•", text: String(trimmed.dropFirst(2))))
+                nextId += 1
+                i += 1
+                continue
+            }
+
+            // Ordered list item (e.g. "1. foo")
+            if let dotIdx = trimmed.firstIndex(of: "."),
+               dotIdx > trimmed.startIndex,
+               trimmed[trimmed.startIndex..<dotIdx].allSatisfy(\.isNumber) {
+                let afterDot = trimmed.index(after: dotIdx)
+                if afterDot < trimmed.endIndex && trimmed[afterDot] == " " {
+                    flushParagraph()
+                    let num = String(trimmed[trimmed.startIndex...dotIdx])
+                    let body = String(trimmed[trimmed.index(after: afterDot)...])
+                    result.append(.listItem(id: nextId, marker: num, text: body))
+                    nextId += 1
+                    i += 1
+                    continue
+                }
+            }
+
+            paragraphBuffer.append(line)
+            i += 1
+        }
+        flushParagraph()
+        return result
+    }
+}
+
+struct MarkdownMessageView: View, @MainActor Equatable {
+    let text: String
+    let isUser: Bool
+
+    static func == (lhs: MarkdownMessageView, rhs: MarkdownMessageView) -> Bool {
+        lhs.text == rhs.text && lhs.isUser == rhs.isUser
+    }
+
+    var body: some View {
+        let blocks = MarkdownParseCache.shared.blocks(for: text)
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(blocks) { block in
+                switch block {
+                case let .heading(_, level, headingText):
+                    Text(MarkdownParseCache.shared.inline(for: headingText))
+                        .font(headingFont(level))
+                        .fontWeight(.bold)
+                        .foregroundStyle(isUser ? Color.white : Color.primary)
+                        .padding(.top, level == 1 ? 3 : 1)
+                        .textSelection(.enabled)
+
+                case let .paragraph(_, bodyText):
+                    Text(MarkdownParseCache.shared.inline(for: bodyText))
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(isUser ? Color.white : Color.primary)
+                        .tint(isUser ? Color.white : Color.accentColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+
+                case let .listItem(_, marker, bodyText):
+                    HStack(alignment: .top, spacing: 5) {
+                        Text(marker)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(isUser ? Color.white.opacity(0.85) : Color.accentColor)
+                            .frame(minWidth: marker == "•" ? 9 : 16, alignment: .leading)
+                        Text(MarkdownParseCache.shared.inline(for: bodyText))
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(isUser ? Color.white : Color.primary)
+                            .tint(isUser ? Color.white : Color.accentColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+
+                case let .quote(_, quoteText):
+                    HStack(spacing: 7) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(isUser ? Color.white.opacity(0.6) : Color.accentColor.opacity(0.75))
+                            .frame(width: 2.5)
+                        Text(MarkdownParseCache.shared.inline(for: quoteText))
+                            .font(.system(size: 13))
+                            .foregroundStyle(isUser ? Color.white.opacity(0.9) : Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2.5)
+                    .padding(.horizontal, 6)
+                    .background(
+                        (isUser ? Color.white.opacity(0.1) : Color.secondary.opacity(0.08)),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+
+                case let .code(_, language, content):
+                    CodeBlockCard(language: language, content: content)
+
+                case .divider:
+                    Divider()
+                        .overlay(isUser ? Color.white.opacity(0.25) : Color.secondary.opacity(0.25))
+                        .padding(.vertical, 1)
+                }
+            }
+        }
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: .system(size: 15.5)
+        case 2: .system(size: 14.5)
+        default: .system(size: 13.5)
+        }
+    }
+}
+
+private struct CodeBlockCard: View {
+    let language: String?
+    let content: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text((language ?? "code").uppercased())
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.65))
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = content
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(copied ? "已复制" : "复制")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(copied ? Color.green : Color.white.opacity(0.8))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.06))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(content)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.92, green: 0.95, blue: 1.0))
+                    .textSelection(.enabled)
+                    .padding(9)
+            }
+        }
+        .background(Color(red: 0.09, green: 0.10, blue: 0.13), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.white.opacity(0.1), lineWidth: 0.75)
+        )
+    }
+}
+
+// MARK: - Authenticated Image Thumbnails & Native Full-Screen Viewer
+
+struct AuthenticatedImageGrid: View {
+    let images: [TranscriptImage]
+    let store: ApprovalStore
+    @State private var selectedImage: UIImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(images) { img in
+                AuthenticatedImageThumbnail(path: img.path, store: store) { uiImage in
+                    selectedImage = uiImage
+                }
+            }
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { selectedImage != nil },
+            set: { if !$0 { selectedImage = nil } }
+        )) {
+            if let uiImage = selectedImage {
+                FullScreenImageViewer(image: uiImage) {
+                    selectedImage = nil
+                }
+            }
+        }
+    }
+}
+
+private struct AuthenticatedImageThumbnail: View {
+    let path: String
+    let store: ApprovalStore
+    let onTap: (UIImage) -> Void
+
+    @State private var uiImage: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let uiImage {
+                Button {
+                    onTap(uiImage)
+                } label: {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 260, maxHeight: 260)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
+                            )
+
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .padding(6)
+                    }
+                }
+                .buttonStyle(.plain)
+            } else if failed {
+                HStack(spacing: 5) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.caption2)
+                    Text("无法加载图片：\(URL(fileURLWithPath: path).lastPathComponent)")
+                        .font(.caption2)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("加载图片…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(width: 140, height: 76)
+                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .task(id: path) {
+            if let data = await store.loadMedia(path: path), let decoded = UIImage(data: data) {
+                uiImage = decoded
+            } else {
+                failed = true
+            }
+        }
+    }
+}
+
+private struct FullScreenImageViewer: View {
+    let image: UIImage
+    let onDismiss: () -> Void
+
+    @State private var showControls = true
+    @State private var isZoomed = false
+    @State private var dragOffset: CGSize = .zero
+    @State private var showShareSheet = false
+
+    private var dismissProgress: CGFloat {
+        min(1, max(0, abs(dragOffset.height) / 260))
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+                .opacity(Double(1.0 - dismissProgress * 0.7))
+                .ignoresSafeArea()
+
+            ZoomableImageScrollView(
+                image: image,
+                isZoomed: $isZoomed,
+                onSingleTap: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls.toggle()
+                    }
+                }
+            )
+            .ignoresSafeArea()
+            .offset(y: dragOffset.height)
+            .scaleEffect(1.0 - dismissProgress * 0.14)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 16)
+                    .onChanged { value in
+                        guard !isZoomed else { return }
+                        if abs(value.translation.height) > abs(value.translation.width) {
+                            dragOffset = value.translation
+                        }
+                    }
+                    .onEnded { value in
+                        guard !isZoomed else {
+                            dragOffset = .zero
+                            return
+                        }
+                        if abs(value.translation.height) > 110 || abs(value.predictedEndTranslation.height) > 280 {
+                            onDismiss()
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                dragOffset = .zero
+                            }
+                        }
+                    }
+            )
+
+            if showControls {
+                VStack {
+                    HStack {
+                        Button {
+                            onDismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+
+                        Spacer()
+
+                        Text("\(Int(image.size.width * image.scale)) × \(Int(image.size.height * image.scale))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+
+                        Spacer()
+
+                        Button {
+                            showShareSheet = true
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+
+                    Spacer()
+
+                    Text("双击缩放 · 下滑关闭")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.black.opacity(0.35), in: Capsule())
+                        .padding(.bottom, 16)
+                }
+                .transition(.opacity)
+            }
+        }
+        .statusBarHidden(!showControls)
+        .sheet(isPresented: $showShareSheet) {
+            ImageShareSheet(items: [image])
+                .presentationDetents([.medium, .large])
+        }
+    }
+}
+
+private struct ZoomableImageScrollView: UIViewRepresentable {
+    let image: UIImage
+    @Binding var isZoomed: Bool
+    let onSingleTap: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isZoomed: $isZoomed, onSingleTap: onSingleTap)
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scrollView = UIScrollView()
+        scrollView.delegate = context.coordinator
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 6.0
+        scrollView.bouncesZoom = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.backgroundColor = .clear
+        scrollView.contentInsetAdjustmentBehavior = .never
+
+        let imageView = UIImageView(image: image)
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = true
+        scrollView.addSubview(imageView)
+        context.coordinator.imageView = imageView
+        context.coordinator.scrollView = scrollView
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
+
+        return scrollView
+    }
+
+    func updateUIView(_ scrollView: UIScrollView, context: Context) {
+        guard let imageView = context.coordinator.imageView else { return }
+        if imageView.image !== image {
+            imageView.image = image
+            scrollView.zoomScale = 1.0
+        }
+        if scrollView.bounds.size != .zero && scrollView.zoomScale <= 1.01 {
+            imageView.frame = CGRect(origin: .zero, size: scrollView.bounds.size)
+            scrollView.contentSize = scrollView.bounds.size
+        }
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        @Binding var isZoomed: Bool
+        let onSingleTap: () -> Void
+        weak var imageView: UIImageView?
+        weak var scrollView: UIScrollView?
+
+        init(isZoomed: Binding<Bool>, onSingleTap: @escaping () -> Void) {
+            self._isZoomed = isZoomed
+            self.onSingleTap = onSingleTap
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            imageView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            let zoomed = scrollView.zoomScale > 1.02
+            if isZoomed != zoomed {
+                DispatchQueue.main.async { self.isZoomed = zoomed }
+            }
+            guard let imageView else { return }
+            let offsetX = max((scrollView.bounds.width - scrollView.contentSize.width) * 0.5, 0)
+            let offsetY = max((scrollView.bounds.height - scrollView.contentSize.height) * 0.5, 0)
+            imageView.center = CGPoint(
+                x: scrollView.contentSize.width * 0.5 + offsetX,
+                y: scrollView.contentSize.height * 0.5 + offsetY
+            )
+        }
+
+        @objc func handleSingleTap() {
+            onSingleTap()
+        }
+
+        @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+            guard let scrollView, let imageView else { return }
+            if scrollView.zoomScale > 1.05 {
+                scrollView.setZoomScale(1.0, animated: true)
+            } else {
+                let point = recognizer.location(in: imageView)
+                let targetScale: CGFloat = 2.8
+                let w = scrollView.bounds.width / targetScale
+                let h = scrollView.bounds.height / targetScale
+                let zoomRect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
+                scrollView.zoom(to: zoomRect, animated: true)
+            }
+        }
+    }
+}
+
+private struct ImageShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Quota Banner & Detail Sheet
+
+struct QuotaBannerCard: View {
+    let usage: QuotaUsage?
+    let isLoading: Bool
+    let onTap: () -> Void
+    let onRefresh: () -> Void
+
+    private var summaryBuckets: [(label: String, bucket: QuotaBucket)] {
+        guard let groups = usage?.groups else { return [] }
+        var out: [(String, QuotaBucket)] = []
+        for group in groups {
+            let short = group.name.lowercased().contains("gemini") ? "Gemini" : "Claude/GPT"
+            if let fiveH = group.buckets.first(where: { $0.window == "5h" }) {
+                out.append(("\(short) 5h", fiveH))
+            }
+            if let weekly = group.buckets.first(where: { $0.window == "weekly" }) {
+                out.append(("\(short) 周", weekly))
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                        .font(.caption.bold())
+                        .foregroundStyle(.indigo)
+                    Text("Antigravity 剩余额度")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Button(action: onRefresh) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.tertiary)
+                }
+
+                if summaryBuckets.isEmpty {
+                    HStack {
+                        Text(isLoading ? "正在获取最新额度…" : (usage?.error ?? "点击查看账号额度"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 8) {
+                        ForEach(summaryBuckets, id: \.bucket.id) { entry in
+                            QuotaMiniMeter(label: entry.label, percent: entry.bucket.remainingPercent)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                LinearGradient(
+                    colors: [Color.indigo.opacity(0.09), Color.blue.opacity(0.05)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 14)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(Color.indigo.opacity(0.18), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct QuotaMiniMeter: View {
+    let label: String
+    let percent: Int
+
+    private var tint: Color {
+        if percent >= 50 { return .green }
+        if percent >= 20 { return .orange }
+        return .red
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Text("\(percent)%")
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundStyle(tint)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(tint.gradient)
+                        .frame(width: max(4, geo.size.width * CGFloat(max(0, min(100, percent))) / 100.0))
+                }
+            }
+            .frame(height: 5)
+        }
+    }
+}
+
+struct QuotaDetailSheet: View {
+    let usage: QuotaUsage?
+    let isLoading: Bool
+    let onRefresh: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let groups = usage?.groups, !groups.isEmpty {
+                    ForEach(groups) { group in
+                        Section {
+                            ForEach(group.buckets) { bucket in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text(bucketTitle(bucket))
+                                            .font(.subheadline.weight(.semibold))
+                                        Spacer()
+                                        Text("\(bucket.remainingPercent)%")
+                                            .font(.headline.bold().monospacedDigit())
+                                            .foregroundStyle(tint(bucket.remainingPercent))
+                                    }
+                                    ProgressView(value: bucket.remainingFraction)
+                                        .tint(tint(bucket.remainingPercent))
+                                    if let desc = bucket.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    } else if let reset = bucket.resetTime, !reset.isEmpty {
+                                        Text("刷新时间：\(reset)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        } header: {
+                            Text(group.name)
+                        } footer: {
+                            if let desc = group.description, !desc.isEmpty {
+                                Text(desc)
+                            }
+                        }
+                    }
+                } else {
+                    ContentUnavailableView(
+                        isLoading ? "正在刷新额度…" : "暂无额度数据",
+                        systemImage: "gauge.with.dots.needle.33percent",
+                        description: Text(usage?.error ?? "点击右上角刷新按钮从 Mac 获取最新额度。")
+                    )
+                }
+            }
+            .navigationTitle("模型剩余额度")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        onRefresh()
+                    } label: {
+                        if isLoading {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(isLoading)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func bucketTitle(_ bucket: QuotaBucket) -> String {
+        switch bucket.window {
+        case "5h": "5 小时滚动额度"
+        case "weekly": "每周总额度"
+        default: bucket.name
+        }
+    }
+
+    private func tint(_ percent: Int) -> Color {
+        if percent >= 50 { return .green }
+        if percent >= 20 { return .orange }
+        return .red
+    }
+}

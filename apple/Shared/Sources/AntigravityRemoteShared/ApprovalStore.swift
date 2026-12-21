@@ -6,10 +6,36 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
     return items.filter { seen.insert($0.id).inserted }
 }
 
+private let optimisticPrefix = "local_optimistic_"
+
+private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptItem]) -> [TranscriptItem] {
+    guard !incoming.isEmpty else { return existing }
+    let incomingIds = Set(incoming.map(\.id))
+    let incomingUserTexts = Set(
+        incoming
+            .filter { $0.role == .user && $0.kind == .text }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    )
+    let latestIncomingTs = incoming.map(\.timestamp).max() ?? .distantPast
+    let keptExisting = existing.filter { item in
+        if incomingIds.contains(item.id) { return false }
+        if item.id.hasPrefix(optimisticPrefix) {
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if incomingUserTexts.contains(trimmed) || latestIncomingTs > item.timestamp.addingTimeInterval(30) {
+                return false
+            }
+        }
+        return true
+    }
+    var seen: Set<String> = []
+    return (keptExisting + incoming).filter { seen.insert($0.id).inserted }
+}
+
 @Observable @MainActor public final class ApprovalStore {
     public private(set) var connectionState: ConnectionState = .disconnected
     public private(set) var mode: RemoteMode = .desk
     public private(set) var hostName = ""
+    public var codexAvailable: Bool = false
     public private(set) var pendingApprovals: [ApprovalRequest] = []
     public private(set) var recentApprovals: [ApprovalRequest] = []
     public private(set) var pendingQuestions: [RemoteQuestion] = []
@@ -18,6 +44,10 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
     public private(set) var devices: [DeviceInfo] = []
     public private(set) var rules: ApprovalRules?
     public var notificationSettings: NotificationSettings?
+    public private(set) var quotaUsage: QuotaUsage?
+    public private(set) var isLoadingQuota = false
+    public private(set) var availableModels = AvailableModels()
+    public private(set) var workspaces: [WorkspaceFolder] = []
     public private(set) var inFlightApprovalIds: Set<String> = []
     public private(set) var lastError: String?
     public private(set) var activeProfile: HostProfile?
@@ -37,6 +67,8 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
     @ObservationIgnored private var resolved: Set<String> = []
     @ObservationIgnored private var answered: Set<String> = []
     @ObservationIgnored private var stops: [String: TaskStoppedPayload] = [:]
+    @ObservationIgnored private var activeTranscriptIds: Set<String> = []
+    @ObservationIgnored private var mediaCache: [String: Data] = [:]
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var notificationSaveRevision = 0
     @ObservationIgnored private var lastSnapshot: ComplicationSnapshot?
@@ -107,7 +139,13 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
                 case let .event(event):
                     self.apply(event: event)
                     if case .snapshot = event {
-                        Task { [weak self] in await self?.refreshDetails(bridge) }
+                        Task { [weak self] in
+                            guard let self else { return }
+                            await self.refreshDetails(bridge)
+                            for convId in self.activeTranscriptIds {
+                                await self.loadTranscript(conversationId: convId)
+                            }
+                        }
                     }
                 }
             }
@@ -129,6 +167,7 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
         connectionState = .disconnected
         mode = .desk
         hostName = ""
+        codexAvailable = false
         pendingApprovals = []
         recentApprovals = []
         pendingQuestions = []
@@ -184,10 +223,16 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
                 record(approval)
             }
         case let .conversationUpdated(conversation):
+            if let idx = conversations.firstIndex(where: { $0.id == conversation.id }), conversations[idx] == conversation {
+                return
+            }
             conversations = unique([conversation] + conversations).sorted { $0.updatedAt > $1.updatedAt }
             if conversation.runState == .running { stops[conversation.id] = nil }
         case let .transcriptDelta(delta):
-            transcriptsByConversation[delta.conversationId] = unique((transcriptsByConversation[delta.conversationId] ?? []) + delta.items)
+            transcriptsByConversation[delta.conversationId] = mergeTranscript(
+                existing: transcriptsByConversation[delta.conversationId] ?? [],
+                incoming: delta.items
+            )
             return
         case let .taskStopped(payload):
             guard stops[payload.conversationId] != payload else { return }
@@ -245,6 +290,7 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
         lastError = nil
         var before = revision
         _ = await perform(bridge, { try await bridge.fetchStatus() }) { status in
+            codexAvailable = status.codexAvailable ?? false
             if before == revision { mode = status.mode; hostName = status.hostName }
         }
         before = revision
@@ -252,7 +298,7 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
             if before == revision { pendingApprovals = unique(values.filter { $0.status == .pending && !resolved.contains($0.id) }) }
         }
         before = revision
-        _ = await perform(bridge, { try await bridge.fetchConversations() }) { values in
+        _ = await perform(bridge, { try await bridge.fetchConversations(limit: 50) }) { values in
             if before == revision { conversations = unique(values) }
         }
         saveSnapshot()
@@ -312,6 +358,35 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
         return await perform(bridge, { try await bridge.updateRules(rules) }) { self.rules = $0 }
     }
 
+    public func setAutoApproveSafe(_ enabled: Bool) async -> Bool {
+        guard var current = rules else { return false }
+        current.autoApproveSafe = enabled
+        return await saveRules(current)
+    }
+
+    public func loadMedia(path: String) async -> Data? {
+        if let cached = mediaCache[path] { return cached }
+        guard let bridge = client else { return nil }
+        guard let bytes = try? await bridge.fetchMedia(path: path), client === bridge else { return nil }
+        if mediaCache.count > 40 { mediaCache.removeAll(keepingCapacity: true) }
+        mediaCache[path] = bytes
+        return bytes
+    }
+
+    public func uploadMedia(data: Data, mimeType: String = "image/jpeg", conversationId: String? = nil) async -> TranscriptImage? {
+        guard let bridge = client else { return nil }
+        do {
+            let uploaded = try await bridge.uploadMedia(data: data, mimeType: mimeType, conversationId: conversationId)
+            guard client === bridge else { return nil }
+            if mediaCache.count > 40 { mediaCache.removeAll(keepingCapacity: true) }
+            mediaCache[uploaded.path] = data
+            return TranscriptImage(path: uploaded.path, mimeType: uploaded.mimeType)
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
     private func refreshNotificationSettings(_ bridge: LanBridgeClient) async {
         let before = notificationSaveRevision
         _ = await perform(bridge, { try await bridge.fetchNotificationSettings() }) {
@@ -343,22 +418,100 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
 
     public func loadTranscript(conversationId: String) async {
         guard let bridge = client else { return }
-        _ = await perform(bridge, { try await bridge.fetchTranscript(conversationId: conversationId) }) { items in
-            transcriptsByConversation[conversationId] = unique(items + (transcriptsByConversation[conversationId] ?? []))
+        _ = await perform(bridge, { try await bridge.fetchTranscript(conversationId: conversationId, limit: 80) }) { items in
+            transcriptsByConversation[conversationId] = mergeTranscript(
+                existing: transcriptsByConversation[conversationId] ?? [],
+                incoming: items
+            )
         }
     }
 
-    public func subscribeTranscript(conversationId: String) async { await client?.subscribe(conversationId: conversationId) }
-    public func unsubscribeTranscript(conversationId: String) async { await client?.unsubscribe(conversationId: conversationId) }
-
-    public func sendMessage(conversationId: String, text: String) async -> Bool {
-        guard let bridge = client else { return false }
-        return await perform(bridge, { try await bridge.sendMessage(conversationId: conversationId, text: text) }) { _ in }
+    public func subscribeTranscript(conversationId: String) async {
+        activeTranscriptIds.insert(conversationId)
+        await client?.subscribe(conversationId: conversationId)
     }
 
-    public func createConversation(prompt: String, title: String? = nil) async -> Bool {
+    public func unsubscribeTranscript(conversationId: String) async {
+        activeTranscriptIds.remove(conversationId)
+        await client?.unsubscribe(conversationId: conversationId)
+    }
+
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = []) async -> Bool {
         guard let bridge = client else { return false }
-        return await perform(bridge, { try await bridge.createConversation(prompt: prompt, title: title) }) { _ in }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !images.isEmpty else { return false }
+        let imagePaths = images.map(\.path)
+        let ok = await perform(bridge, {
+            try await bridge.sendMessage(
+                conversationId: conversationId,
+                text: trimmed,
+                model: model,
+                images: imagePaths.isEmpty ? nil : imagePaths
+            )
+        }) { _ in
+            let optimistic = TranscriptItem(
+                id: optimisticPrefix + UUID().uuidString,
+                conversationId: conversationId,
+                role: .user,
+                kind: .text,
+                text: trimmed.isEmpty ? "[图片]" : trimmed,
+                images: images.isEmpty ? nil : images,
+                timestamp: Date()
+            )
+            transcriptsByConversation[conversationId] = mergeTranscript(
+                existing: transcriptsByConversation[conversationId] ?? [],
+                incoming: [optimistic]
+            )
+        }
+        if ok {
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1.5))
+                guard let self, self.client === bridge, !Task.isCancelled else { return }
+                await self.loadTranscript(conversationId: conversationId)
+            }
+        }
+        return ok
+    }
+
+    public func createConversation(prompt: String, title: String? = nil, provider: AgentProvider? = nil,
+                                   cwd: String? = nil, sandbox: String? = nil,
+                                   model: String? = nil, target: String? = nil) async -> Bool {
+        guard let bridge = client else { return false }
+        return await perform(bridge, {
+            try await bridge.createConversation(
+                prompt: prompt,
+                title: title,
+                provider: provider,
+                cwd: cwd,
+                sandbox: sandbox,
+                model: model,
+                target: target
+            )
+        }) { _ in }
+    }
+
+    public func refreshQuota(force: Bool = false) async {
+        guard let bridge = client else { return }
+        isLoadingQuota = true
+        defer { isLoadingQuota = false }
+        if let usage = try? await bridge.fetchUsage(refresh: force), client === bridge {
+            quotaUsage = usage
+        }
+    }
+
+    public func refreshModelsAndWorkspaces(force: Bool = false) async {
+        guard let bridge = client else { return }
+        async let modelsTask = try? bridge.fetchModels(refresh: force)
+        async let workspacesTask = try? bridge.fetchWorkspaces()
+        let (models, folders) = await (modelsTask, workspacesTask)
+        guard client === bridge else { return }
+        if let models { availableModels = models }
+        if let folders { workspaces = folders }
+    }
+
+    public func cancelConversation(id: String) async -> Bool {
+        guard let bridge = client else { return false }
+        return await perform(bridge, { try await bridge.cancelConversation(id: id) }) { _ in }
     }
 
     public func answerQuestion(id: String, selectedOption: String?, freeText: String? = nil) async -> Bool {

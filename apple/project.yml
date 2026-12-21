@@ -1,9 +1,8 @@
 name: AntigravityLANRemote
 options:
-  bundleIdPrefix: com.antigravity.lanremote
+  bundleIdPrefix: com.example.lanremote
   deploymentTarget:
     iOS: "17.0"
-    watchOS: "10.0"
   xcodeVersion: "16.0"
 
 packages:
@@ -37,83 +36,13 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         UILaunchScreen: {}
-    entitlements:
-      path: iOSApp/iOSApp.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.com.antigravity.lanremote
     dependencies:
       - package: AntigravityRemoteShared
         product: AntigravityRemoteShared
-      - target: AntigravityRemoteWatch
-        embed: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.antigravity.lanremote.ios
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.lanremote.ios
         PRODUCT_NAME: Antigravity Remote
         TARGETED_DEVICE_FAMILY: "1,2"
-
-  AntigravityRemoteWatch:
-    type: application
-    platform: watchOS
-    sources:
-      - path: WatchApp
-        excludes:
-          - Info.plist
-    info:
-      path: WatchApp/Info.plist
-      properties:
-        CFBundleDisplayName: Antigravity
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        WKApplication: true
-        WKCompanionAppBundleIdentifier: $(WKCOMPANION_APP_BUNDLE_IDENTIFIER)
-        NSLocalNetworkUsageDescription: Used to connect directly over Wi-Fi to Antigravity LAN Remote on your Mac for low-latency tool approval.
-        NSBonjourServices:
-          - _agyremote._tcp
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
-    entitlements:
-      path: WatchApp/WatchApp.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.com.antigravity.lanremote
-    dependencies:
-      - package: AntigravityRemoteShared
-        product: AntigravityRemoteShared
-      - target: AntigravityRemoteWatchComplications
-        embed: true
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.antigravity.lanremote.ios.watchkitapp
-        PRODUCT_NAME: Antigravity Watch
-        WKAPPLICATION: YES
-        WKCOMPANION_APP_BUNDLE_IDENTIFIER: com.antigravity.lanremote.ios
-
-  AntigravityRemoteWatchComplications:
-    type: app-extension
-    platform: watchOS
-    sources:
-      - path: WatchComplications
-        excludes:
-          - Info.plist
-    info:
-      path: WatchComplications/Info.plist
-      properties:
-        CFBundleDisplayName: Antigravity Complications
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.widgetkit-extension
-    entitlements:
-      path: WatchComplications/WatchComplications.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.com.antigravity.lanremote
-    dependencies:
-      - package: AntigravityRemoteShared
-        product: AntigravityRemoteShared
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.antigravity.lanremote.ios.watchkitapp.complications
-        PRODUCT_NAME: Antigravity Watch Complications

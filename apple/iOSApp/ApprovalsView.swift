@@ -157,6 +157,27 @@ struct ApprovalsView: View {
                 .frame(width: 124)
                 .disabled(store.activeProfile == nil)
             }
+
+            if let rules = store.rules {
+                Toggle(isOn: Binding(
+                    get: { rules.autoApproveSafe },
+                    set: { enabled in
+                        Task { _ = await store.setAutoApproveSafe(enabled) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("自动审批（仅拦截高危命令）", systemImage: "bolt.shield.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(rules.autoApproveSafe ? .indigo : .primary)
+                        Text(rules.autoApproveSafe
+                             ? "已开启：仅 rm / sudo / force push / reset --hard 等高危命令需要审批"
+                             : "已关闭：普通写操作与未加白命令会推送到此处审批")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(.indigo)
+            }
         }
     }
 

@@ -124,8 +124,15 @@ public struct ApprovalResolvedPayload: Codable, Sendable, Equatable {
     }
 }
 
+public enum AgentProvider: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case antigravity
+    case codex
+}
+
 public struct ConversationSummary: Codable, Sendable, Equatable, Identifiable {
     public var id: String
+    public var provider: AgentProvider?
+    public var effectiveProvider: AgentProvider { provider ?? .antigravity }
     public var title: String
     public var projectPath: String?
     public var runState: ConversationRunState
@@ -140,15 +147,28 @@ public struct ConversationSummary: Codable, Sendable, Equatable, Identifiable {
         runState: ConversationRunState,
         pendingApprovalCount: Int,
         lastMessagePreview: String? = nil,
-        updatedAt: Date
+        updatedAt: Date,
+        provider: AgentProvider? = nil
     ) {
         self.id = id
+        self.provider = provider
         self.title = title
         self.projectPath = projectPath
         self.runState = runState
         self.pendingApprovalCount = pendingApprovalCount
         self.lastMessagePreview = lastMessagePreview
         self.updatedAt = updatedAt
+    }
+}
+
+public struct TranscriptImage: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { path }
+    public var path: String
+    public var mimeType: String?
+
+    public init(path: String, mimeType: String? = nil) {
+        self.path = path
+        self.mimeType = mimeType
     }
 }
 
@@ -160,6 +180,7 @@ public struct TranscriptItem: Codable, Sendable, Equatable, Identifiable {
     public var text: String
     public var toolName: String?
     public var toolStatus: String?
+    public var images: [TranscriptImage]?
     public var timestamp: Date
 
     public init(
@@ -170,6 +191,7 @@ public struct TranscriptItem: Codable, Sendable, Equatable, Identifiable {
         text: String,
         toolName: String? = nil,
         toolStatus: String? = nil,
+        images: [TranscriptImage]? = nil,
         timestamp: Date
     ) {
         self.id = id
@@ -179,6 +201,7 @@ public struct TranscriptItem: Codable, Sendable, Equatable, Identifiable {
         self.text = text
         self.toolName = toolName
         self.toolStatus = toolStatus
+        self.images = images
         self.timestamp = timestamp
     }
 }
@@ -316,6 +339,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
     public var onlineDeviceCount: Int
     public var pendingApprovalCount: Int
     public var activeConversationCount: Int
+    public var codexAvailable: Bool?
 
     public init(
         mode: RemoteMode,
@@ -323,7 +347,8 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         bridgeId: String,
         onlineDeviceCount: Int,
         pendingApprovalCount: Int,
-        activeConversationCount: Int
+        activeConversationCount: Int,
+        codexAvailable: Bool? = nil
     ) {
         self.mode = mode
         self.hostName = hostName
@@ -331,6 +356,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         self.onlineDeviceCount = onlineDeviceCount
         self.pendingApprovalCount = pendingApprovalCount
         self.activeConversationCount = activeConversationCount
+        self.codexAvailable = codexAvailable
     }
 }
 
@@ -350,6 +376,7 @@ public struct ProjectRuleOverride: Codable, Sendable, Equatable {
 public struct ApprovalRules: Codable, Sendable, Equatable {
     public var autoAllowReadOnly: Bool
     public var respectHostTurboMode: Bool
+    public var autoApproveSafe: Bool
     public var readOnlyTools: [String]
     public var allowCommandPatterns: [String]
     public var denyCommandPatterns: [String]
@@ -359,6 +386,7 @@ public struct ApprovalRules: Codable, Sendable, Equatable {
     public init(
         autoAllowReadOnly: Bool,
         respectHostTurboMode: Bool = true,
+        autoApproveSafe: Bool = false,
         readOnlyTools: [String],
         allowCommandPatterns: [String],
         denyCommandPatterns: [String],
@@ -367,6 +395,7 @@ public struct ApprovalRules: Codable, Sendable, Equatable {
     ) {
         self.autoAllowReadOnly = autoAllowReadOnly
         self.respectHostTurboMode = respectHostTurboMode
+        self.autoApproveSafe = autoApproveSafe
         self.readOnlyTools = readOnlyTools
         self.allowCommandPatterns = allowCommandPatterns
         self.denyCommandPatterns = denyCommandPatterns
@@ -377,6 +406,7 @@ public struct ApprovalRules: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case autoAllowReadOnly
         case respectHostTurboMode
+        case autoApproveSafe
         case readOnlyTools
         case allowCommandPatterns
         case denyCommandPatterns
@@ -388,6 +418,7 @@ public struct ApprovalRules: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         autoAllowReadOnly = try container.decode(Bool.self, forKey: .autoAllowReadOnly)
         respectHostTurboMode = try container.decodeIfPresent(Bool.self, forKey: .respectHostTurboMode) ?? true
+        autoApproveSafe = try container.decodeIfPresent(Bool.self, forKey: .autoApproveSafe) ?? false
         readOnlyTools = try container.decode([String].self, forKey: .readOnlyTools)
         allowCommandPatterns = try container.decode([String].self, forKey: .allowCommandPatterns)
         denyCommandPatterns = try container.decode([String].self, forKey: .denyCommandPatterns)
@@ -490,6 +521,40 @@ public struct BridgeErrorEnvelope: Codable, Sendable, Equatable {
     }
 }
 
+public struct RemoteEndpoint: Codable, Sendable, Equatable, Hashable {
+    public var host: String
+    public var port: Int
+    public var tlsFingerprint: String?
+
+    public init(host: String, port: Int = 443, tlsFingerprint: String? = nil) {
+        self.host = host
+        self.port = port
+        self.tlsFingerprint = tlsFingerprint
+    }
+}
+
+public enum ConnectionPreference: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case auto
+    case remoteFirst
+    case remoteOnly
+}
+
+public struct BridgeEndpoint: Sendable, Equatable, Hashable {
+    public var host: String
+    public var port: Int
+    public var useTLS: Bool
+    public var tlsFingerprint: String?
+    public var isRemote: Bool
+
+    public init(host: String, port: Int, useTLS: Bool, tlsFingerprint: String? = nil, isRemote: Bool = false) {
+        self.host = host
+        self.port = port
+        self.useTLS = useTLS
+        self.tlsFingerprint = tlsFingerprint
+        self.isRemote = isRemote
+    }
+}
+
 public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable {
     public var id: String
     public var hostName: String
@@ -501,6 +566,10 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable 
     public var useTLS: Bool
     public var tlsFingerprint: String?
     public var lastConnectedAt: Date?
+    public var remoteEndpoint: RemoteEndpoint?
+    public var connectionPreference: ConnectionPreference?
+
+    public var effectiveConnectionPreference: ConnectionPreference { connectionPreference ?? .auto }
 
     public init(
         id: String,
@@ -512,7 +581,9 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable 
         deviceToken: String,
         useTLS: Bool,
         tlsFingerprint: String? = nil,
-        lastConnectedAt: Date? = nil
+        lastConnectedAt: Date? = nil,
+        remoteEndpoint: RemoteEndpoint? = nil,
+        connectionPreference: ConnectionPreference? = nil
     ) {
         self.id = id
         self.hostName = hostName
@@ -524,6 +595,8 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable 
         self.useTLS = useTLS
         self.tlsFingerprint = tlsFingerprint
         self.lastConnectedAt = lastConnectedAt
+        self.remoteEndpoint = remoteEndpoint
+        self.connectionPreference = connectionPreference
     }
 }
 
@@ -634,5 +707,105 @@ public struct DiscoveredBridge: Identifiable, Sendable, Equatable, Hashable {
         self.port = port
         self.bridgeId = bridgeId
         self.protocolVersion = protocolVersion
+    }
+}
+
+public struct QuotaBucket: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var window: String
+    public var remainingFraction: Double
+    public var remainingPercent: Int
+    public var resetTime: String?
+    public var description: String?
+
+    public init(
+        id: String,
+        name: String,
+        window: String,
+        remainingFraction: Double,
+        remainingPercent: Int,
+        resetTime: String? = nil,
+        description: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.window = window
+        self.remainingFraction = remainingFraction
+        self.remainingPercent = remainingPercent
+        self.resetTime = resetTime
+        self.description = description
+    }
+}
+
+public struct QuotaGroup: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { name }
+    public var name: String
+    public var description: String?
+    public var buckets: [QuotaBucket]
+
+    public init(name: String, description: String? = nil, buckets: [QuotaBucket]) {
+        self.name = name
+        self.description = description
+        self.buckets = buckets
+    }
+}
+
+public struct QuotaUsage: Codable, Sendable, Equatable {
+    public var available: Bool
+    public var fetchedAt: String?
+    public var description: String?
+    public var groups: [QuotaGroup]
+    public var error: String?
+
+    public init(
+        available: Bool,
+        fetchedAt: String? = nil,
+        description: String? = nil,
+        groups: [QuotaGroup] = [],
+        error: String? = nil
+    ) {
+        self.available = available
+        self.fetchedAt = fetchedAt
+        self.description = description
+        self.groups = groups
+        self.error = error
+    }
+}
+
+public struct ModelOption: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public var id: String
+    public var label: String
+
+    public init(id: String, label: String) {
+        self.id = id
+        self.label = label
+    }
+}
+
+public struct AvailableModels: Codable, Sendable, Equatable {
+    public var fetchedAt: String?
+    public var antigravity: [ModelOption]
+    public var codex: [ModelOption]
+
+    public init(fetchedAt: String? = nil, antigravity: [ModelOption] = [], codex: [ModelOption] = []) {
+        self.fetchedAt = fetchedAt
+        self.antigravity = antigravity
+        self.codex = codex
+    }
+}
+
+public struct WorkspaceFolder: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public var id: String { path }
+    public var path: String
+    public var name: String
+    public var lastUsedAt: String?
+    public var conversationCount: Int
+
+    public init(path: String, name: String, lastUsedAt: String? = nil, conversationCount: Int = 0) {
+        self.path = path
+        self.name = name
+        self.lastUsedAt = lastUsedAt
+        self.conversationCount = conversationCount
     }
 }
