@@ -389,24 +389,14 @@ export class Codex {
     if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
     if (this.activeRuns.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy');
     const cwd = directory(session.projectPath) ? session.projectPath : homedir();
-    // For Codex Desktop sessions without a model override, try official `codex queue --resume`
-    // first so messages integrate directly into the running Codex Desktop thread.
-    if (this.desktopIds.has(id) && !model && this.bin && !this.closed) {
-      try {
-        await execFileAsync(
-          this.bin,
-          ['queue', '--thread', raw, '--message', text, '--resume', '-C', cwd],
-          { cwd, env: { ...process.env, CODEX_HOME: this.dir }, timeout: 15000 }
-        );
-        this.update(id, {
-          runState: 'running',
-          lastMessagePreview: firstLine(text).slice(0, 240),
-          updatedAt: new Date().toISOString(),
-        });
-        return { ok: true, conversationId: id, provider: 'codex', via: 'codex-queue' };
-      } catch {
-        // Fall back to `codex exec resume` if local app-server daemon isn't reachable.
-      }
+    // For Codex Desktop / app-server threads, always resume through the running local daemon
+    // (`--remote unix://`) so we don't collide with the daemon's active thread writer lock.
+    if (this.desktopIds.has(id) && this.hasDaemonSocket() && this.bin && !this.closed) {
+      const remoteArgs = [
+        'exec', '--remote', 'unix://', '--json', '--color', 'never',
+        ...(model ? ['-m', model] : []), 'resume', raw, '-',
+      ];
+      return this.launch(remoteArgs, cwd, text, { id });
     }
     const args = ['exec', 'resume', '--all', '--json', '--skip-git-repo-check', ...(model ? ['-m', model] : []), raw, '-'];
     return this.launch(args, cwd, text, { id });
