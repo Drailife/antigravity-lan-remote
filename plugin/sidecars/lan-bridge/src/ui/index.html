@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Antigravity LAN Remote</title>
+    <link rel="stylesheet" href="/ui/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot" id="conn-dot" data-state="disconnected"></span>
+          <div>
+            <h1 id="host-title">Antigravity LAN Remote</h1>
+            <p class="subtitle" id="host-subtitle">Connecting to local bridge…</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <div class="mode-switch" role="group" aria-label="Approval Mode">
+            <button id="btn-mode-desk" class="seg-btn" type="button" data-mode="desk">在桌模式</button>
+            <button id="btn-mode-remote" class="seg-btn" type="button" data-mode="remote">离开模式</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- LAN Mobile Pairing Gate (shown only on non-loopback browsers until paired) -->
+      <section id="lan-pair-gate" class="card hidden">
+        <div class="card-head">
+          <h2>配对到 Mac Bridge</h2>
+          <span class="badge badge-info">LAN Web Client</span>
+        </div>
+        <p class="muted">请在 Mac 端 Antigravity 右侧面板点击「添加设备」，输入 6 位动态配对码完成绑定。</p>
+        <form id="lan-pair-form" class="stack">
+          <label class="field">
+            <span>6 位配对码</span>
+            <input id="lan-pair-code" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="123456" required />
+          </label>
+          <label class="field">
+            <span>设备名称</span>
+            <input id="lan-device-name" type="text" placeholder="iPhone Safari" value="Mobile Safari" required />
+          </label>
+          <button class="btn btn-primary" type="submit">配对并连接</button>
+          <p id="lan-pair-error" class="error-text hidden"></p>
+        </form>
+      </section>
+
+      <!-- Main Dashboard -->
+      <main id="dashboard" class="grid">
+        <!-- Status KPI Strip -->
+        <section class="kpi-strip">
+          <div class="kpi">
+            <span class="kpi-label">待审批</span>
+            <strong class="kpi-value" id="kpi-pending">0</strong>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">活跃会话</span>
+            <strong class="kpi-value" id="kpi-conversations">0</strong>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">在线设备</span>
+            <strong class="kpi-value" id="kpi-devices">0</strong>
+          </div>
+        </section>
+
+        <!-- Pending Approvals & Remote Questions -->
+        <section class="card" id="approvals-card">
+          <div class="card-head">
+            <h2>待审批队列</h2>
+            <span class="badge" id="approvals-count-badge">0</span>
+          </div>
+          <div id="approvals-list" class="stack">
+            <p class="empty">当前没有待审批的工具调用。</p>
+          </div>
+        </section>
+
+        <section class="card hidden" id="questions-card">
+          <div class="card-head">
+            <h2>远程问答（MCP）</h2>
+            <span class="badge badge-info" id="questions-count-badge">0</span>
+          </div>
+          <div id="questions-list" class="stack"></div>
+        </section>
+
+        <!-- Mac Admin Pairing & Network (Loopback only) -->
+        <section class="card" id="pairing-card">
+          <div class="card-head">
+            <h2>设备配对与局域网地址</h2>
+            <button id="btn-start-pair" class="btn btn-primary btn-sm" type="button">添加设备</button>
+          </div>
+          <div id="pair-active-box" class="pair-box hidden">
+            <div id="qr-container" class="qr-box" aria-label="Pairing QR Code"></div>
+            <div class="pair-meta">
+              <div class="pair-code" id="pair-code-display">------</div>
+              <p class="muted" id="pair-countdown">有效剩余 120s</p>
+              <code class="mono-small" id="pair-uri-display"></code>
+              <button id="btn-cancel-pair" class="btn btn-ghost btn-sm" type="button">取消配对</button>
+            </div>
+          </div>
+          <div class="addr-list" id="network-addresses"></div>
+        </section>
+
+        <!-- Conversations -->
+        <section class="card" id="conversations-card">
+          <div class="card-head">
+            <h2>活跃会话</h2>
+            <button id="btn-refresh-convs" class="btn btn-ghost btn-sm" type="button">刷新</button>
+          </div>
+          <div id="conversations-list" class="stack">
+            <p class="empty">暂无会话记录。</p>
+          </div>
+          <form id="new-conv-form" class="inline-form">
+            <input id="new-conv-prompt" type="text" placeholder="输入 Prompt 发起新会话…" />
+            <button class="btn btn-primary btn-sm" type="submit">新建</button>
+          </form>
+        </section>
+
+        <!-- Paired Devices -->
+        <section class="card" id="devices-card">
+          <div class="card-head">
+            <h2>已配对设备</h2>
+            <button id="btn-unpair-self" class="btn btn-ghost btn-sm hidden" type="button">退出当前设备</button>
+          </div>
+          <div id="devices-list" class="stack">
+            <p class="empty">尚未配对任何设备。</p>
+          </div>
+        </section>
+
+        <!-- Bark Push Notifications -->
+        <section class="card" id="bark-card">
+          <div class="card-head">
+            <h2>Bark 离线推送</h2>
+            <div class="approval-actions">
+              <button id="btn-test-bark" class="btn btn-ghost btn-sm" type="button">测试推送</button>
+              <button id="btn-save-bark" class="btn btn-primary btn-sm" type="button">保存</button>
+            </div>
+          </div>
+          <div class="stack">
+            <label class="toggle-row">
+              <span>启用 Bark 推送（iPhone 锁屏/手表离线必达）</span>
+              <input id="bark-enabled" type="checkbox" />
+            </label>
+            <label class="field">
+              <span>Bark 推送链接或 Device Key（支持直接粘贴 https://api.day.app/你的Key）</span>
+              <input id="bark-endpoint" type="text" placeholder="https://api.day.app/YourDeviceKey" />
+            </label>
+            <label class="field">
+              <span>分组名称</span>
+              <input id="bark-group" type="text" value="Antigravity" placeholder="Antigravity" />
+            </label>
+            <label class="toggle-row">
+              <span>任务完成 / AI 回复结束时推送</span>
+              <input id="bark-on-stop" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span>需要远程审批 / MCP 提问时推送</span>
+              <input id="bark-on-approval" type="checkbox" checked />
+            </label>
+            <p id="bark-status" class="muted"></p>
+          </div>
+        </section>
+
+        <!-- Rules Quick Config -->
+        <section class="card" id="rules-card">
+          <div class="card-head">
+            <h2>审批过滤规则</h2>
+            <button id="btn-save-rules" class="btn btn-primary btn-sm" type="button">保存规则</button>
+          </div>
+          <div class="stack">
+            <label class="toggle-row">
+              <span>跟随 Antigravity Turbo 模式（开启 Turbo 时自动交由电脑执行，不向手机弹窗）</span>
+              <input id="rule-respect-turbo" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span>自动放行只读工具（read_file / search_web / update_focus 等）</span>
+              <input id="rule-auto-readonly" type="checkbox" checked />
+            </label>
+            <label class="field">
+              <span>白名单命令正则（每行一条，自动放行）</span>
+              <textarea id="rule-allow-patterns" rows="3" placeholder="^git (status|diff|log)"></textarea>
+            </label>
+            <label class="field">
+              <span>硬拒绝命令正则（每行一条，直接拒绝）</span>
+              <textarea id="rule-deny-patterns" rows="2" placeholder="rm -rf /"></textarea>
+            </label>
+            <p id="rules-status" class="muted"></p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script defer src="/ui/qr.js"></script>
+    <script defer src="/ui/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "antigravity-lan-remote": {
+      "command": "/bin/sh",
+      "args": [
+        "./mcp/run-mcp.sh"
+      ]
+    }
+  }
+}

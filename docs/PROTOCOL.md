@@ -1,0 +1,211 @@
+# 通信协议规范（PROTOCOL.md）
+
+本文档定义 Mac Sidecar（`lan-bridge`）与 iOS / watchOS 客户端之间的 **HTTP REST API** 与 **WebSocket 实时协议**（Protocol Version `1`）。所有字段均使用 **camelCase**，时间戳统一使用 **ISO 8601 UTC 字符串**（如 `2026-12-08T07:10:00.000Z`）。
+
+---
+
+## 1. 基础约定
+
+- **Base URL**：`http://<mac-lan-ip>:<port>`（默认端口 `18765`）
+- **WebSocket URL**：`ws://<mac-lan-ip>:<port>/ws`
+- **鉴权 Header**（除 `/api/v1/health` 与 `/api/v1/pair` 外必须携带）：
+  ```http
+  Authorization: Bearer <deviceToken>
+  X-Client-Platform: ios | watchos | web
+  X-Protocol-Version: 1
+  ```
+- **统一错误响应格式**：
+  ```json
+  {
+    "error": {
+      "code": "APPROVAL_ALREADY_RESOLVED",
+      "message": "This approval request was already decided by another device.",
+      "details": {}
+    }
+  }
+  ```
+
+常见错误码：
+- `UNAUTHORIZED` (401)：Token 无效或已撤销
+- `FORBIDDEN_NETWORK` (403)：来源 IP 不在允许的私网网段
+- `PAIR_CODE_INVALID` / `PAIR_CODE_EXPIRED` / `PAIR_CODE_LOCKED` (400/429)
+- `APPROVAL_NOT_FOUND` (404) / `APPROVAL_ALREADY_RESOLVED` (409)
+- `CONVERSATION_NOT_FOUND` (404)
+- `AGENTAPI_UNAVAILABLE` (503)：Sidecar 无法调用 `agentapi` 或未配置 `projectId`
+
+---
+
+## 2. 核心数据模型
+
+### 2.1 `ApprovalRequest`
+
+```json
+{
+  "id": "apr_01J...",
+  "conversationId": "14baeb07-f7f5-485a-a096-5726874f9d96",
+  "conversationTitle": "Fix remote control proxy",
+  "stepIdx": 19,
+  "toolName": "run_command",
+  "riskLevel": "medium",
+  "summary": "./gradlew assembleDebug",
+  "redactedPreview": "./gradlew assembleDebug",
+  "cwd": "/Users/troyng/Project/XbotGo-Android",
+  "args": {
+    "CommandLine": "./gradlew assembleDebug"
+  },
+  "status": "pending",
+  "createdAt": "2026-12-08T07:10:00.000Z",
+  "expiresAt": "2026-12-08T07:12:00.000Z",
+  "resolvedAt": null,
+  "resolvedBy": null,
+  "decision": null
+}
+```
+
+- `riskLevel`：`"low"` | `"medium"` | `"high"`（Sidecar 基于启发式规则标注，如包含 `rm -rf`、`git push --force`、`sudo`、跨目录写文件为 `"high"`）
+- `status`：`"pending"` | `"approved"` | `"denied"` | `"deferred_to_mac"` | `"expired"`
+
+### 2.2 审批状态机
+
+```mermaid
+stateDiagram-v2
+  [*] --> pending: PreToolUse 命中需审批规则
+  pending --> approved: 任意设备提交 allow
+  pending --> denied: 任意设备提交 deny
+  pending --> deferred_to_mac: 设备提交 ask 或切回在桌模式
+  pending --> expired: 达到 expiresAt 软超时 (自动回退 Hook -> ask)
+  approved --> [*]
+  denied --> [*]
+  deferred_to_mac --> [*]
+  expired --> [*]
+```
+
+> **幂等与并发规则**：当 iPhone 与 Apple Watch 同时收到同一条审批并几乎同时点击时，Sidecar 仅接受**第一笔有效决策**，立刻向所有客户端广播 `approval.resolved`，第二笔请求返回 `409 APPROVAL_ALREADY_RESOLVED`（客户端静默刷新状态即可，不报崩溃错误）。
+
+### 2.3 `ConversationSummary`
+
+```json
+{
+  "id": "14baeb07-f7f5-485a-a096-5726874f9d96",
+  "title": "Fix remote control proxy",
+  "projectPath": "/Users/troyng/Project/XbotGo-Android",
+  "runState": "running",
+  "pendingApprovalCount": 1,
+  "lastMessagePreview": "Running gradle build...",
+  "updatedAt": "2026-12-08T07:10:05.000Z"
+}
+```
+
+- `runState`：`"idle"` | `"running"` | `"cancelling"` | `"waiting_approval"`
+
+### 2.4 `TranscriptItem`
+
+```json
+{
+  "id": "evt_104",
+  "conversationId": "14baeb07-f7f5-485a-a096-5726874f9d96",
+  "role": "assistant",
+  "kind": "text",
+  "text": "构建已完成，所有 42 个单元测试通过。",
+  "toolName": null,
+  "toolStatus": null,
+  "timestamp": "2026-12-08T07:10:12.000Z"
+}
+```
+
+- `role`：`"user"` | `"assistant"` | `"tool"` | `"system"`
+- `kind`：`"text"` | `"tool_call"` | `"tool_result"` | `"error"` | `"status"`
+
+---
+
+## 3. HTTP REST API 清单
+
+### 3.1 健康检查与配对
+
+| 方法与路径 | 鉴权 | 说明 |
+| :--- | :--- | :--- |
+| `GET /api/v1/health` | 无 | 返回 `bridgeId`、`hostName`、`protocolVersion`、`remoteMode`（`remote` \| `desk`）、`pairingActive` |
+| `POST /api/v1/pair` | 配对码 | 请求体：`{ "pairCode": "123456", "deviceName": "Troy's iPhone", "deviceType": "ios", "devicePublicId": "<uuid>" }`；返回：`{ "deviceId": "...", "deviceToken": "...", "bridgeId": "...", "hostName": "..." }` |
+| `GET /api/v1/devices` | Bearer | 列出已配对设备（含在线状态、最后活跃时间） |
+| `DELETE /api/v1/devices/:deviceId` | Bearer | 撤销指定设备 Token |
+
+### 3.2 模式与审批
+
+| 方法与路径 | 鉴权 | 说明 |
+| :--- | :--- | :--- |
+| `GET /api/v1/status` | Bearer | 返回当前模式（`remote` \| `desk`）、在线设备数、待审批数量、活跃会话数 |
+| `PUT /api/v1/mode` | Bearer | 切换模式：`{ "mode": "remote" \| "desk" }`。切到 `desk` 时，所有待审批可选择自动 `deferred_to_mac` |
+| `GET /api/v1/approvals?status=pending` | Bearer | 拉取审批列表（支持 `pending` / `recent`） |
+| `POST /api/v1/approvals/:id/decision` | Bearer | 提交审批决定：`{ "decision": "allow" \| "deny" \| "ask", "reason": "optional", "rememberRule": false }` |
+| `GET /api/v1/rules` | Bearer | 获取自动放行 / 审批 / 拒绝过滤规则配置 |
+| `PUT /api/v1/rules` | Bearer | 更新过滤规则配置 |
+| `GET /api/v1/notifications` | Bearer | 获取离线推送配置（Bark 服务器地址、Device Key、分组与事件开关） |
+| `PUT /api/v1/notifications` | Bearer | 更新离线推送配置 |
+| `POST /api/v1/notifications/test` | Bearer | 立即触发一条 Bark 测试推送并返回 `{ "ok": true \| false, "error"?: "..." }` |
+
+### 3.3 会话管理与发消息
+
+| 方法与路径 | 鉴权 | 说明 |
+| :--- | :--- | :--- |
+| `GET /api/v1/conversations?limit=20` | Bearer | 列出最近会话（按 `updatedAt` 倒序） |
+| `GET /api/v1/conversations/:id/transcript?afterEventId=&limit=50` | Bearer | 拉取会话增量/历史精简记录 |
+| `POST /api/v1/conversations/:id/messages` | Bearer | 向已有会话追加消息：`{ "text": "继续修第二个测试" }`（底层调用 `agentapi send-message`） |
+| `POST /api/v1/conversations` | Bearer | 创建新会话并开始执行：`{ "prompt": "检查 git status", "title": "optional" }`（底层调用 `agentapi new-conversation`） |
+
+### 3.4 远程问答（Phase 4 MCP 联动）
+
+| 方法与路径 | 鉴权 | 说明 |
+| :--- | :--- | :--- |
+| `POST /api/v1/questions/:id/answer` | Bearer | 提交多选/文本回答：`{ "selectedOption": "Option A", "freeText": "" }` |
+
+---
+
+## 4. WebSocket 实时协议（`/ws`）
+
+连接建立时通过 HTTP Header 携带 `Authorization: Bearer <deviceToken>`（浏览器调试页如无法自定义 Header，仅允许在 `127.0.0.1` 上回退读取短期一次性 query ticket）。
+
+### 4.1 通用消息信封
+
+```json
+{
+  "type": "approval.requested",
+  "seq": 42,
+  "timestamp": "2026-12-08T07:10:00.000Z",
+  "payload": {}
+}
+```
+
+### 4.2 Server → Client 事件
+
+| `type` | 触发时机 | `payload` 要点 |
+| :--- | :--- | :--- |
+| `snapshot` | 连接成功瞬间发送 | `{ mode, hostName, pendingApprovals: [...], conversations: [...], connectedDevices: [...] }` |
+| `approval.requested` | 新工具调用需审批 | `ApprovalRequest` 完整对象（客户端立即触发通知与手表震动） |
+| `approval.resolved` | 审批被任一设备处理或超时 | `{ id, status, decision, resolvedBy, resolvedAt }` |
+| `conversation.updated` | 会话状态或摘要变化 | `ConversationSummary` |
+| `transcript.delta` | 仅推给已订阅该会话的客户端 | `{ conversationId, items: [TranscriptItem, ...] }` |
+| `task.stopped` | `Stop` Hook 触发 | `{ conversationId, title, terminationReason, error, summary }` |
+| `mode.changed` | 模式切换 | `{ mode: "remote" \| "desk" }` |
+| `question.requested` | Phase 4 MCP 远程提问 | `{ id, conversationId, question, options, allowFreeText, expiresAt }` |
+| `pong` | 心跳响应 | `{ serverTime }` |
+
+### 4.3 Client → Server 事件
+
+| `type` | 说明 | `payload` |
+| :--- | :--- | :--- |
+| `ping` | 心跳（每 15s） | `{}` |
+| `subscribe` | 订阅某个会话的 `transcript.delta` | `{ conversationId }` |
+| `unsubscribe` | 取消订阅 | `{ conversationId }` |
+| `approval.decide` | 通过 WS 快速提交审批（与 REST 等价） | `{ id, decision: "allow" \| "deny" \| "ask", reason? }` |
+| `question.answer` | Phase 4 提交问答 | `{ id, selectedOption?, freeText? }` |
+
+---
+
+## 5. 内部 IPC 协议（仅 `127.0.0.1`，供 Hook / MCP 调用）
+
+Header 必须携带 `X-Bridge-IPC-Secret: <ipcSecret>`（读取自 `runtime.json`）：
+
+- `POST /internal/hooks/pre-tool-use`：接收 Antigravity `PreToolUse` stdin JSON，同步挂起直到规则命中、客户端决策或软超时，返回 `{"decision": "allow"|"deny"|"ask", "reason": "..."}`。
+- `POST /internal/hooks/post-tool-use`：接收 `PostToolUse` stdin JSON，立即返回 `204`。
+- `POST /internal/hooks/stop`：接收 `Stop` stdin JSON，立即返回 `204`。
+- `POST /internal/mcp/question`（Phase 4）：挂起等待手机/手表回答选择题并返回答案 JSON。

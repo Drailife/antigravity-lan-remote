@@ -1,0 +1,337 @@
+import SwiftUI
+import AntigravityRemoteShared
+
+struct ApprovalsView: View {
+    @Bindable var store: ApprovalStore
+    @State private var showHistory = false
+    @State private var denyingApproval: ApprovalRequest?
+    @State private var denyReason = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                statusHeaderSection
+
+                if let error = store.lastError {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.footnote)
+                    }
+                }
+
+                if !store.pendingQuestions.isEmpty {
+                    Section("远程确认（MCP）") {
+                        ForEach(store.pendingQuestions) { question in
+                            RemoteQuestionCard(question: question) { option, freeText in
+                                Task {
+                                    _ = await store.answerQuestion(
+                                        id: question.id,
+                                        selectedOption: option,
+                                        freeText: freeText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("待审批 (\(store.pendingApprovals.count))") {
+                    if store.pendingApprovals.isEmpty {
+                        ContentUnavailableView(
+                            "暂无待审批操作",
+                            systemImage: "checkmark.seal",
+                            description: Text(store.mode == .remote ? "当前处于离开模式，高危或写操作将实时推送到此处。" : "当前处于在桌模式，审批会直接回到 Mac 桌面。")
+                        )
+                    } else {
+                        ForEach(store.pendingApprovals) { approval in
+                            ApprovalCardView(
+                                approval: approval,
+                                isBusy: store.inFlightApprovalIds.contains(approval.id),
+                                onApprove: { remember in
+                                    Task {
+                                        _ = await store.decide(
+                                            approvalId: approval.id,
+                                            decision: .allow,
+                                            reason: "Approved on iPhone",
+                                            rememberRule: remember
+                                        )
+                                    }
+                                },
+                                onDenyTap: {
+                                    denyingApproval = approval
+                                    denyReason = ""
+                                },
+                                onDefer: {
+                                    Task {
+                                        _ = await store.decide(
+                                            approvalId: approval.id,
+                                            decision: .ask,
+                                            reason: "Deferred to Mac from iPhone"
+                                        )
+                                    }
+                                }
+                            )
+                            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                        }
+                    }
+                }
+
+                Section {
+                    DisclosureGroup("最近审批记录 (\(store.recentApprovals.count))", isExpanded: $showHistory) {
+                        if store.recentApprovals.isEmpty {
+                            Text("暂无历史记录")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(store.recentApprovals) { item in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.toolName)
+                                            .font(.subheadline.bold())
+                                        Text(item.redactedPreview)
+                                            .font(.caption.monospaced())
+                                            .lineLimit(2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(item.status.rawValue)
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(.quaternary, in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("审批")
+            .refreshable {
+                await store.refreshAll()
+            }
+            .alert("拒绝执行", isPresented: Binding(
+                get: { denyingApproval != nil },
+                set: { if !$0 { denyingApproval = nil } }
+            )) {
+                TextField("可选拒绝原因", text: $denyReason)
+                Button("取消", role: .cancel) { denyingApproval = nil }
+                Button("确认拒绝", role: .destructive) {
+                    if let target = denyingApproval {
+                        let reason = denyReason.isEmpty ? "Denied on iPhone" : denyReason
+                        Task {
+                            _ = await store.decide(approvalId: target.id, decision: .deny, reason: reason)
+                        }
+                    }
+                    denyingApproval = nil
+                }
+            } message: {
+                Text(denyingApproval?.redactedPreview ?? "")
+            }
+        }
+    }
+
+    private var statusHeaderSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(connectionColor)
+                    .frame(width: 10, height: 10)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.hostName.isEmpty ? "未配对 Mac" : store.hostName)
+                        .font(.headline)
+                    Text(connectionDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("模式", selection: Binding(
+                    get: { store.mode },
+                    set: { newMode in
+                        Task { await store.switchMode(newMode) }
+                    }
+                )) {
+                    Text("在桌").tag(RemoteMode.desk)
+                    Text("离开").tag(RemoteMode.remote)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 124)
+                .disabled(store.activeProfile == nil)
+            }
+        }
+    }
+
+    private var connectionColor: Color {
+        switch store.connectionState {
+        case .connected: .green
+        case .connecting, .reconnecting: .orange
+        case .disconnected: .red
+        }
+    }
+
+    private var connectionDescription: String {
+        switch store.connectionState {
+        case let .connected(endpoint):
+            return "已直连 \(endpoint)"
+        case .connecting:
+            return "正在连接局域网 Bridge…"
+        case let .reconnecting(attempt):
+            return "重连中（第 \(attempt) 次）…"
+        case .disconnected:
+            return store.activeProfile == nil ? "前往「设置」配对 Mac" : "已断开连接"
+        }
+    }
+}
+
+struct ApprovalCardView: View {
+    let approval: ApprovalRequest
+    let isBusy: Bool
+    let onApprove: (Bool) -> Void
+    let onDenyTap: () -> Void
+    let onDefer: () -> Void
+
+    @State private var showFullArgs = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remaining = max(0, approval.expiresAt.timeIntervalSince(context.date))
+            let total = max(1, approval.expiresAt.timeIntervalSince(approval.createdAt))
+            let progress = min(1, max(0, remaining / total))
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(approval.toolName, systemImage: toolIcon)
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Text(approval.riskLevel.rawValue.uppercased())
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(riskColor.opacity(0.18), in: Capsule())
+                        .foregroundStyle(riskColor)
+                    Text("\(Int(ceil(remaining)))s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                if let title = approval.conversationTitle, !title.isEmpty {
+                    Text(title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(approval.redactedPreview)
+                    .font(.footnote.monospaced())
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+
+                ProgressView(value: progress)
+                    .tint(remaining < 20 ? .red : riskColor)
+
+                DisclosureGroup("查看完整参数与工作目录", isExpanded: $showFullArgs) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let cwd = approval.cwd {
+                            Text("cwd: \(cwd)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(JSONValue.object(approval.args).prettyPrinted)
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption)
+
+                HStack(spacing: 8) {
+                    Button {
+                        onApprove(false)
+                    } label: {
+                        Label("Approve", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+
+                    Button(role: .destructive) {
+                        onDenyTap()
+                    } label: {
+                        Label("Deny", systemImage: "xmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+
+                    Button {
+                        onDefer()
+                    } label: {
+                        Text("Mac")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .disabled(isBusy)
+
+                Button("放行并记住此规则") {
+                    onApprove(true)
+                }
+                .font(.caption)
+                .disabled(isBusy)
+            }
+            .padding(10)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(approval.riskLevel == .high ? Color.red.opacity(0.6) : Color.clear, lineWidth: 1.5)
+            )
+        }
+    }
+
+    private var riskColor: Color {
+        switch approval.riskLevel {
+        case .low: .green
+        case .medium: .orange
+        case .high: .red
+        }
+    }
+
+    private var toolIcon: String {
+        if approval.toolName.contains("command") { return "terminal" }
+        if approval.toolName.contains("write") || approval.toolName.contains("edit") { return "doc.text" }
+        return "wrench.and.screwdriver"
+    }
+}
+
+struct RemoteQuestionCard: View {
+    let question: RemoteQuestion
+    let onAnswer: (String?, String?) -> Void
+    @State private var freeText = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(question.question)
+                .font(.subheadline.bold())
+            ForEach(question.options, id: \.self) { option in
+                Button {
+                    onAnswer(option, nil)
+                } label: {
+                    Text(option)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            if question.allowFreeText {
+                HStack {
+                    TextField("自定义回复…", text: $freeText)
+                        .textFieldStyle(.roundedBorder)
+                    Button("发送") {
+                        let text = freeText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { return }
+                        onAnswer(nil, text)
+                        freeText = ""
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}

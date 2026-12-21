@@ -1,0 +1,6 @@
+{
+  "name": "antigravity-lan-remote",
+  "display_name": "Antigravity LAN Remote",
+  "description": "Local network bridge for iOS and Apple Watch remote monitoring, tool approval, and remote user questions.",
+  "version": "0.1.1"
+}

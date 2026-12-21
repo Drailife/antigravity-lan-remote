@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-lan-bridge",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Local HTTP/WebSocket bridge sidecar for Antigravity LAN Remote.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node ./src/index.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  }
+}

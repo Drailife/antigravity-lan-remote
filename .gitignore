@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+._*
+
+# Xcode & SwiftPM (regenerate via `cd apple && xcodegen generate`)
+apple/*.xcodeproj/
+**/xcuserdata/
+*.xcuserstate
+DerivedData/
+.build/
+.swiftpm/
+apple/Shared/.build/
+apple/Shared/.swiftpm/
+
+# Node / runtime state
+node_modules/
+*.log
+runtime.json
+devices.json
+notifications.json
+rules.json
+tls-cert.pem
+tls-key.pem

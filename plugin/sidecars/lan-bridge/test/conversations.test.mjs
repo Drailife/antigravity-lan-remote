@@ -1,0 +1,411 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+  appendFileSync,
+  renameSync,
+  statSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Conversations } from '../src/conversations.mjs';
+
+function setup(t, opts = {}, id = 'conv') {
+  const brainDir = mkdtempSync(join(tmpdir(), 'agy-brain-'));
+  const dir = join(brainDir, id, '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const events = [];
+  const conversations = new Conversations({
+    brainDir,
+    emit: (type, payload) => events.push({ type, payload }),
+    ...opts,
+  });
+  t.after(() => {
+    conversations.close();
+    rmSync(brainDir, { recursive: true, force: true });
+  });
+  return { path: join(dir, 'transcript.jsonl'), conversations, events };
+}
+
+function jsonl(...records) {
+  return records.map((record) => JSON.stringify(record) + '\n').join('');
+}
+
+test('native user records expose clean text and seed only the default title', (t) => {
+  const id = '14baeb07-f7f5-485a-a096-5726874f9d96';
+  const { path, conversations, events } = setup(t, {}, id);
+  const first = '检查 ' + 'x'.repeat(70) + '\n验证结果';
+  const time = '2026-12-08T07:10:00.000Z';
+  writeFileSync(
+    path,
+    jsonl(
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST> \n </USER_REQUEST><ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>',
+      },
+      {
+        source: 'USER_EXPLICIT',
+        created_at: time,
+        content: '<SYSTEM_MESSAGE>hidden</SYSTEM_MESSAGE>' +
+          `<USER_REQUEST> \n${first}\n </USER_REQUEST>` +
+          '<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>' +
+          '<USER_SETTINGS_CHANGE>hidden</USER_SETTINGS_CHANGE>',
+      },
+      { type: 'USER_INPUT', content: '  Plain user input  ' }
+    )
+  );
+  conversations.scan();
+  assert.deepEqual(conversations.transcript(id).map(({ role, kind, text }) => [role, kind, text]), [
+    ['user', 'text', first],
+    ['user', 'text', 'Plain user input'],
+  ]);
+  assert.equal(conversations.transcript(id)[0].timestamp, time);
+  assert.equal(conversations.list()[0].title, first.slice(0, 60));
+  assert.equal(conversations.list()[0].lastMessagePreview, 'Plain user input');
+
+  conversations.observe(
+    { conversationId: id, conversationTitle: '<USER_REQUEST> Desk title </USER_REQUEST>' },
+    'running'
+  );
+  appendFileSync(
+    path,
+    jsonl({ type: 'USER_INPUT', content: '<USER_REQUEST>Later request</USER_REQUEST>' })
+  );
+  conversations.scan();
+  assert.equal(conversations.list()[0].title, 'Desk title');
+  assert.equal(conversations.list()[0].lastMessagePreview, 'Later request');
+  assert.doesNotMatch(JSON.stringify(events), /<\/?USER_REQUEST>|hidden/);
+});
+
+test('native tool activity is concise, whitelisted, redacted and independently cursorable', (t) => {
+  const { path, conversations, events } = setup(t);
+  const prefix = jsonl(
+    { source: 'SYSTEM', type: 'USER_INPUT', content: 'private system output' },
+    { type: 'SYSTEM_MESSAGE', content: 'private system output' },
+    { source: 'MODEL', type: 'GENERIC', content: 'private file dump'.repeat(5000) }
+  );
+  const offset = Buffer.byteLength(prefix);
+  const call = (name, args, fields) => ({ name, args, ...fields });
+  const command = 'TOKEN=private ' + 'x'.repeat(70);
+  const time = '2026-12-08T07:10:12.000Z';
+  const toolCalls = [
+    call('read_file', { Path: JSON.stringify('/abs/source.swift') }),
+    call('view_file', { AbsolutePath: 'other.swift' }),
+    call('fast_read_slices', {
+      Slices: JSON.stringify([{ Path: '/a/one.swift' }, { Path: '/b/two.swift' }]),
+    }),
+    call('fast_quick_outline', { Paths: JSON.stringify(['/one/a.swift', '/two/b.swift']) }),
+    call('edit_file', {
+      TargetFile: '/some/doc.swift',
+      Target: 'private target',
+      Replacement: 'private replacement',
+    }),
+    call('fast_apply_edits', {
+      Edits: [{ Path: '/other/doc.swift', Replacement: 'private replacement' }],
+    }),
+    call('write_file', { Path: '/write/new.swift', Content: 'private file body' }),
+    call('run_command', { CommandLine: JSON.stringify(command) }),
+    call('fast_run_checks', { CommandLine: 'ignored' }, { toolSummary: '  Build\nprivate extra line' }),
+    call('search_web', { Query: JSON.stringify('Bark help') }),
+    call('grep_search', { Pattern: 'y'.repeat(200) }),
+    call('find_by_name', { Pattern: '*.swift' }),
+    call('fast_batch_search', {}, { toolSummary: 'Find tests' }),
+    call('call_mcp_tool', { ToolName: JSON.stringify('ask_remote_user'), Arguments: 'private data' }),
+    call('unknown_tool', { Content: 'private content' }),
+    call('update_focus', {}),
+    call('update_steps', {}),
+    null,
+  ];
+  writeFileSync(
+    path,
+    prefix + jsonl({
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: time,
+      thinking: 'private reasoning',
+      content: '   Finished.  \n',
+      tool_calls: toolCalls,
+    })
+  );
+  conversations.scan();
+  const items = conversations.transcript('conv');
+  assert.deepEqual(items.map((item) => item.text), [
+    '已分析 source.swift',
+    '已分析 other.swift',
+    '已分析 one.swift, two.swift',
+    '已分析 a.swift, b.swift',
+    '已修改 doc.swift',
+    '已修改 doc.swift',
+    '已写入 new.swift',
+    '执行命令: [REDACTED] ' + 'x'.repeat(49),
+    '执行命令: Build',
+    '已搜索: Bark help',
+    '已搜索: ' + 'y'.repeat(135),
+    '已搜索: *.swift',
+    '已搜索: Find tests',
+    '调用工具: ask_remote_user',
+    '执行操作: unknown_tool',
+    'Finished.',
+  ]);
+  assert.ok(items.every((item) => item.timestamp === time && item.text.length <= 140));
+  for (const [idx, item] of items.slice(0, -1).entries()) {
+    assert.equal(item.id, `evt_${offset}_tc_${idx}`);
+    assert.equal(item.role, 'tool');
+    assert.equal(item.kind, 'tool_call');
+    assert.equal(typeof item.toolName, 'string');
+  }
+  assert.equal(items[13].toolName, 'call_mcp_tool');
+  assert.deepEqual(items.at(-1), {
+    id: `evt_${offset}_msg`,
+    conversationId: 'conv',
+    role: 'assistant',
+    kind: 'text',
+    text: 'Finished.',
+    toolName: null,
+    toolStatus: null,
+    timestamp: time,
+  });
+  assert.deepEqual(conversations.transcript('conv', items[14].id, 1), items.slice(-1));
+  assert.deepEqual(
+    events.filter((event) => event.type === 'transcript.delta').map(({ payload }) => payload.items),
+    [items]
+  );
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+});
+
+test('truncated Edits strings never leak code snippets into file activity summaries', (t) => {
+  const { path, conversations } = setup(t);
+  writeFileSync(
+    path,
+    jsonl({
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-09T12:00:00Z',
+      tool_calls: [
+        {
+          name: 'edit_file',
+          args: {
+            Path: '"/Users/user/Project/src/ui/app.js"',
+            Edits: '[{"Replacement":"const url = `${base}/${key}`\\n  if (x) { // truncated',
+          },
+        },
+        {
+          name: 'mcp_agy-fast_fast_apply_edits',
+          args: {
+            edits: JSON.stringify([{ path: '/repo/a.ts' }, { path: '/repo/b.ts' }]),
+          },
+        },
+      ],
+    })
+  );
+  conversations.scan();
+  const texts = conversations.transcript('conv').map((i) => i.text);
+  assert.deepEqual(texts, ['已修改 app.js', '已修改 a.ts, b.ts']);
+});
+
+test('latest transcript text wins over later tools, hooks, and service previews', async (t) => {
+  const { path, conversations, events } = setup(t, {
+    lsAddress: '127.0.0.1:9000',
+    csrfToken: 'local',
+    fetchImpl: async () => Response.json({
+      conversation: { id: 'conv', title: 'conv', lastMessagePreview: '<USER_REQUEST> stale </USER_REQUEST>' },
+    }),
+  });
+  const tool = {
+    type: 'PLANNER_RESPONSE',
+    created_at: 'invalid',
+    content: '   ',
+    tool_calls: [{ name: 'read_file', args: { Path: '/local/file.swift' } }],
+  };
+  writeFileSync(path, jsonl(tool));
+  conversations.scan();
+  assert.equal(conversations.list()[0].lastMessagePreview, '已分析 file.swift');
+  assert.equal(
+    conversations.transcript('conv')[0].timestamp,
+    new Date(statSync(path).mtimeMs).toISOString()
+  );
+
+  appendFileSync(path, jsonl({ type: 'USER_INPUT', content: '<USER_REQUEST> First </USER_REQUEST>' }));
+  conversations.scan();
+  assert.equal(conversations.list()[0].lastMessagePreview, 'First');
+  const final = 'Finished TOKEN=PrivateValue ' + 'x'.repeat(260);
+  appendFileSync(path, jsonl({ type: 'PLANNER_RESPONSE', content: ' ' + final + ' ' }, tool));
+  conversations.scan();
+  const expected = ('Finished [REDACTED] ' + 'x'.repeat(260)).slice(0, 240);
+  assert.equal(conversations.list()[0].lastMessagePreview, expected);
+
+  conversations.observe(
+    { conversationId: 'conv', lastUserInput: '<USER_REQUEST> Stale hook </USER_REQUEST>' },
+    'idle'
+  );
+  await conversations.refresh('conv');
+  assert.equal(conversations.list()[0].lastMessagePreview, expected);
+  assert.equal(conversations.list()[0].title, 'First');
+  const count = events.length;
+  appendFileSync(
+    path,
+    jsonl({ type: 'GENERIC', content: 'ignored' }, { type: 'PLANNER_RESPONSE', thinking: 'ignored' })
+  );
+  conversations.scan();
+  assert.equal(events.length, count);
+});
+
+test('legacy records retain their metadata and safe tool text while dropping raw payloads', (t) => {
+  const { path, conversations } = setup(t);
+  const timestamp = '2026-12-09T00:00:00Z';
+  writeFileSync(
+    path,
+    jsonl(
+      {
+        eventId: 'legacy-user',
+        message: {
+          role: 'user',
+          content: [
+            { text: '<USER_REQUEST>  Legacy  </USER_REQUEST>' },
+            { text: '<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>' },
+          ],
+        },
+        timestamp,
+      },
+      { id: 'legacy-tool', toolCall: { name: 'build' }, text: 'Building', toolStatus: 'running' },
+      {
+        toolCall: { name: 'write_file', args: { Path: '/abs/a.swift', Content: 'hidden' } },
+        text: 'hidden output',
+      },
+      {
+        toolResult: { name: 'edit_file', args: { Path: '/abs/b.swift', Replacement: 'hidden' } },
+        content: 'hidden diff',
+      },
+      { type: 'PLANNER_RESPONSE', content: '<USER_REQUEST>quoted tags</USER_REQUEST>' },
+      { role: 'system', kind: 'status', text: 'legacy system event' }
+    )
+  );
+  conversations.scan();
+  const items = conversations.transcript('conv');
+  assert.deepEqual(items.map(({ role, kind, text }) => [role, kind, text]), [
+    ['user', 'text', 'Legacy'],
+    ['tool', 'tool_call', 'Building'],
+    ['tool', 'tool_call', '已写入 a.swift'],
+    ['tool', 'tool_result', '已修改 b.swift'],
+    ['assistant', 'text', 'quoted tags'],
+    ['system', 'status', 'legacy system event'],
+  ]);
+  assert.equal(items[0].id, 'legacy-user');
+  assert.equal(items[0].timestamp, '2026-12-09T00:00:00.000Z');
+  assert.equal(items[1].id, 'legacy-tool');
+  assert.equal(items[1].toolStatus, 'running');
+  assert.equal(conversations.list()[0].lastMessagePreview, 'quoted tags');
+});
+test(
+  'tail buffers split UTF-8, skips malformed lines and emits appended records exactly once without writing',
+  { timeout: 4000 },
+  async (t) => {
+    const { path, conversations: c, events } = setup(t);
+    const line = Buffer.from(JSON.stringify({ id: '2', role: 'user', content: '你好' }) + '\n');
+    const split = line.indexOf(Buffer.from('你')) + 1;
+    const initial = Buffer.concat([
+      Buffer.from('bad json\n{"id":"1","role":"assistant","text":"first"}\n'),
+      line.subarray(0, split),
+    ]);
+    writeFileSync(path, initial);
+    const mtime = statSync(path).mtimeMs;
+    c.start();
+    assert.deepEqual(
+      c.transcript('conv').map((i) => i.text),
+      ['first']
+    );
+    assert.deepEqual(readFileSync(path), initial);
+    assert.equal(statSync(path).mtimeMs, mtime);
+    appendFileSync(path, line.subarray(split));
+    while (
+      !events.some((e) => e.type === 'transcript.delta' && e.payload.items.some((i) => i.id === '2'))
+    )
+      await delay(20);
+    assert.deepEqual(
+      c.transcript('conv', '1', 1).map((i) => i.text),
+      ['你好']
+    );
+    assert.deepEqual(readFileSync(path), Buffer.concat([initial, line.subarray(split)]));
+    c.scan();
+    assert.equal(
+      events.filter((e) => e.type === 'transcript.delta').flatMap((e) => e.payload.items).length,
+      2
+    );
+    renameSync(path, path + '.old');
+    writeFileSync(path, '{"text":"replacement"}\n');
+    c.scan();
+    assert.deepEqual(
+      c.transcript('conv').map((i) => i.text),
+      ['replacement']
+    );
+    assert.throws(() => c.transcript('../x'), { status: 404 });
+  }
+);
+test('agentapi is called with separate literal arguments; reports stderr and projectId guidance', async (t) => {
+  const calls = [];
+  const { conversations: c } = setup(t, {
+    exec: async (file, args) => {
+      calls.push([file, args]);
+      return { stdout: '{"conversationId":"new-id"}', stderr: '' };
+    },
+  });
+  await c.sendMessage('conv', 'hello world');
+  assert.equal((await c.createConversation('hello world', 'New title')).conversationId, 'new-id');
+  assert.deepEqual(calls, [
+    ['agentapi', ['send-message', 'conv', 'hello world']],
+    ['agentapi', ['new-conversation', 'hello world']],
+  ]);
+  const { conversations: broken } = setup(t, {
+    exec: async () => {
+      throw Object.assign(Error('unavailable'), { stderr: 'missing project' });
+    },
+  });
+  await assert.rejects(broken.createConversation('start'), {
+    status: 503,
+    code: 'AGENTAPI_UNAVAILABLE',
+    message: /projectId/,
+    details: { stderr: 'missing project' },
+  });
+  await assert.rejects(broken.sendMessage('conv', 'again'), {
+    status: 503,
+    code: 'AGENTAPI_UNAVAILABLE',
+  });
+});
+test('ConversationService list and detail merge metadata with pending approval counts', async (t) => {
+  const calls = [];
+  const { conversations: c } = setup(t, {
+    lsAddress: '127.0.0.1:9000',
+    csrfToken: 'local',
+    fetchImpl: async (url, opts) => {
+      calls.push([new URL(url).pathname, opts]);
+      const detail = url.endsWith('/GetConversation');
+      return Response.json(
+        detail
+          ? { conversation: { id: 'conv', title: 'Detailed' } }
+          : { conversations: [{ id: 'conv', title: 'Listed', runState: 'running' }] }
+      );
+    },
+  });
+  await c.refresh();
+  assert.equal(c.list()[0].title, 'Listed');
+  c.observe({ conversationId: 'conv', cwd: '/work' }, 'running');
+  c.setPending('conv', 1);
+  await c.refresh('conv');
+  assert.equal(c.list()[0].title, 'Detailed');
+  assert.equal(c.list()[0].runState, 'waiting_approval');
+  c.setPending('conv', 0);
+  assert.equal(c.list()[0].runState, 'running');
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    [
+      '/product.v1.ConversationService/ListConversations',
+      '/product.v1.ConversationService/GetConversation',
+    ]
+  );
+  assert.ok(calls.every(([, opts]) => opts.headers['x-codeium-csrf-token'] === 'local'));
+});

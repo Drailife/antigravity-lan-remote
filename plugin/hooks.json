@@ -1,0 +1,36 @@
+{
+  "lan-remote-approval": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/run-node.sh ./hooks/pre-tool-use.mjs",
+            "timeout": 180
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/run-node.sh ./hooks/post-tool-use.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/run-node.sh ./hooks/stop.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}
