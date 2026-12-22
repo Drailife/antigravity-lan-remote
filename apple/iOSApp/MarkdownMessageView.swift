@@ -362,14 +362,37 @@ private struct SelectedMediaPreview: Identifiable {
 struct AuthenticatedImageGrid: View {
     let images: [TranscriptImage]
     let store: ApprovalStore
+    var alignment: HorizontalAlignment = .leading
     @State private var selectedPreview: SelectedMediaPreview?
 
+    private let gridColumns = [
+        GridItem(.fixed(112), spacing: 6),
+        GridItem(.fixed(112), spacing: 6),
+    ]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(images) { img in
-                AuthenticatedImageThumbnail(path: img.path, store: store) { uiImage in
-                    selectedPreview = SelectedMediaPreview(path: img.path, previewImage: uiImage)
+        Group {
+            if images.count == 1, let only = images.first {
+                AuthenticatedImageThumbnail(
+                    path: only.path,
+                    store: store,
+                    fixedTileSize: nil
+                ) { uiImage in
+                    selectedPreview = SelectedMediaPreview(path: only.path, previewImage: uiImage)
                 }
+            } else {
+                LazyVGrid(columns: gridColumns, alignment: alignment, spacing: 6) {
+                    ForEach(images) { img in
+                        AuthenticatedImageThumbnail(
+                            path: img.path,
+                            store: store,
+                            fixedTileSize: CGSize(width: 112, height: 112)
+                        ) { uiImage in
+                            selectedPreview = SelectedMediaPreview(path: img.path, previewImage: uiImage)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .fullScreenCover(item: $selectedPreview) { item in
@@ -384,9 +407,42 @@ struct AuthenticatedImageGrid: View {
     }
 }
 
+private func fittedSingleImageSize(for imageSize: CGSize) -> CGSize {
+    guard imageSize.width > 0, imageSize.height > 0 else {
+        return CGSize(width: 180, height: 140)
+    }
+    let ratio = imageSize.width / imageSize.height
+    let maxW: CGFloat = 236
+    let maxH: CGFloat = 250
+    let minW: CGFloat = 104
+    let minH: CGFloat = 88
+
+    var width: CGFloat
+    var height: CGFloat
+    if ratio >= 1 {
+        width = maxW
+        height = width / ratio
+        if height > maxH {
+            height = maxH
+            width = height * ratio
+        }
+        height = max(minH, height)
+    } else {
+        height = maxH
+        width = height * ratio
+        if width > maxW {
+            width = maxW
+            height = width / ratio
+        }
+        width = max(minW, width)
+    }
+    return CGSize(width: round(width), height: round(height))
+}
+
 private struct AuthenticatedImageThumbnail: View {
     let path: String
     let store: ApprovalStore
+    let fixedTileSize: CGSize?
     let onTap: (UIImage) -> Void
 
     @State private var uiImage: UIImage?
@@ -395,27 +451,30 @@ private struct AuthenticatedImageThumbnail: View {
     var body: some View {
         Group {
             if let uiImage {
+                let targetSize = fixedTileSize ?? fittedSingleImageSize(for: uiImage.size)
+                let radius: CGFloat = fixedTileSize == nil ? 14 : 12
                 Button {
                     onTap(uiImage)
                 } label: {
-                    ZStack(alignment: .bottomTrailing) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: 260, maxHeight: 260)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
-                            )
-
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(5)
-                            .background(.black.opacity(0.45), in: Circle())
-                            .padding(6)
-                    }
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: targetSize.width, height: targetSize.height)
+                        .clipped()
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: fixedTileSize == nil ? 10 : 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(fixedTileSize == nil ? 5 : 4)
+                                .background(.black.opacity(0.48), in: Circle())
+                                .padding(6)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
                 }
                 .buttonStyle(.plain)
             } else if failed {
@@ -431,15 +490,22 @@ private struct AuthenticatedImageThumbnail: View {
                 .padding(.vertical, 5)
                 .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             } else {
+                let placeholderSize = fixedTileSize ?? CGSize(width: 144, height: 96)
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
-                    Text("加载图片…")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if fixedTileSize == nil {
+                        Text("加载图片…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .frame(width: 140, height: 76)
-                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                .frame(width: placeholderSize.width, height: placeholderSize.height)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.primary.opacity(0.06), lineWidth: 0.75)
+                )
             }
         }
         .task(id: path) {
@@ -1164,6 +1230,157 @@ struct CompactQuotaBar: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(tint.opacity(0.12), in: Capsule())
+    }
+}
+
+// MARK: - Inline In-Chat Quota Panel
+
+struct InChatQuotaPanel: View {
+    let provider: AgentProvider
+    let usage: QuotaUsage?
+    let isLoading: Bool
+    let onRefresh: () -> Void
+    let onOpenDetail: () -> Void
+    let onClose: () -> Void
+
+    private var accentColor: Color {
+        provider == .codex ? .mint : .indigo
+    }
+
+    private var filteredGroups: [QuotaGroup] {
+        (usage?.groups ?? []).filter { group in
+            let isCodex = group.name.lowercased().contains("codex")
+            return provider == .codex ? isCodex : !isCodex
+        }
+    }
+
+    private func shortGroupTitle(_ name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("codex") { return "Codex Pro" }
+        if lower.contains("claude") || lower.contains("gpt") { return "Claude / GPT" }
+        if lower.contains("gemini") { return "Gemini" }
+        return name
+    }
+
+    private func percentTint(_ percent: Int) -> Color {
+        if percent <= 0 { return .red }
+        if percent >= 50 { return .green }
+        if percent >= 20 { return .orange }
+        return .red
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: provider == .codex ? "terminal.fill" : "sparkles")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(accentColor)
+                Text(provider == .codex ? "Codex 剩余额度" : "Antigravity 剩余额度")
+                    .font(.caption.bold())
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Button(action: onRefresh) {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoading)
+
+                Button("详情", action: onOpenDetail)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                    .buttonStyle(.plain)
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if filteredGroups.isEmpty {
+                HStack(spacing: 6) {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Text(isLoading ? "正在从 Mac 获取最新额度…" : (usage?.error ?? "暂无当前引擎额度数据"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(filteredGroups) { group in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(shortGroupTitle(group.name))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+
+                            HStack(spacing: 8) {
+                                ForEach(group.buckets.prefix(2)) { bucket in
+                                    let tint = percentTint(bucket.remainingPercent)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 4) {
+                                            Text(quotaWindowShortLabel(bucket.window))
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundStyle(.secondary)
+                                            Spacer(minLength: 2)
+                                            Text(bucket.remainingPercent <= 0 ? "已用完" : "\(bucket.remainingPercent)%")
+                                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                                .foregroundStyle(tint)
+                                        }
+
+                                        GeometryReader { geo in
+                                            ZStack(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(Color.primary.opacity(0.08))
+                                                Capsule()
+                                                    .fill(tint.gradient)
+                                                    .frame(
+                                                        width: bucket.remainingPercent <= 0
+                                                            ? 0
+                                                            : max(4, geo.size.width * CGFloat(min(100, bucket.remainingPercent)) / 100.0)
+                                                    )
+                                            }
+                                        }
+                                        .frame(height: 4.5)
+
+                                        if let reset = formatQuotaResetLocal(bucket.resetTime) {
+                                            Text("刷新 \(reset)")
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(bucket.remainingPercent <= 0 ? Color.red : Color.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(accentColor.opacity(0.22), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.06), radius: 5, y: 2)
     }
 }
 

@@ -1218,7 +1218,6 @@ private let defaultQuickPrompts: [QuickPromptChip] = [
     QuickPromptChip(id: "continue", label: "继续", icon: "play.fill", prompt: "继续完成当前任务。"),
     QuickPromptChip(id: "summary", label: "总结进度", icon: "list.bullet.clipboard", prompt: "简要总结已完成内容、当前进度和下一步计划。"),
     QuickPromptChip(id: "screenshot", label: "截屏看看", icon: "camera.viewfinder", prompt: "请截取当前 Mac 屏幕画面并展示给我查看。"),
-    QuickPromptChip(id: "test", label: "跑测试", icon: "checkmark.circle", prompt: "请运行当前项目相关测试并汇报结果。"),
 ]
 
 private struct PendingImagePreviewTarget: Identifiable {
@@ -1236,6 +1235,7 @@ struct ConversationDetailView: View {
     @State private var actionError: String?
     @State private var scrollToBottomTrigger = 0
     @State private var showQuotaSheet = false
+    @State private var showInlineQuota = false
 
     private var activeQuotaAlert: ActiveModelQuotaAlert? {
         quotaAlertFor(
@@ -1374,7 +1374,30 @@ struct ConversationDetailView: View {
 
             // Modern Composer with Quick Commands, Photo Picker & Model Selector
             VStack(spacing: 6) {
+                if showInlineQuota {
+                    InChatQuotaPanel(
+                        provider: conversation.effectiveProvider,
+                        usage: store.quotaUsage,
+                        isLoading: store.isLoadingQuota,
+                        onRefresh: {
+                            Task { await store.refreshQuota(force: true) }
+                        },
+                        onOpenDetail: {
+                            showQuotaSheet = true
+                        },
+                        onClose: {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                showInlineQuota = false
+                            }
+                        }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
                 if currentDraft.text.isEmpty && pendingImages.isEmpty {
+                    let quotaAccent: Color = conversation.effectiveProvider == .codex ? .mint : .indigo
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(defaultQuickPrompts) { chip in
@@ -1395,9 +1418,42 @@ struct ConversationDetailView: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+
+                            Button {
+                                let willShow = !showInlineQuota
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    showInlineQuota = willShow
+                                }
+                                if willShow {
+                                    Task { await store.refreshQuota() }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "gauge.with.dots.needle.67percent")
+                                        .font(.system(size: 10, weight: showInlineQuota ? .semibold : .regular))
+                                    Text("额度查询")
+                                        .font(.caption2.weight(showInlineQuota ? .semibold : .medium))
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    showInlineQuota
+                                        ? quotaAccent.opacity(0.16)
+                                        : Color(.secondarySystemGroupedBackground),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(
+                                        showInlineQuota ? quotaAccent.opacity(0.45) : Color.primary.opacity(0.08),
+                                        lineWidth: showInlineQuota ? 0.9 : 0.6
+                                    )
+                                )
+                                .foregroundStyle(showInlineQuota ? quotaAccent : .primary)
+                            }
+                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 12)
-                        .padding(.top, 7)
+                        .padding(.top, showInlineQuota ? 2 : 7)
                     }
                 }
 
@@ -2043,7 +2099,12 @@ struct TranscriptItemRow: View, @MainActor Equatable {
 
     private var displayText: String {
         if isLongMessage && !isExpanded {
-            return String(item.text.prefix(1800)) + "\n…"
+            let prefix = String(item.text.prefix(1800))
+            if let lastNewline = prefix.lastIndex(of: "\n"),
+               prefix.distance(from: prefix.startIndex, to: lastNewline) > 1000 {
+                return String(prefix[..<lastNewline]) + "\n…"
+            }
+            return prefix + "\n…"
         }
         return item.text
     }
@@ -2120,74 +2181,91 @@ struct TranscriptItemRow: View, @MainActor Equatable {
             }
 
         case .text:
+            let hasImages = !(item.images?.isEmpty ?? true)
+            let trimmedDisplay = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasVisibleText = !trimmedDisplay.isEmpty && !(hasImages && trimmedDisplay == "[图片]")
             if item.role == .user {
                 HStack {
                     Spacer(minLength: 42)
-                    VStack(alignment: .trailing, spacing: 5) {
+                    VStack(alignment: .trailing, spacing: 6) {
                         if let images = item.images, !images.isEmpty {
-                            AuthenticatedImageGrid(images: images, store: store)
+                            AuthenticatedImageGrid(images: images, store: store, alignment: .trailing)
                         }
-                        if displayText != "[图片]" || (item.images?.isEmpty ?? true) {
-                            MarkdownMessageView(text: displayText, isUser: true)
-                                .equatable()
-                        }
-                        if isLongMessage {
-                            Button(isExpanded ? "收起" : "展开全文") {
-                                isExpanded.toggle()
+                        if hasVisibleText {
+                            VStack(alignment: .trailing, spacing: 5) {
+                                MarkdownMessageView(text: displayText, isUser: true)
+                                    .equatable()
+                                if isLongMessage {
+                                    Button(isExpanded ? "收起" : "展开全文") {
+                                        isExpanded.toggle()
+                                    }
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.white.opacity(0.9))
+                                }
+                                Text(item.timestamp, style: .time)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.75))
                             }
-                            .font(.caption2.bold())
-                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color.indigo, Color.blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            )
+                            .shadow(color: Color.indigo.opacity(0.16), radius: 4, y: 2)
+                            .contextMenu {
+                                messageContextMenu
+                            }
+                        } else {
+                            Text(item.timestamp, style: .time)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .padding(.trailing, 4)
                         }
-                        Text(item.timestamp, style: .time)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        LinearGradient(
-                            colors: [Color.indigo, Color.blue],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        in: RoundedRectangle(cornerRadius: 16)
-                    )
-                    .shadow(color: Color.indigo.opacity(0.16), radius: 4, y: 2)
-                    .contextMenu {
-                        messageContextMenu
                     }
                 }
             } else {
                 HStack {
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 6) {
                         if let images = item.images, !images.isEmpty {
-                            AuthenticatedImageGrid(images: images, store: store)
+                            AuthenticatedImageGrid(images: images, store: store, alignment: .leading)
                         }
-                        if displayText != "[图片]" || (item.images?.isEmpty ?? true) {
-                            MarkdownMessageView(text: displayText, isUser: false)
-                                .equatable()
-                        }
-                        if isLongMessage {
-                            Button(isExpanded ? "收起" : "展开全文（共 \(item.text.count) 字）") {
-                                isExpanded.toggle()
+                        if hasVisibleText {
+                            VStack(alignment: .leading, spacing: 5) {
+                                MarkdownMessageView(text: displayText, isUser: false)
+                                    .equatable()
+                                if isLongMessage {
+                                    Button(isExpanded ? "收起" : "展开全文（共 \(item.text.count) 字）") {
+                                        isExpanded.toggle()
+                                    }
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.indigo)
+                                }
+                                Text(item.timestamp, style: .time)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
                             }
-                            .font(.caption2.bold())
-                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.75)
+                            )
+                            .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
+                            .contextMenu {
+                                messageContextMenu
+                            }
+                        } else {
+                            Text(item.timestamp, style: .time)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .padding(.leading, 4)
                         }
-                        Text(item.timestamp, style: .time)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(Color.primary.opacity(0.06), lineWidth: 0.75)
-                    )
-                    .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
-                    .contextMenu {
-                        messageContextMenu
                     }
                     Spacer(minLength: 24)
                 }
