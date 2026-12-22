@@ -94,6 +94,16 @@ const execFileAsync = promisify(execFile);
 const string = (value) => typeof value === 'string' ? value : '';
 const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEnd();
 const internalCollabPromptRe = /^(?:READ-ONLY\s+(?:TECHNICAL|ARCHITECTURE)\s+DISCUSSION|Perform a strict read-only code review|You are collaborating with Antigravity|Read docs\/[A-Z0-9_]+\.md\b)/i;
+const workDirPrefixRe = /^\[工作目录:\s*(\/[^\]\r\n]+)\]\s*/;
+function extractWorkDirOverride(text) {
+  if (typeof text !== 'string') return null;
+  const m = workDirPrefixRe.exec(text.trimStart());
+  return m ? m[1].trim() : null;
+}
+function stripWorkDirPrefix(text) {
+  if (typeof text !== 'string') return '';
+  return text.trimStart().replace(workDirPrefixRe, '').trimStart();
+}
 
 function extractImages(text) {
   if (!text.includes('](')) return [];
@@ -173,6 +183,10 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
       const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
       const images = extractImages(text);
       tail.fallbackItems ??= [];
+      if (p.role === 'user' && !tail.overrideCwd) {
+        const override = extractWorkDirOverride(text);
+        if (override) tail.overrideCwd = override;
+      }
       tail.fallbackItems.push({
         id: 'cdx_ri_' + offset,
         conversationId: tail.id,
@@ -230,7 +244,13 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
         const item = transcriptItem(p.item, tail.id, offset, timestamp);
         if (!item) return;
         tail.items.push(item);
-        if (item.role === 'user') tail.firstUser ??= firstLine(item.text);
+        if (item.role === 'user') {
+          if (!tail.overrideCwd) {
+            const override = extractWorkDirOverride(item.text);
+            if (override) tail.overrideCwd = override;
+          }
+          tail.firstUser ??= firstLine(stripWorkDirPrefix(item.text)) || firstLine(item.text);
+        }
         if (item.kind === 'text') tail.lastText = item.text;
         break;
       }
@@ -520,9 +540,11 @@ export class Codex {
         ? (mtimeIso > prev.updatedAt ? mtimeIso : prev.updatedAt)
         : prev.updatedAt;
     const latestMergedText = merged.findLast((i) => i.kind === 'text')?.text ?? lastText;
+    const cleanTitle = title ? (stripWorkDirPrefix(title) || title) : undefined;
+    const cleanFirstUser = effectiveFirstUser ? (stripWorkDirPrefix(effectiveFirstUser) || effectiveFirstUser) : undefined;
     const summary = this.update(id, {
-      title: title || prev?.title || effectiveFirstUser || firstLine(latestMergedText ?? '') || id,
-      projectPath: tail.cwd || prev?.projectPath || '',
+      title: cleanTitle || prev?.title || cleanFirstUser || firstLine(latestMergedText ?? '') || id,
+      projectPath: tail.overrideCwd || tail.cwd || prev?.projectPath || '',
       lastMessagePreview: latestMergedText?.slice(0, 240) ?? prev?.lastMessagePreview ?? '',
       runState: state,
       updatedAt: nextUpdatedAt,
