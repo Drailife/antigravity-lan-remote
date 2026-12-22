@@ -262,6 +262,8 @@ export class Conversations {
     this.archivedPath = options.dataDir ? join(options.dataDir, 'archived-conversations.json') : null;
     const savedArchived = this.archivedPath ? readJson(this.archivedPath, []) : [];
     this.archivedIds = new Set(Array.isArray(savedArchived) ? savedArchived.filter((s) => typeof s === 'string') : []);
+    this.hiddenDesktopIds = new Set();
+    this.lastRelaySyncAt = 0;
     // Production monitors CODEX_HOME and DSH_HOME by default. An explicitly scoped brain
     // must opt in with codexDir/codex: true or dshDir/deepseek: true to avoid reading host sessions.
     if (options.codex !== false &&
@@ -384,7 +386,7 @@ export class Conversations {
       ...(this.codex?.summaries.values() ?? []),
       ...(this.deepseek?.summaries.values() ?? []),
     ]
-      .filter((c) => !this.archivedIds.has(c.id))
+      .filter((c) => !this.archivedIds.has(c.id) && !this.hiddenDesktopIds.has(c.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
   }
@@ -412,6 +414,7 @@ export class Conversations {
     this.scan();
     this.codex?.start();
     this.deepseek?.start();
+    void this.refresh();
     const changed = () => {
       if (this.debounce) return;
       this.debounce = setTimeout(() => {
@@ -522,9 +525,72 @@ export class Conversations {
       closeSync(fd);
     }
   }
+  async callDesktopRelayGet(pathname) {
+    if (!this.relayUrl) return { reachable: false, ok: false, error: 'Relay disabled' };
+    let token = '';
+    try {
+      token = readFileSync(this.relayTokenPath, 'utf8').trim();
+    } catch {
+      return { reachable: false, ok: false, error: 'Relay token missing' };
+    }
+    if (!token) return { reachable: false, ok: false, error: 'Relay token empty' };
+    try {
+      const response = await this.fetchImpl(this.relayUrl.replace(/\/$/, '') + pathname, {
+        method: 'GET',
+        headers: { 'x-relay-token': token },
+        signal: AbortSignal.timeout(12000),
+        redirect: 'error',
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.ok !== false) return { reachable: true, ok: true, data };
+      return { reachable: true, ok: false, error: data.error || `Relay returned ${response.status}` };
+    } catch (err) {
+      return { reachable: false, ok: false, error: err?.message || 'Relay unreachable' };
+    }
+  }
   async refresh(id) {
-    if (id?.startsWith('codex:')) return;
-    if (!this.lsAddress || !this.csrfToken) return;
+    if (id?.startsWith('codex:') || id?.startsWith('dsh:')) return;
+    if (!this.lsAddress || !this.csrfToken) {
+      // Sync official Desktop titles, workspace folders, run states, and hide subagents via Sidecar relay
+      const now = Date.now();
+      if (id && now - this.lastRelaySyncAt < 3000) return;
+      if (!id && now - this.lastRelaySyncAt < 1500) return;
+      this.lastRelaySyncAt = now;
+      const relay = await this.callDesktopRelayGet('/list-conversations');
+      if (!relay.reachable || !relay.ok || !Array.isArray(relay.data?.conversations)) return;
+      const activeTopLevel = new Set();
+      const mapRunState = (rs) => {
+        if (rs === 'RUN_STATE_RUNNING') return 'running';
+        if (rs === 'RUN_STATE_CANCELLING') return 'cancelling';
+        if (rs === 'RUN_STATE_IDLE') return 'idle';
+        return undefined;
+      };
+      for (const row of relay.data.conversations) {
+        if (!row?.id || this.archivedIds.has(row.id)) continue;
+        activeTopLevel.add(row.id);
+        this.hiddenDesktopIds.delete(row.id);
+        this.sessionSource.set(row.id, 'desktop');
+        const patch = {};
+        if (typeof row.title === 'string' && row.title.trim()) patch.title = redact(row.title.trim());
+        if (typeof row.projectPath === 'string') patch.projectPath = row.projectPath;
+        const mappedState = mapRunState(row.runState);
+        if (mappedState) patch.runState = mappedState;
+        if (typeof row.updateTime === 'string' && row.updateTime) {
+          const prev = this.summaries.get(row.id);
+          if (!prev || row.updateTime > prev.updatedAt) patch.updatedAt = row.updateTime;
+        }
+        this.update(row.id, patch);
+      }
+      // Hide archived or subagent/child desktop brain dirs omitted by ListConversations
+      if (relay.data.complete) {
+        for (const [convId, source] of this.sessionSource.entries()) {
+          if (source === 'desktop' && !activeTopLevel.has(convId)) {
+            this.hiddenDesktopIds.add(convId);
+          }
+        }
+      }
+      return;
+    }
     const base = this.lsAddress.includes('://') ? this.lsAddress : 'http://' + this.lsAddress;
     const method = id ? 'GetConversation' : 'ListConversations';
     try {
