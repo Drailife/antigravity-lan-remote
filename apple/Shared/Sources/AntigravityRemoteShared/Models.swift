@@ -142,6 +142,9 @@ public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Ident
     public var effectiveProvider: AgentProvider { provider ?? .antigravity }
     public var title: String
     public var projectPath: String?
+    public var codexDesktop: Bool?
+    public var desktopProjectId: String?
+    public var desktopProjectName: String?
     public var runState: ConversationRunState
     public var pendingApprovalCount: Int
     public var lastMessagePreview: String?

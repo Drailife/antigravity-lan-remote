@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
-import { Codex, unavailable, validateOptions } from './codex.mjs';
+import { Codex, modelCatalog, unavailable, validateOptions } from './codex.mjs';
 import { DeepSeekHarness } from './deepseek.mjs';
 
 const agentExec = promisify(execFile);
@@ -828,7 +828,8 @@ export class Conversations {
     if (!refresh && this.modelsCache && now - this.modelsCache.at < 300_000) {
       return this.modelsCache.value;
     }
-    const codexModels = [
+    const catalog = modelCatalog(this.codex?.dir);
+    const codexModels = catalog.length ? catalog : [
       { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
       { id: 'gpt-5.4', label: 'GPT-5.4' },
       { id: 'o3', label: 'o3' },

@@ -438,6 +438,8 @@ export class Codex {
       id, provider: 'codex', pendingApprovalCount: 0, projectPath: '', lastMessagePreview: '',
       runState: 'idle', updatedAt: new Date().toISOString(), ...prev, ...patch,
     };
+    summary.codexDesktop = this.desktopIds.has(id);
+    if (this.projectRows) Object.assign(summary, desktopGroup(this.projectRows, id.slice(6), summary.projectPath || ''));
     this.summaries.set(id, summary);
     if (JSON.stringify(prev) !== JSON.stringify(summary)) this.emit('conversation.updated', summary);
     return summary;
@@ -472,7 +474,25 @@ export class Codex {
     return merged;
   }
 
+  async refreshProjects() {
+    if (Date.now() < (this.nextProjectCheck ?? 0)) return;
+    this.nextProjectCheck = Date.now() + 30000;
+    try {
+      const db = join(this.dir, 'state_5.sqlite');
+      accessSync(db);
+      const sql = `SELECT p.id,p.name,t.id AS thread,NULL AS path FROM projects p
+        JOIN threads t ON t.project_id=p.id WHERE t.archived=0
+        UNION ALL SELECT p.id,p.name,NULL,r.path FROM projects p JOIN project_roots r ON p.id=r.project_id
+        ORDER BY 4`;
+      const { stdout } = await execFileAsync('sqlite3', ['-readonly','-json',db,sql], { timeout: 3000 });
+      if (this.closed) return;
+      this.projectRows = JSON.parse(stdout || '[]').sort((a,b) => (b.path?.length || 0) - (a.path?.length || 0));
+      for (const id of this.summaries.keys()) this.update(id, {});
+    } catch { /* 旧版数据库或无 sqlite3 时保留目录分组 */ }
+  }
+
   scan() {
+    void this.refreshProjects();
     this.readIndex();
     this.readCollabIds();
     const files = discover(this.sessions).sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
@@ -585,7 +605,7 @@ export class Codex {
       const fullPrompt = cwd ? `[工作目录: ${work}]\n\n${prompt}` : prompt;
       const args = [
         'exec', '--remote', 'unix://', '--json', '--color', 'never',
-        ...(model ? ['-m', model] : []), '-',
+        ...modelArgs(this.dir, model, true), '-',
       ];
       return this.launch(args, work, fullPrompt, {
         title: redact(title || firstLine(prompt)),
@@ -593,7 +613,7 @@ export class Codex {
       });
     }
     const args = ['exec', '--json', '--color', 'never', '-s', sandbox, '--skip-git-repo-check',
-      '-C', work, ...(model ? ['-m', model] : []), '-'];
+      '-C', work, ...modelArgs(this.dir, model), '-'];
     return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
   }
 
@@ -613,11 +633,11 @@ export class Codex {
     if (this.desktopIds.has(id) && this.hasDaemonSocket() && this.bin && !this.closed) {
       const remoteArgs = [
         'exec', '--remote', 'unix://', '--json', '--color', 'never',
-        ...(model ? ['-m', model] : []), 'resume', raw, '-',
+        ...modelArgs(this.dir, model, true), 'resume', raw, '-',
       ];
       return this.launch(remoteArgs, cwd, text, { id });
     }
-    const args = ['exec', 'resume', '--all', '--json', '--skip-git-repo-check', ...(model ? ['-m', model] : []), raw, '-'];
+    const args = ['exec', 'resume', '--all', '--json', '--skip-git-repo-check', ...modelArgs(this.dir, model), raw, '-'];
     return this.launch(args, cwd, text, { id });
   }
 
@@ -810,4 +830,40 @@ export class Codex {
       child.stdin.end(prompt);
     });
   }
+}
+
+// 仅接受本机目录中明确声明的模型组合，旧客户端仍可传普通模型名。
+export function modelCatalog(dir) {
+  const levels = { low: 'Light', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' };
+  try {
+    const { models } = JSON.parse(readFileSync(join(dir, 'models_cache.json'), 'utf8'));
+    return models.filter(m => m.visibility === 'list' && /^[\w.-]+$/.test(m.slug)).flatMap(m => {
+      const options = [];
+      for (const { effort } of m.supported_reasoning_levels ?? []) {
+        if (!Object.hasOwn(levels, effort)) continue;
+        for (const fast of m.additional_speed_tiers?.includes('fast') ? [false,true] : [false]) {
+          const id = 'cx:' + m.slug + ':' + effort + (fast ? ':fast' : '');
+          const label = (m.display_name || m.slug) + ' (' + levels[effort] + (fast ? ' · Fast)' : ')');
+          options.push({ id, label });
+        }
+      }
+      return options.length ? options : [{ id: m.slug, label: m.display_name || m.slug }];
+    });
+  } catch { return []; }
+}
+
+export function modelArgs(dir, model, remote = false) {
+  if (!model) return [];
+  if (!model.startsWith('cx:')) return ['-m', model];
+  if (!modelCatalog(dir).some(o => o.id === model)) throw invalid('Unsupported Codex model settings');
+  const [, slug, effort, fast] = model.split(':');
+  if (remote && fast) throw invalid('Fast requires a CLI session');
+  const args = ['-m', slug, '-c', 'model_reasoning_effort="' + effort + '"'];
+  if (!remote) args.push('-c', 'service_tier="' + (fast || 'default') + '"');
+  return args;
+}
+
+export function desktopGroup(rows, raw, cwd) {
+  const match = rows.find(r => r.thread === raw) ?? rows.find(r => r.path && (cwd === r.path || cwd.startsWith(r.path + '/')));
+  return { desktopProjectId: match?.id ?? '', desktopProjectName: match?.name ?? '最近' };
 }

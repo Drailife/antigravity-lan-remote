@@ -91,7 +91,8 @@ private struct ModelFamilyGroup: Identifiable, Hashable {
 }
 
 private func groupModelFamilies(_ options: [ModelOption]) -> [ModelFamilyGroup] {
-    let effortOrder = ["Low": 0, "Medium": 1, "High": 2, "XHigh": 3, "Max": 4]
+    let levels = ["Light", "Low", "Medium", "High", "XHigh", "Max", "Ultra", "Persistent"]
+    let effortOrder = Dictionary(uniqueKeysWithValues: (levels + levels.map { $0 + " · Fast" }).enumerated().map { ($1, $0) })
     let knownEfforts = Set(effortOrder.keys.map { $0.lowercased() })
     var order: [String] = []
     var buckets: [String: [ModelEffortVariant]] = [:]
@@ -233,18 +234,19 @@ struct ConversationsView: View {
         var buckets: [String: [ConversationSummary]] = [:]
         for conv in unpinnedConversations {
             let trimmed = conv.projectPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let key = trimmed.isEmpty ? "__ungrouped__" : trimmed
+            let key = conv.desktopProjectId.map { "codex-project:" + $0 }
+                ?? (trimmed.isEmpty ? "__ungrouped__" : trimmed)
             buckets[key, default: []].append(conv)
         }
         return buckets.map { key, list in
             let sorted = list.sorted {
                 $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id < $1.id
             }
-            let name = key == "__ungrouped__" ? "其他会话" : URL(fileURLWithPath: key).lastPathComponent
+            let name = sorted.first?.desktopProjectName ?? (key == "__ungrouped__" ? "其他会话" : URL(fileURLWithPath: key).lastPathComponent)
             return FolderGroup(
                 id: key,
                 name: name.isEmpty ? key : name,
-                fullPath: key == "__ungrouped__" ? nil : key,
+                fullPath: key == "__ungrouped__" || key == "codex-project:" ? nil : sorted.first?.projectPath,
                 conversations: sorted,
                 latestUpdatedAt: sorted.first?.updatedAt ?? .distantPast,
                 hasRunning: sorted.contains { $0.runState == .running },
@@ -814,7 +816,7 @@ private struct NewConversationSheet: View {
 
     private var modelOptions: [ModelOption] {
         switch provider {
-        case .codex: store.availableModels.codex
+        case .codex: store.availableModels.codex.filter { target == .cli || !$0.id.hasSuffix(":fast") }
         case .antigravity: store.availableModels.antigravity
         case .deepseek: store.availableModels.effectiveDeepSeek
         }
@@ -847,6 +849,7 @@ private struct NewConversationSheet: View {
                     .pickerStyle(.segmented)
                     .onChange(of: provider) { _, newProvider in
                         selectedModel = ModelPreferenceStore.lastModel(forProvider: newProvider)
+                        if target == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
                     }
 
                     if provider != .deepseek {
@@ -859,6 +862,9 @@ private struct NewConversationSheet: View {
                     }
 
                     Text(modeHint)
+                        .onChange(of: target) { _, mode in
+                            if mode == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
+                        }
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -952,7 +958,8 @@ private struct NewConversationSheet: View {
                                     .tag(variant.option.id)
                             }
                         }
-                        .pickerStyle(.segmented)
+                        .pickerStyle(.menu)
+                        if provider == .codex { Text(target == .cli ? "Light 为低强度，Fast 会增加用量" : "Light 为低强度，桌面会话的 Fast 由电脑端控制").font(.caption).foregroundStyle(.secondary) }
                     }
 
                     if provider == .codex && target == .cli {
@@ -1019,6 +1026,7 @@ private struct NewConversationSheet: View {
                 provider = defaultProvider
                 target = .desktop
                 selectedModel = ModelPreferenceStore.lastModel(forProvider: defaultProvider)
+                if target == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
                 await store.refreshModelsAndWorkspaces()
                 if cwd.isEmpty, let first = quickFolders.first {
                     cwd = first.path
@@ -1541,7 +1549,7 @@ struct ConversationDetailView: View {
 
     private var modelOptions: [ModelOption] {
         switch conversation.effectiveProvider {
-        case .codex: store.availableModels.codex
+        case .codex: store.availableModels.codex.filter { conversation.codexDesktop == false || !$0.id.hasSuffix(":fast") }
         case .antigravity: store.availableModels.antigravity
         case .deepseek: store.availableModels.effectiveDeepSeek
         }
@@ -1813,12 +1821,13 @@ struct ConversationDetailView: View {
 
                     if let active = activeModelSelection, active.family.hasMultipleEfforts {
                         Menu {
+                            if conversation.codexDesktop == true { Text("Fast 由电脑端控制") }
                             ForEach(active.family.variants) { variant in
                                 Button {
                                     applyModelSelection(variant.option.id)
                                 } label: {
                                     HStack {
-                                        Text(variant.effort.isEmpty ? variant.option.label : variant.effort)
+                                        Text(variant.effort.isEmpty ? variant.option.label : variant.effort + (variant.effort.contains("Fast") ? "（用量更高）" : ""))
                                         if selectedModel == variant.option.id {
                                             Image(systemName: "checkmark")
                                         }
