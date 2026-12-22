@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  MAX_IMAGE_FILE_BYTES,
   MAX_TEXT_FILE_BYTES,
   listProjectDirectory,
   readProjectTextFile,
@@ -22,6 +23,7 @@ test('listProjectDirectory lists folders first, filters secrets/node_modules, an
     writeFileSync(join(root, '.env'), 'SECRET=123\n');
     writeFileSync(join(root, '.env.example'), 'SECRET=\n');
     writeFileSync(join(root, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(root, 'huge.png'), Buffer.alloc(MAX_IMAGE_FILE_BYTES + 1, 0x00));
     writeFileSync(join(root, 'huge.log'), Buffer.alloc(MAX_TEXT_FILE_BYTES + 10, 0x61));
 
     const res = listProjectDirectory(root, { extraRoots: [root] });
@@ -37,6 +39,11 @@ test('listProjectDirectory lists folders first, filters secrets/node_modules, an
     assert.equal(huge.tooLarge, true);
     const png = res.entries.find((e) => e.name === 'photo.png');
     assert.equal(png.isText, false);
+    assert.equal(png.isImage, true);
+    assert.equal(png.tooLarge, false);
+    const hugePng = res.entries.find((e) => e.name === 'huge.png');
+    assert.equal(hugePng.isImage, true);
+    assert.equal(hugePng.tooLarge, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

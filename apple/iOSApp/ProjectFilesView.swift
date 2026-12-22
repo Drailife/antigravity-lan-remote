@@ -99,7 +99,7 @@ private struct ProjectWorkspaceListView: View {
             } header: {
                 Text("选择项目文件夹")
             } footer: {
-                Text("为节省流量，仅支持查看 5 MB 以内的纯文本/代码文件，敏感凭证与二进制文件已自动屏蔽。")
+                Text("为节省流量，仅支持查看 ≤ 5 MB 的纯文本/代码文件与 ≤ 10 MB 的图片，敏感凭证与二进制文件已自动屏蔽。")
             }
         }
         .navigationTitle("项目文件")
@@ -169,6 +169,17 @@ struct ProjectDirectoryView: View {
                                     } label: {
                                         fileRowContent(entry)
                                     }
+                                } else if entry.effectiveIsImage && !entry.tooLarge {
+                                    NavigationLink {
+                                        ProjectImageFileViewer(
+                                            store: store,
+                                            filePath: entry.path,
+                                            fileName: entry.name,
+                                            fileSize: entry.size
+                                        )
+                                    } label: {
+                                        fileRowContent(entry)
+                                    }
                                 } else {
                                     fileRowContent(entry)
                                         .opacity(0.6)
@@ -180,7 +191,7 @@ struct ProjectDirectoryView: View {
                                 .textCase(nil)
                                 .lineLimit(2)
                         } footer: {
-                            Text("仅支持查看 ≤ 5 MB 的纯文本/代码文件（已启用 gzip 省流传输）。")
+                            Text("仅支持查看 ≤ 5 MB 文本/代码（gzip 省流）与 ≤ 10 MB 图片（缩略图优先）。")
                         }
                     }
                 }
@@ -201,9 +212,9 @@ struct ProjectDirectoryView: View {
     private func fileRowContent(_ entry: ProjectFileEntry) -> some View {
         let icon = iconForFile(entry.name)
         HStack(spacing: 10) {
-            Image(systemName: entry.isText ? icon.symbol : "doc.fill")
+            Image(systemName: entry.effectiveIsImage ? "photo" : (entry.isText ? icon.symbol : "doc.fill"))
                 .font(.subheadline)
-                .foregroundStyle(entry.isText ? icon.color : .secondary)
+                .foregroundStyle(entry.effectiveIsImage ? .pink : (entry.isText ? icon.color : .secondary))
                 .frame(width: 22)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -218,13 +229,13 @@ struct ProjectDirectoryView: View {
             Spacer()
 
             if entry.tooLarge {
-                Text("超过 5 MB 限制")
+                Text(entry.effectiveIsImage ? "超过 10 MB 限制" : "超过 5 MB 限制")
                     .font(.system(size: 10, weight: .semibold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
                     .background(Color.red.opacity(0.14), in: Capsule())
                     .foregroundStyle(.red)
-            } else if !entry.isText {
+            } else if !entry.isText && !entry.effectiveIsImage {
                 Text("非文本")
                     .font(.system(size: 10, weight: .medium))
                     .padding(.horizontal, 7)
@@ -380,5 +391,121 @@ private struct ProjectTextFileViewer: View {
                 }
             }
         }
+    }
+}
+
+private struct ProjectImageFileViewer: View {
+    @Bindable var store: ApprovalStore
+    let filePath: String
+    let fileName: String
+    let fileSize: Int
+
+    @State private var image: UIImage?
+    @State private var isLoading = true
+    @State private var isHD = false
+    @State private var isLoadingHD = false
+    @State private var errorMessage: String?
+    @State private var showFullScreen = false
+
+    var body: some View {
+        Group {
+            if isLoading && image == nil {
+                ProgressView("正在加载图片…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, image == nil {
+                ContentUnavailableView(
+                    "无法查看图片",
+                    systemImage: "photo.badge.exclamationmark",
+                    description: Text(errorMessage)
+                )
+            } else if let image {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Label(formatByteSize(fileSize), systemImage: "photo")
+                        Text("·")
+                        Text(isHD ? "高清原图" : "省流预览")
+                        Spacer()
+                        Text("上限 10 MB")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    Divider()
+
+                    GeometryReader { geo in
+                        ScrollView([.vertical, .horizontal]) {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
+                                .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+                                .onTapGesture {
+                                    showFullScreen = true
+                                }
+                        }
+                    }
+                    .background(Color(.systemGroupedBackground))
+                }
+            }
+        }
+        .navigationTitle(fileName)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !isHD && image != nil {
+                    Button {
+                        Task { await loadHD() }
+                    } label: {
+                        if isLoadingHD {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("原图")
+                                .font(.caption.bold())
+                        }
+                    }
+                    .disabled(isLoadingHD)
+                }
+                if image != nil {
+                    Button {
+                        showFullScreen = true
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showFullScreen) {
+            if let image {
+                LocalFullScreenImageViewer(image: image) {
+                    showFullScreen = false
+                }
+            }
+        }
+        .task(id: filePath) {
+            isLoading = true
+            errorMessage = nil
+            if let data = await store.loadMedia(path: filePath, thumbnail: true),
+               let decoded = UIImage(data: data) {
+                image = decoded
+                isHD = fileSize <= 150 * 1024
+            } else {
+                errorMessage = "图片超过 10 MB 限制或无法读取。"
+            }
+            isLoading = false
+        }
+    }
+
+    private func loadHD() async {
+        isLoadingHD = true
+        if let data = await store.loadMedia(path: filePath, thumbnail: false),
+           let decoded = UIImage(data: data) {
+            image = decoded
+            isHD = true
+        }
+        isLoadingHD = false
     }
 }

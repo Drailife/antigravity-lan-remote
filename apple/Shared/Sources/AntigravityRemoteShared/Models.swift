@@ -837,6 +837,8 @@ public struct ProjectFileEntry: Codable, Sendable, Equatable, Identifiable, Hash
     public var isDirectory: Bool
     public var size: Int
     public var isText: Bool
+    public var isImage: Bool?
+    public var effectiveIsImage: Bool { isImage ?? false }
     public var tooLarge: Bool
     public var modifiedAt: String?
 }
@@ -846,6 +848,7 @@ public struct ProjectDirectoryListing: Codable, Sendable, Equatable {
     public var name: String
     public var parentPath: String?
     public var maxFileBytes: Int
+    public var maxImageBytes: Int?
     public var truncated: Bool?
     public var entries: [ProjectFileEntry]
 }

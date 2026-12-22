@@ -3,7 +3,10 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { BridgeError, invalid } from './auth.mjs';
 
-export const MAX_TEXT_FILE_BYTES = 5 * 1024 * 1024; // Hard 5 MB cap
+export const MAX_TEXT_FILE_BYTES = 5 * 1024 * 1024; // Hard 5 MB cap for text files
+export const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024; // Hard 10 MB cap for image files
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic']);
 
 const SKIPPED_DIR_NAMES = new Set([
   '.git',
@@ -60,6 +63,10 @@ export function isSensitiveFileName(name) {
   const ext = extname(lower);
   if (SENSITIVE_EXTS.has(ext)) return true;
   return false;
+}
+
+export function isImageExtension(name) {
+  return IMAGE_EXTS.has(extname(String(name || '').toLowerCase()));
 }
 
 export function isBinaryExtension(name) {
@@ -148,14 +155,16 @@ export function listProjectDirectory(rawPath, { extraRoots = [], limit = 300 } =
     const isDir = entryStat.isDirectory();
     if (!isDir && !entryStat.isFile()) continue;
     const size = isDir ? 0 : entryStat.size;
-    const tooLarge = !isDir && size > MAX_TEXT_FILE_BYTES;
+    const isImage = !isDir && isImageExtension(name);
     const isText = !isDir && !isBinaryExtension(name);
+    const tooLarge = !isDir && (isImage ? size > MAX_IMAGE_FILE_BYTES : size > MAX_TEXT_FILE_BYTES);
     entries.push({
       name,
       path: fullPath,
       isDirectory: isDir,
       size,
       isText,
+      isImage,
       tooLarge,
       modifiedAt: entryStat.mtime.toISOString(),
     });
@@ -174,6 +183,7 @@ export function listProjectDirectory(rawPath, { extraRoots = [], limit = 300 } =
     name: basename(realDir) || realDir,
     parentPath,
     maxFileBytes: MAX_TEXT_FILE_BYTES,
+    maxImageBytes: MAX_IMAGE_FILE_BYTES,
     truncated,
     entries: entries.slice(0, limit),
   };

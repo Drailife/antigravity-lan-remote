@@ -19,7 +19,7 @@ import {
 } from './auth.mjs';
 import { Approvals, redact } from './approvals.mjs';
 import { Conversations } from './conversations.mjs';
-import { listProjectDirectory, readProjectTextFile } from './files.mjs';
+import { MAX_IMAGE_FILE_BYTES, listProjectDirectory, readProjectTextFile } from './files.mjs';
 import { Notifications } from './notifications.mjs';
 import { Questions } from './questions.mjs';
 import { addresses, advertise } from './bonjour.mjs';
@@ -396,6 +396,7 @@ export class Bridge {
       throw notFound();
     }
     const home = homedir();
+    const extraRoots = (this.conversations.listWorkspaces().workspaces ?? []).map((w) => w.path);
     const allowedRoots = [
       join(home, '.gemini', 'antigravity', 'brain'),
       join(home, '.gemini', 'antigravity-cli', 'brain'),
@@ -408,6 +409,7 @@ export class Bridge {
       join(home, 'Code'),
       tmpdir(),
       '/tmp',
+      ...extraRoots,
     ];
     const inAllowedRoot = allowedRoots.some((root) => {
       try {
@@ -425,7 +427,10 @@ export class Bridge {
     } catch {
       throw notFound();
     }
-    if (!st.isFile() || st.size > 15 * 1024 * 1024) throw invalid('Media file unavailable or too large');
+    if (!st.isFile()) throw invalid('Media file unavailable');
+    if (st.size > MAX_IMAGE_FILE_BYTES) {
+      throw new BridgeError(413, 'FILE_TOO_LARGE', '图片大小超过 10 MB 硬性限制，为节省流量不允许查看');
+    }
     if (variant === 'thumb' && extMatch[1] !== 'gif' && st.size > 150 * 1024 && process.platform === 'darwin') {
       try {
         mkdirSync(thumbCacheDir, { recursive: true, mode: 0o700 });
