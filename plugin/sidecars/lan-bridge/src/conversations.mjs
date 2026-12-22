@@ -899,17 +899,17 @@ export class Conversations {
     const scanSkillsDir = (dir, source) => {
       try {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
-          if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+          if (entry.name.startsWith('.') || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
           parseSkillFile(join(dir, entry.name, 'SKILL.md'), entry.name, source);
         }
       } catch {}
     };
 
-    // 1. Antigravity plugin skills (e.g. codex-collab, codex-swarm)
+    // 1. Antigravity plugin skills (e.g. codex-collab, codex-swarm; follow symlinks)
     const pluginsDir = join(home, '.gemini', 'config', 'plugins');
     try {
       for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
-        if (!plugin.isDirectory() || plugin.name.startsWith('.')) continue;
+        if (plugin.name.startsWith('.') || (!plugin.isDirectory() && !plugin.isSymbolicLink())) continue;
         scanSkillsDir(join(pluginsDir, plugin.name, 'skills'), plugin.name);
       }
     } catch {}
