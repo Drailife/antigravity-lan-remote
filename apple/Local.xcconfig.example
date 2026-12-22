@@ -1,0 +1,5 @@
+// Copy this file to apple/Local.xcconfig (gitignored) and fill in your Apple Developer Team ID
+// and unique Bundle Identifier, then build with:
+//   xcodebuild -project AntigravityLANRemote.xcodeproj -scheme AntigravityRemoteiOS -xcconfig Local.xcconfig ...
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER = com.yourname.lanremote.ios
