@@ -369,6 +369,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
     public var pendingApprovalCount: Int
     public var activeConversationCount: Int
     public var codexAvailable: Bool?
+    public var codexDesktopAvailable: Bool?
     public var deepseekAvailable: Bool?
 
     public init(

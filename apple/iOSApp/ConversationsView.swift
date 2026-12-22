@@ -1535,6 +1535,34 @@ struct ConversationDetailView: View {
         currentDraft.isSending
     }
 
+    private var sendUnavailableReason: String? {
+        guard case .connected = store.connectionState else {
+            return "未连接电脑 · 暂不能发送，草稿会保留"
+        }
+        switch conversation.effectiveProvider {
+        case .codex:
+            if !store.codexAvailable { return "Codex 服务不可用 · 请在电脑上检查 CLI 安装" }
+            if conversation.codexDesktop == true && store.codexDesktopAvailable == false {
+                return "桌面连接不可用 · 可查看记录，请在电脑上检查 Codex 桌面服务"
+            }
+        case .deepseek:
+            if !store.deepseekAvailable { return "DeepSeek 服务不可用 · 请打开电脑端 Harness 并检查桥接配置" }
+        case .antigravity: break
+        }
+        return nil
+    }
+
+    private var sendStatusText: String {
+        if let reason = sendUnavailableReason { return reason }
+        if isSending { return "正在发送…" }
+        if liveConversation.runState != .idle {
+            return conversation.codexDesktop == true
+                ? "执行中 · 支持立即引导"
+                : "执行中 · 请使用运行操作，或编辑草稿等待结束"
+        }
+        return "已连接 · 可尝试发送（登录及网络状态以发送结果为准）"
+    }
+
     private var liveConversation: ConversationSummary {
         store.conversations.first(where: { $0.id == conversation.id }) ?? conversation
     }
@@ -1581,7 +1609,7 @@ struct ConversationDetailView: View {
         let snapshotConv = conversation.id
         let text = currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let imagesToSend = pendingImages
-        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending else { return }
+        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending, sendUnavailableReason == nil else { return }
         draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
         actionError = nil
         let modelToUse = selectedModel.isEmpty ? nil : selectedModel
@@ -1718,8 +1746,15 @@ struct ConversationDetailView: View {
                 draftStore.setText(updated, hostId: hostId, conversationId: conversation.id)
             }
 
-            // Modern Composer with Quick Commands, Photo Picker & Model Selector
+            // 输入区始终显示发送状态，不让不可用按钮静默失效。
             VStack(spacing: 6) {
+                Label(sendStatusText, systemImage: sendUnavailableReason == nil ? "info.circle" : "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(sendUnavailableReason == nil ? Color.secondary : Color.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+
                 if showInlineQuota {
                     InChatQuotaPanel(
                         provider: conversation.effectiveProvider,
@@ -2051,7 +2086,7 @@ struct ConversationDetailView: View {
                             .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
                     )
 
-                    let canSend = currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
+                    let canSend = sendUnavailableReason == nil && currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
                     Button {
                         if delivery == .restart { confirmRestart = true }
                         else { sendDraft(mode: delivery) }

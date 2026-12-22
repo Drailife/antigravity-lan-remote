@@ -121,3 +121,16 @@ func fixture<T: Codable & Equatable>(_ type: T.Type, _ json: String) throws -> T
     }
 }
 
+
+@Test func desktopAvailabilityRemainsUnknownForOlderBridge() throws {
+    let status = BridgeStatus(mode: .remote, hostName: "Windows", bridgeId: "b", onlineDeviceCount: 1, pendingApprovalCount: 0, activeConversationCount: 0)
+    var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(status)) as? [String: Any])
+    json.removeValue(forKey: "codexDesktopAvailable")
+    let unknown = try JSONDecoder().decode(BridgeStatus.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(unknown.codexDesktopAvailable == nil)
+    for available in [false, true] {
+        json["codexDesktopAvailable"] = available
+        let decoded = try JSONDecoder().decode(BridgeStatus.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(decoded.codexDesktopAvailable == available)
+    }
+}

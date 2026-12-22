@@ -36,6 +36,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public private(set) var mode: RemoteMode = .desk
     public private(set) var hostName = ""
     public var codexAvailable: Bool = false
+    public var codexDesktopAvailable: Bool?
     public var deepseekAvailable: Bool = false
     public private(set) var pendingApprovals: [ApprovalRequest] = []
     public private(set) var recentApprovals: [ApprovalRequest] = []
@@ -194,6 +195,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         hostName = ""
         codexAvailable = false
         deepseekAvailable = false
+        codexDesktopAvailable = nil
         pendingApprovals = []
         recentApprovals = []
         pendingQuestions = []
@@ -352,6 +354,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         lastError = nil
         var before = revision
         _ = await perform(bridge, { try await bridge.fetchStatus() }) { status in
+            codexDesktopAvailable = status.codexDesktopAvailable
             let nextCodex = status.codexAvailable ?? false
             if codexAvailable != nextCodex { codexAvailable = nextCodex }
             let nextDeepSeek = status.deepseekAvailable ?? false

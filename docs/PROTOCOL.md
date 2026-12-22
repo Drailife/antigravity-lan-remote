@@ -264,3 +264,7 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 ### Windows DeepSeek 启动
 
 Windows 启动脚本保留 `DSH_BIN` 显式配置；未设置时可从运行中的 DeepSeek Harness 桌面程序发现非默认盘符的 CLI。首次启动桥接前应打开桌面程序，或设置 `DSH_BIN`。官方桌面 dsh.cmd 使用相邻 Electron 程序及原始参数数组启动，不经 CMD 拼接用户消息。
+
+### 发送能力提示
+
+status 和本地 overview 增加可选布尔字段 `codexDesktopAvailable`，表示当前桥接能否发现已支持的 Codex 桌面控制套接字。缺省表示旧桥接未知。客户端对断线、CLI 缺失、明确的桌面连接不可用显示原因并禁用发送，保留草稿；能力可用不表示登录、模型或网络请求必然成功。

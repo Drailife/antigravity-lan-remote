@@ -522,6 +522,7 @@ export class Bridge {
             ...this.health(),
             ...this.snapshot(),
             codexAvailable: this.conversations.codexAvailable,
+          codexDesktopAvailable: this.conversations.codex?.hasDaemonSocket() ?? false,
             deepseekAvailable: this.conversations.deepseekAvailable,
             port: this.lanPort,
             remoteProxyPort: this.remoteProxyPort,
@@ -628,6 +629,7 @@ export class Bridge {
       case 'GET status':
         return {
           codexAvailable: this.conversations.codexAvailable,
+          codexDesktopAvailable: this.conversations.codex?.hasDaemonSocket() ?? false,
           deepseekAvailable: this.conversations.deepseekAvailable,
           mode: this.approvals.mode,
           hostName: this.hostName,
