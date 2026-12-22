@@ -128,6 +128,7 @@ function extractImages(raw, text) {
   const add = (uri, mimeType) => {
     if (typeof uri !== 'string') return;
     let p = uri.trim();
+    if (p.startsWith('<') && p.endsWith('>')) p = p.slice(1, -1).trim();
     if (p.startsWith('file://')) {
       try { p = decodeURIComponent(new URL(p).pathname); } catch { return; }
     }

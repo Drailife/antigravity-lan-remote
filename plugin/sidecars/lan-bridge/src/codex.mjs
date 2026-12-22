@@ -101,6 +101,7 @@ function extractImages(text) {
   const seen = new Set();
   for (const [, uri] of text.matchAll(/!?\[[^\[\]\r\n]*\]\(([^)\r\n]+)\)/g)) {
     let path = uri.trim();
+    if (path.startsWith('<') && path.endsWith('>')) path = path.slice(1, -1).trim();
     if (path.startsWith('file://')) {
       try { path = fileURLToPath(path); } catch { continue; }
     }
