@@ -133,8 +133,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showPairingSheet) {
                 PairingSheetView(store: store, discovery: discovery)
             }
@@ -566,6 +565,8 @@ struct RulesEditorView: View {
             }
         }
         .navigationTitle("审批过滤规则")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") {
@@ -690,6 +691,8 @@ struct BarkSettingsView: View {
             }
         }
         .navigationTitle("Bark 离线推送")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") {

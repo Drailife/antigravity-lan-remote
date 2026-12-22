@@ -103,8 +103,7 @@ struct ApprovalsView: View {
                     }
                 }
             }
-            .navigationTitle("待处理")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
             .refreshable {
                 await store.refreshAll()
             }
