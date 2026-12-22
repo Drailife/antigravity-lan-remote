@@ -60,6 +60,87 @@ private enum ModelPreferenceStore {
     }
 }
 
+private struct ModelEffortVariant: Identifiable, Hashable {
+    let effort: String
+    let option: ModelOption
+    var id: String { option.id }
+}
+
+private struct ModelFamilyGroup: Identifiable, Hashable {
+    let name: String
+    let variants: [ModelEffortVariant]
+    var id: String { name }
+
+    var hasMultipleEfforts: Bool { variants.count > 1 }
+
+    func preferredOption(matchingEffort preferredEffort: String?) -> ModelOption {
+        if let preferredEffort,
+           let match = variants.first(where: { $0.effort.caseInsensitiveCompare(preferredEffort) == .orderedSame }) {
+            return match.option
+        }
+        if let high = variants.first(where: { $0.effort.caseInsensitiveCompare("High") == .orderedSame }) {
+            return high.option
+        }
+        if let med = variants.first(where: { $0.effort.caseInsensitiveCompare("Medium") == .orderedSame }) {
+            return med.option
+        }
+        return variants[0].option
+    }
+}
+
+private func groupModelFamilies(_ options: [ModelOption]) -> [ModelFamilyGroup] {
+    let effortOrder = ["Low": 0, "Medium": 1, "High": 2, "XHigh": 3, "Max": 4]
+    let knownEfforts = Set(effortOrder.keys.map { $0.lowercased() })
+    var order: [String] = []
+    var buckets: [String: [ModelEffortVariant]] = [:]
+
+    for opt in options {
+        var baseName = opt.label
+        var effort = ""
+        if opt.label.hasSuffix(")"),
+           let openIdx = opt.label.lastIndex(of: "(") {
+            let inside = String(opt.label[opt.label.index(after: openIdx)..<opt.label.index(before: opt.label.endIndex)])
+                .trimmingCharacters(in: .whitespaces)
+            if knownEfforts.contains(inside.lowercased()) {
+                baseName = String(opt.label[..<openIdx]).trimmingCharacters(in: .whitespaces)
+                effort = inside
+            }
+        }
+        if buckets[baseName] == nil { order.append(baseName) }
+        buckets[baseName, default: []].append(ModelEffortVariant(effort: effort, option: opt))
+    }
+
+    return order.compactMap { name in
+        guard let list = buckets[name], !list.isEmpty else { return nil }
+        let sorted = list.sorted { a, b in
+            (effortOrder[a.effort] ?? 99) < (effortOrder[b.effort] ?? 99)
+        }
+        return ModelFamilyGroup(name: name, variants: sorted)
+    }
+}
+
+private func resolveModelSelection(id: String, in families: [ModelFamilyGroup]) -> (family: ModelFamilyGroup, variant: ModelEffortVariant)? {
+    guard !id.isEmpty else { return nil }
+    for family in families {
+        if let variant = family.variants.first(where: { $0.option.id == id }) {
+            return (family, variant)
+        }
+    }
+    return nil
+}
+
+private func formattedModelDisplayName(id: String, options: [ModelOption]) -> String {
+    if id.isEmpty { return "默认模型" }
+    let families = groupModelFamilies(options)
+    if let resolved = resolveModelSelection(id: id, in: families) {
+        if resolved.family.hasMultipleEfforts && !resolved.variant.effort.isEmpty {
+            return "\(resolved.family.name) · \(resolved.variant.effort)"
+        }
+        return resolved.family.name
+    }
+    return options.first(where: { $0.id == id })?.label ?? id
+}
+
 private struct FolderGroup: Identifiable {
     let id: String
     let name: String
@@ -541,11 +622,32 @@ private struct NewConversationSheet: View {
                 }
 
                 Section("模型设置") {
-                    Picker("模型", selection: $selectedModel) {
-                        Text("默认模型").tag("")
-                        ForEach(modelOptions) { option in
-                            Text(option.label).tag(option.id)
+                    let families = groupModelFamilies(modelOptions)
+                    let resolved = resolveModelSelection(id: selectedModel, in: families)
+                    Picker("模型", selection: Binding(
+                        get: { resolved?.family.name ?? "" },
+                        set: { newFamilyName in
+                            if newFamilyName.isEmpty {
+                                selectedModel = ""
+                            } else if let family = families.first(where: { $0.name == newFamilyName }) {
+                                selectedModel = family.preferredOption(matchingEffort: resolved?.variant.effort).id
+                            }
                         }
+                    )) {
+                        Text("默认模型").tag("")
+                        ForEach(families) { family in
+                            Text(family.name).tag(family.name)
+                        }
+                    }
+
+                    if let activeFamily = resolved?.family, activeFamily.hasMultipleEfforts {
+                        Picker("思考强度", selection: $selectedModel) {
+                            ForEach(activeFamily.variants) { variant in
+                                Text(variant.effort.isEmpty ? variant.option.label : variant.effort)
+                                    .tag(variant.option.id)
+                            }
+                        }
+                        .pickerStyle(.segmented)
                     }
 
                     if provider == .codex && target == .cli {
@@ -922,9 +1024,33 @@ struct ConversationDetailView: View {
             : store.availableModels.antigravity
     }
 
-    private var selectedModelLabel: String {
+    private var modelFamilies: [ModelFamilyGroup] {
+        groupModelFamilies(modelOptions)
+    }
+
+    private var activeModelSelection: (family: ModelFamilyGroup, variant: ModelEffortVariant)? {
+        resolveModelSelection(id: selectedModel, in: modelFamilies)
+    }
+
+    private var selectedFamilyLabel: String {
         if selectedModel.isEmpty { return "默认模型" }
-        return modelOptions.first(where: { $0.id == selectedModel })?.label ?? selectedModel
+        return activeModelSelection?.family.name
+            ?? modelOptions.first(where: { $0.id == selectedModel })?.label
+            ?? selectedModel
+    }
+
+    private func applyModelSelection(_ newModelId: String) {
+        guard newModelId != selectedModel else { return }
+        selectedModel = newModelId
+        ModelPreferenceStore.setModel(newModelId, forConversation: conversation.id)
+        if !newModelId.isEmpty {
+            ModelPreferenceStore.setLastModel(newModelId, forProvider: conversation.effectiveProvider)
+        }
+        let noticeText = newModelId.isEmpty
+            ? "已恢复默认模型"
+            : "已切换模型为 \(formattedModelDisplayName(id: newModelId, options: modelOptions))"
+        store.appendLocalNotice(conversationId: conversation.id, text: noticeText)
+        scrollToBottomTrigger += 1
     }
 
     var body: some View {
@@ -995,26 +1121,26 @@ struct ConversationDetailView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Menu {
                         Button {
-                            selectedModel = ""
-                            ModelPreferenceStore.setModel("", forConversation: conversation.id)
+                            applyModelSelection("")
                         } label: {
                             HStack {
                                 Text("默认模型")
                                 if selectedModel.isEmpty { Image(systemName: "checkmark") }
                             }
                         }
-                        ForEach(modelOptions) { option in
+                        ForEach(modelFamilies) { family in
                             Button {
-                                selectedModel = option.id
-                                ModelPreferenceStore.setModel(option.id, forConversation: conversation.id)
-                                ModelPreferenceStore.setLastModel(option.id, forProvider: conversation.effectiveProvider)
+                                let picked = family.preferredOption(matchingEffort: activeModelSelection?.variant.effort)
+                                applyModelSelection(picked.id)
                             } label: {
                                 HStack {
-                                    Text(option.label)
-                                    if selectedModel == option.id { Image(systemName: "checkmark") }
+                                    Text(family.name)
+                                    if activeModelSelection?.family.name == family.name {
+                                        Image(systemName: "checkmark")
+                                    }
                                 }
                             }
                         }
@@ -1022,7 +1148,7 @@ struct ConversationDetailView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "cpu")
                                 .font(.caption2)
-                            Text(selectedModelLabel)
+                            Text(selectedFamilyLabel)
                                 .font(.caption2.weight(.medium))
                                 .lineLimit(1)
                             Image(systemName: "chevron.up.chevron.down")
@@ -1032,6 +1158,36 @@ struct ConversationDetailView: View {
                         .padding(.vertical, 4)
                         .background(Color.indigo.opacity(0.12), in: Capsule())
                         .foregroundStyle(.indigo)
+                    }
+
+                    if let active = activeModelSelection, active.family.hasMultipleEfforts {
+                        Menu {
+                            ForEach(active.family.variants) { variant in
+                                Button {
+                                    applyModelSelection(variant.option.id)
+                                } label: {
+                                    HStack {
+                                        Text(variant.effort.isEmpty ? variant.option.label : variant.effort)
+                                        if selectedModel == variant.option.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 9))
+                                Text(active.variant.effort)
+                                    .font(.caption2.weight(.semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.purple.opacity(0.13), in: Capsule())
+                            .foregroundStyle(.purple)
+                        }
                     }
 
                     if let project = conversation.projectPath, !project.isEmpty {
@@ -1317,7 +1473,8 @@ private func groupTranscriptItems(_ items: ArraySlice<TranscriptItem>) -> [Trans
     }
 
     for item in items {
-        if item.kind == .toolCall || item.kind == .toolResult || item.kind == .status {
+        let isInlineNotice = item.role == .system && item.toolName == "model_switch"
+        if !isInlineNotice && (item.kind == .toolCall || item.kind == .toolResult || item.kind == .status) {
             toolBuffer.append(item)
         } else {
             flushTools()
@@ -1554,24 +1711,44 @@ struct TranscriptItemRow: View, @MainActor Equatable {
     var body: some View {
         switch item.kind {
         case .toolCall, .toolResult, .status:
-            HStack(spacing: 5) {
-                Image(systemName: activityIcon)
-                    .font(.system(size: 10))
-                    .foregroundStyle(activityTint)
-                Text(item.text)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
+            if item.role == .system && item.toolName == "model_switch" {
+                HStack {
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.indigo)
+                        Text(item.text)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4)
+                    .background(Color(.secondarySystemGroupedBackground).opacity(0.9), in: Capsule())
+                    .overlay(Capsule().stroke(Color.indigo.opacity(0.18), lineWidth: 0.6))
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: activityIcon)
+                        .font(.system(size: 10))
+                        .foregroundStyle(activityTint)
+                    Text(item.text)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color(.secondarySystemGroupedBackground).opacity(0.8), in: RoundedRectangle(cornerRadius: 9))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
+                )
+                .padding(.trailing, 28)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Color(.secondarySystemGroupedBackground).opacity(0.8), in: RoundedRectangle(cornerRadius: 9))
-            .overlay(
-                RoundedRectangle(cornerRadius: 9)
-                    .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-            )
-            .padding(.trailing, 28)
 
         case .error:
             HStack {

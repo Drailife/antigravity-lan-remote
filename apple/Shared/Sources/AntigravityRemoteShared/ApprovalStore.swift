@@ -443,6 +443,22 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         await client?.unsubscribe(conversationId: conversationId)
     }
 
+    public func appendLocalNotice(conversationId: String, text: String) {
+        let notice = TranscriptItem(
+            id: optimisticPrefix + "notice_" + UUID().uuidString,
+            conversationId: conversationId,
+            role: .system,
+            kind: .status,
+            text: text,
+            toolName: "model_switch",
+            timestamp: Date()
+        )
+        transcriptsByConversation[conversationId] = mergeTranscript(
+            existing: transcriptsByConversation[conversationId] ?? [],
+            incoming: [notice]
+        )
+    }
+
     public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = []) async -> Bool {
         guard let bridge = client else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
