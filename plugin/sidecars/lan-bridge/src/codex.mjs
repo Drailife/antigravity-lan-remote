@@ -590,7 +590,7 @@ export class Codex {
     let deleted = false;
     if (this.desktopIds.has(id) && this.hasDaemonSocket()) {
       try {
-        await execFileAsync(this.bin, ['delete', '--remote', 'unix://', raw], { env, timeout: 15000 });
+        await execFileAsync(this.bin, ['delete', '--force', '--remote', 'unix://', raw], { env, timeout: 15000 });
         deleted = true;
       } catch {
         /* Fallback to local delete if thread is not in daemon */
@@ -598,7 +598,7 @@ export class Codex {
     }
     if (!deleted) {
       try {
-        await execFileAsync(this.bin, ['delete', raw], { env, timeout: 15000 });
+        await execFileAsync(this.bin, ['delete', '--force', raw], { env, timeout: 15000 });
       } catch (err) {
         throw new BridgeError(502, 'CODEX_DELETE_FAILED', redact(err.stderr || err.message || 'Delete failed').slice(0, 300));
       }
