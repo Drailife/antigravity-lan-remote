@@ -142,8 +142,8 @@ function extractImages(raw, text) {
       }
     }
   }
-  if (typeof text === 'string' && text.includes('/')) {
-    const mdImgRe = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+  if (typeof text === 'string' && text.includes('](')) {
+    const mdImgRe = /!?\[[^\]]*\]\(([^)\r\n]+)\)/g;
     for (const m of text.matchAll(mdImgRe)) add(m[1]);
   }
   return images;

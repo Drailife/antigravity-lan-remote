@@ -356,8 +356,10 @@ export class Bridge {
       join(home, '.gemini', 'antigravity-cli', 'brain'),
       join(home, '.codex'),
       join(home, 'Documents'),
+      join(home, 'Desktop'),
       join(home, 'Projects'),
       join(home, 'Code'),
+      '/tmp',
     ];
     const inAllowedRoot = allowedRoots.some((root) => {
       try {

@@ -96,10 +96,10 @@ const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEn
 const internalCollabPromptRe = /^(?:READ-ONLY\s+(?:TECHNICAL|ARCHITECTURE)\s+DISCUSSION|Perform a strict read-only code review|You are collaborating with Antigravity|Read docs\/[A-Z0-9_]+\.md\b)/i;
 
 function extractImages(text) {
-  if (!text.includes('![')) return [];
+  if (!text.includes('](')) return [];
   const images = [];
   const seen = new Set();
-  for (const [, uri] of text.matchAll(/!\[[^\[\]\r\n]*\]\(([^)\r\n]+)\)/g)) {
+  for (const [, uri] of text.matchAll(/!?\[[^\[\]\r\n]*\]\(([^)\r\n]+)\)/g)) {
     let path = uri.trim();
     if (path.startsWith('file://')) {
       try { path = fileURLToPath(path); } catch { continue; }

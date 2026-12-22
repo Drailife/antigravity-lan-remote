@@ -142,9 +142,9 @@ test('merged providers, indexed titles, safe typed transcripts, pagination and p
 test('Codex rollout restores local Markdown images for users and assistants', (t) => {
   const { path, options, events } = fixture(t);
   const prompt = '看图 ![上传](/project/a.PNG) ![重复](file:///project/a.PNG) ![](/project/b.jpg)';
-  const output = '![结果](file:///project/my%20image.jpeg) ![](/project/c.webp)\n![](/project/d.gif) ![](/project/e.heic)';
+  const output = '![结果](file:///project/my%20image.jpeg) ![](/project/c.webp)\n![](/project/d.gif) ![](/project/e.heic) [主屏幕截图](/project/f.png)';
   const ignored = [
-    '![](https://example.org/a.png)', '![](relative.jpg)', '![](/a.pdf)', '[link](/a.png)',
+    '![](https://example.org/a.png)', '![](relative.jpg)', '![](/a.pdf)', '[doc](/a.pdf)',
     '![](file:///bad%ZZ.png)', '![](file://example.org/a.png)', '![](//example.org/a.png)',
     '![](/project/' + secret + '.png)', 'TOKEN="![](/private/key.png)"',
   ].join(' ');
@@ -166,6 +166,7 @@ test('Codex rollout restores local Markdown images for users and assistants', (t
     { path: '/project/c.webp', mimeType: 'image/webp' },
     { path: '/project/d.gif', mimeType: 'image/gif' },
     { path: '/project/e.heic', mimeType: 'image/heic' },
+    { path: '/project/f.png', mimeType: 'image/png' },
   ]);
   assert.ok(!Object.hasOwn(items[2], 'images'));
   assert.doesNotMatch(JSON.stringify(events), /sk-abc|private\/key/);
