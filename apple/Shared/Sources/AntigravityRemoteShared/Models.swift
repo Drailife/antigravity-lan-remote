@@ -578,8 +578,18 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable 
     public var lastConnectedAt: Date?
     public var remoteEndpoint: RemoteEndpoint?
     public var connectionPreference: ConnectionPreference?
+    public var customName: String?
 
     public var effectiveConnectionPreference: ConnectionPreference { connectionPreference ?? .auto }
+
+    public var displayName: String {
+        if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        let trimmed = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return lanHost }
+        return trimmed.hasSuffix(".local") ? String(trimmed.dropLast(6)) : trimmed
+    }
 
     public init(
         id: String,
@@ -593,7 +603,8 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable 
         tlsFingerprint: String? = nil,
         lastConnectedAt: Date? = nil,
         remoteEndpoint: RemoteEndpoint? = nil,
-        connectionPreference: ConnectionPreference? = nil
+        connectionPreference: ConnectionPreference? = nil,
+        customName: String? = nil
     ) {
         self.id = id
         self.hostName = hostName
@@ -607,6 +618,7 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable 
         self.lastConnectedAt = lastConnectedAt
         self.remoteEndpoint = remoteEndpoint
         self.connectionPreference = connectionPreference
+        self.customName = customName
     }
 }
 

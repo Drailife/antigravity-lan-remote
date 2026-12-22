@@ -109,11 +109,35 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         }
     }
 
+    public var activeDisplayName: String {
+        if let profile = activeProfile {
+            return profile.displayName
+        }
+        let raw = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "未配对设备" }
+        return raw.hasSuffix(".local") ? String(raw.dropLast(6)) : raw
+    }
+
     public func updateProfile(_ profile: HostProfile) {
         guard persist({ profiles in
             if let i = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[i] = profile }
         }) else { return }
-        if activeProfile?.id == profile.id { connect(profile: profile) }
+        if let current = activeProfile, current.id == profile.id {
+            let networkUnchanged =
+                current.lanHost == profile.lanHost &&
+                current.tailscaleHost == profile.tailscaleHost &&
+                current.port == profile.port &&
+                current.useTLS == profile.useTLS &&
+                current.tlsFingerprint == profile.tlsFingerprint &&
+                current.remoteEndpoint == profile.remoteEndpoint &&
+                current.connectionPreference == profile.connectionPreference &&
+                current.deviceToken == profile.deviceToken
+            if networkUnchanged {
+                activeProfile = profile
+            } else {
+                connect(profile: profile)
+            }
+        }
     }
 
     public func removeProfile(id: String) {

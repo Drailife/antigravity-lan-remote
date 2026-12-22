@@ -12,9 +12,9 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("已绑定 Mac") {
+                Section("已绑定设备") {
                     if store.savedProfiles.isEmpty {
-                        Text("尚未绑定任何 Mac。")
+                        Text("尚未绑定任何电脑。")
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(store.savedProfiles) { profile in
@@ -24,7 +24,7 @@ struct SettingsView: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack {
-                                            Text(profile.hostName)
+                                            Text(profile.displayName)
                                                 .font(.subheadline.bold())
                                                 .foregroundStyle(.primary)
                                             if store.activeProfile?.id == profile.id {
@@ -35,6 +35,11 @@ struct SettingsView: View {
                                                     .background(.green.opacity(0.2), in: Capsule())
                                                     .foregroundStyle(.green)
                                             }
+                                        }
+                                        if let custom = profile.customName, !custom.isEmpty, custom != profile.hostName {
+                                            Text(profile.hostName)
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
                                         }
                                         HStack(spacing: 5) {
                                             Text("LAN: \(profile.useTLS ? "https" : "http")://\(profile.lanHost):\(profile.port)")
@@ -170,6 +175,7 @@ struct HostNetworkSettingsSheet: View {
     let onSave: (HostProfile) -> Void
     @Environment(\.dismiss) private var dismiss
 
+    @State private var customName: String
     @State private var remoteHost: String
     @State private var remotePortText: String
     @State private var preference: ConnectionPreference
@@ -183,6 +189,7 @@ struct HostNetworkSettingsSheet: View {
     init(profile: HostProfile, onSave: @escaping (HostProfile) -> Void) {
         self.profile = profile
         self.onSave = onSave
+        _customName = State(initialValue: profile.customName ?? "")
         _remoteHost = State(initialValue: profile.remoteEndpoint?.host ?? "")
         _remotePortText = State(initialValue: String(profile.remoteEndpoint?.port ?? 443))
         _preference = State(initialValue: profile.effectiveConnectionPreference)
@@ -192,6 +199,25 @@ struct HostNetworkSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    HStack {
+                        TextField("例如：家里 Mac / 联想 Win", text: $customName)
+                        if !customName.isEmpty {
+                            Button {
+                                customName = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } header: {
+                    Text("自定义设备名称")
+                } footer: {
+                    Text("留空则默认显示系统主机名（\(profile.hostName)）。仅保存在本机，随时可改。")
+                }
+
                 Section {
                     TextField("公网 IP 或域名（例如 203.0.113.10）", text: $remoteHost)
                         .autocorrectionDisabled()
@@ -409,6 +435,8 @@ struct HostNetworkSettingsSheet: View {
         }
         let ts = tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.tailscaleHost = ts.isEmpty ? nil : ts
+        let trimmedName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.customName = trimmedName.isEmpty ? nil : trimmedName
         onSave(updated)
         dismiss()
     }

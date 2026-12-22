@@ -594,16 +594,8 @@ private struct GlobalConnectionStrip: View {
         }
     }
 
-    private func cleanName(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "未命名主机" }
-        return trimmed.hasSuffix(".local") ? String(trimmed.dropLast(6)) : trimmed
-    }
-
     private var displayHostName: String {
-        let raw = store.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return "未配对设备" }
-        return cleanName(raw)
+        store.activeDisplayName
     }
 
     private var pillLabel: some View {
@@ -652,7 +644,7 @@ private struct GlobalConnectionStrip: View {
                             }
                         } label: {
                             HStack {
-                                Text(cleanName(profile.hostName))
+                                Text(profile.displayName)
                                 if isActive {
                                     Image(systemName: "checkmark")
                                 }
