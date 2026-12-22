@@ -881,7 +881,24 @@ public struct ProjectTextFile: Codable, Sendable, Equatable {
 }
 
 public struct SkillOption: Codable, Sendable, Equatable, Identifiable, Hashable {
-    public var id: String { name }
+    public var id: String { (provider ?? "") + ":" + name }
+    // 保留原始值，未知引擎不能按默认引擎处理。
+    public var provider: String?
+    public var invocation: String { (provider == AgentProvider.codex.rawValue ? "$" : "/") + name }
+
+    public func removingPrefix(from draft: String) -> String {
+        guard draft.hasPrefix(invocation) else { return draft }
+        let rest = draft.dropFirst(invocation.count)
+        guard let first = rest.first else { return "" }
+        guard first.isWhitespace else { return draft }
+        return String(first == " " ? rest.dropFirst() : rest)
+    }
+
+    public func inserting(into draft: String, replacing previous: SkillOption?) -> String {
+        let body = previous?.removingPrefix(from: draft) ?? draft
+        return invocation + " " + removingPrefix(from: body)
+    }
+
     public var name: String
     public var description: String
     public var source: String?
@@ -889,7 +906,8 @@ public struct SkillOption: Codable, Sendable, Equatable, Identifiable, Hashable 
 
     public var isFeatured: Bool { featured ?? false }
 
-    public init(name: String, description: String = "", source: String? = nil, featured: Bool? = nil) {
+    public init(name: String, description: String = "", source: String? = nil, featured: Bool? = nil, provider: AgentProvider? = nil) {
+        self.provider = provider?.rawValue
         self.name = name
         self.description = description
         self.source = source

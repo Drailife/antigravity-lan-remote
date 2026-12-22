@@ -314,6 +314,8 @@ export class Conversations {
       join(homedir(), '.gemini/antigravity/sidecar_data/lan-bridge-agent/relay-token');
     this.usageCache = null;
     this.modelsCache = null;
+    this.skillsHome = options.skillsHome ?? homedir();
+    this.skillsCache = new Map();
   }
   persistArchived() {
     if (!this.archivedPath) return;
@@ -945,12 +947,22 @@ export class Conversations {
       .slice(0, 30);
     return { workspaces };
   }
-  listSkills(refresh = false) {
-    const now = Date.now();
-    if (!refresh && this.skillsCache && now - this.skillsCache.at < 60_000) {
-      return this.skillsCache.value;
+  listSkills(refresh = false, provider = null) {
+    // 旧客户端没有引擎参数，保留原来的合并列表和名称去重顺序。
+    if (provider === null) {
+      const items = new Map();
+      for (const engine of ['antigravity', 'codex']) {
+        for (const skill of this.listSkills(refresh, engine).skills) {
+          if (!items.has(skill.name)) items.set(skill.name, skill);
+        }
+      }
+      return { fetchedAt: new Date().toISOString(), skills: [...items.values()] };
     }
-    const home = homedir();
+    if (!['antigravity', 'codex', 'deepseek'].includes(provider)) throw invalid('Invalid provider');
+    const now = Date.now();
+    const cached = this.skillsCache.get(provider);
+    if (!refresh && cached && now - cached.at < 60_000) return cached.value;
+    const home = this.skillsHome;
     const featuredOrder = [
       'codex-swarm',
       'codex-collab',
@@ -978,8 +990,13 @@ export class Conversations {
             description = dMatch[1].trim().replace(/^["']|["']$/g, '').slice(0, 140);
           }
         }
-        if (!name || byName.has(name)) return;
+        if (!/^[\p{L}\p{N}_.:-]+$/u.test(name) || byName.has(name)) return;
+        if (/^[>|][-+]?$/.test(description)) {
+          const lines = fm?.[1].match(/^description:[^\n]*\n((?:[ \t]+[^\n]*(?:\n|$))+)/m);
+          description = (lines?.[1] ?? '').trim().replace(/\s+/g, ' ').slice(0, 140);
+        }
         byName.set(name, {
+          provider,
           name,
           description,
           source,
@@ -997,18 +1014,25 @@ export class Conversations {
       } catch {}
     };
 
-    // 1. Antigravity plugin skills (e.g. codex-collab, codex-swarm; follow symlinks)
-    const pluginsDir = join(home, '.gemini', 'config', 'plugins');
-    try {
-      for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
-        if (plugin.name.startsWith('.') || (!plugin.isDirectory() && !plugin.isSymbolicLink())) continue;
-        scanSkillsDir(join(pluginsDir, plugin.name, 'skills'), plugin.name);
-      }
-    } catch {}
-    // 2. Antigravity user skills
-    scanSkillsDir(join(home, '.gemini', 'config', 'skills'), 'antigravity');
-    // 3. Codex skills
-    scanSkillsDir(join(home, '.codex', 'skills'), 'codex');
+    if (provider === 'antigravity') {
+      const config = join(home, '.gemini', 'config');
+      const pluginsDir = join(config, 'plugins');
+      try {
+        const settings = readJson(join(config, 'config.json'), {})?.plugins;
+        for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
+          if (plugin.name.startsWith('.') || (!plugin.isDirectory() && !plugin.isSymbolicLink())) continue;
+          if (settings?.[plugin.name]?.enabled === false) continue;
+          scanSkillsDir(join(pluginsDir, plugin.name, 'skills'), plugin.name);
+        }
+      } catch { /* 插件目录不可用时仍可使用用户技能。 */ }
+      scanSkillsDir(join(config, 'skills'), provider);
+    } else if (provider === 'codex') {
+      const root = this.codex?.dir ?? join(home, '.codex');
+      scanSkillsDir(join(root, 'skills'), provider);
+      scanSkillsDir(join(home, '.agents', 'skills'), provider);
+    } else {
+      scanSkillsDir(join(this.deepseek?.dir ?? join(home, '.dsh'), 'skills'), provider);
+    }
 
     const skills = [...byName.values()].sort((a, b) => {
       const ai = featuredOrder.indexOf(a.name);
@@ -1020,7 +1044,7 @@ export class Conversations {
     });
 
     const value = { fetchedAt: new Date().toISOString(), skills };
-    this.skillsCache = { at: now, value };
+    this.skillsCache.set(provider, { at: now, value });
     return value;
   }
   async sendMessage(id, text, options = {}) {

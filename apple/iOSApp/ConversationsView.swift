@@ -781,6 +781,7 @@ private struct NewConversationSheet: View {
     @State private var sandbox = "workspace-write"
     @State private var showFolderPicker = false
     @State private var showSkillPicker = false
+    @State private var insertedSkill: SkillOption?
     @State private var isCreating = false
     @State private var createError: String?
 
@@ -818,6 +819,10 @@ private struct NewConversationSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: provider) { _, newProvider in
+                        if let insertedSkill {
+                            prompt = insertedSkill.removingPrefix(from: prompt)
+                            self.insertedSkill = nil
+                        }
                         selectedModel = ModelPreferenceStore.lastModel(forProvider: newProvider)
                         if target == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
                     }
@@ -948,7 +953,7 @@ private struct NewConversationSheet: View {
                         HStack(spacing: 6) {
                             Image(systemName: "wand.and.stars")
                                 .foregroundStyle(.purple)
-                            Text("插入 Skill（如 /codex-swarm、/codex-collab）")
+                            Text("插入当前引擎的 Skill")
                                 .font(.subheadline)
                                 .foregroundStyle(.purple)
                             Spacer()
@@ -1006,19 +1011,9 @@ private struct NewConversationSheet: View {
                 FolderPickerSheet(workspaces: store.workspaces, selectedPath: $cwd)
             }
             .sheet(isPresented: $showSkillPicker) {
-                SkillPickerSheet(store: store) { skillName in
-                    let prefix = "/\(skillName) "
-                    let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        prompt = prefix
-                    } else if trimmed.hasPrefix("/"), let idx = trimmed.firstIndex(where: { $0.isWhitespace }) {
-                        let rest = trimmed[idx...].trimmingCharacters(in: .whitespaces)
-                        prompt = rest.isEmpty ? prefix : "\(prefix)\(rest)"
-                    } else if trimmed.hasPrefix("/") {
-                        prompt = prefix
-                    } else {
-                        prompt = "\(prefix)\(prompt)"
-                    }
+                SkillPickerSheet(store: store, provider: provider) { skill in
+                    prompt = skill.inserting(into: prompt, replacing: insertedSkill)
+                    insertedSkill = skill
                 }
                 .presentationDetents([.medium, .large])
             }
@@ -1316,20 +1311,21 @@ struct ConversationRowView: View, @MainActor Equatable {
 
 private struct SkillPickerSheet: View {
     @Bindable var store: ApprovalStore
-    let onSelect: (String) -> Void
+    let provider: AgentProvider
+    let onSelect: (SkillOption) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var searchText = ""
+    @State private var allSkills: [SkillOption] = []
+    @State private var isLoading = true
+    @State private var failed = false
+    @State private var refreshCount = 0
 
-    private var allSkills: [SkillOption] {
-        if !store.availableSkills.isEmpty {
-            return store.availableSkills
+    private var engineName: String {
+        switch provider {
+        case .antigravity: "Antigravity"
+        case .codex: "Codex"
+        case .deepseek: "DeepSeek"
         }
-        return [
-            SkillOption(name: "codex-swarm", description: "多智能体 GPT Swarm 并行开发与独立验收", source: "codex-collab", featured: true),
-            SkillOption(name: "codex-collab", description: "Antigravity 与 Codex 跨模型协作与代码审查", source: "codex-collab", featured: true),
-            SkillOption(name: "grill-me", description: "写代码前的需求/方案压力测试与边界排查", source: "antigravity", featured: true),
-            SkillOption(name: "subagent-project-manager", description: "日常需求与 Bug 分级执行与子代理调度", source: "antigravity", featured: true),
-        ]
     }
 
     private var filteredSkills: [SkillOption] {
@@ -1355,7 +1351,7 @@ private struct SkillPickerSheet: View {
         case "grill-me": return "动手写代码前的方案/PRD 压力测试与决策锁定"
         case "subagent-project-manager": return "日常需求与 Bug 分级推进与上下文节省"
         case "unified-coding-principles": return "谨慎推理、TDD 与极简手术刀式改动原则"
-        default: return skill.description.isEmpty ? "发送 /\(skill.name) 触发该 Skill" : skill.description
+        default: return skill.description.isEmpty ? "插入 \(skill.invocation)" : skill.description
         }
     }
 
@@ -1371,47 +1367,63 @@ private struct SkillPickerSheet: View {
                 }
 
                 if !otherSkills.isEmpty {
-                    Section("全部已安装 Skill（\(otherSkills.count)）") {
+                    Section("其他已安装 Skill（\(otherSkills.count)）") {
                         ForEach(otherSkills) { skill in
                             skillRow(skill, highlighted: false)
                         }
                     }
                 }
 
-                if filteredSkills.isEmpty {
+                if isLoading {
+                    ProgressView("正在读取技能…")
+                } else if failed {
+                    ContentUnavailableView("技能列表加载失败", systemImage: "wifi.exclamationmark",
+                                           description: Text("请检查与电脑的连接，然后点右上角刷新。"))
+                } else if filteredSkills.isEmpty {
                     ContentUnavailableView(
-                        "未找到匹配的 Skill",
+                        allSkills.isEmpty ? "未发现可用技能" : "没有匹配的技能",
                         systemImage: "wand.and.stars",
-                        description: Text("换个关键词试试，或点右上角刷新本机 Skill 列表。")
+                        description: Text(allSkills.isEmpty ? "请检查电脑上的技能安装和桥接服务版本。" : "换个关键词试试。")
                     )
                 }
             }
-            .navigationTitle("调用 Skill")
+            .navigationTitle("\(engineName) 技能")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, prompt: "搜索 Skill（如 codex-swarm）…")
+            .searchable(text: $searchText, prompt: "搜索当前引擎的技能")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task { await store.refreshModelsAndWorkspaces(force: true) }
+                        refreshCount += 1
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .disabled(isLoading)
+                    .accessibilityLabel("刷新技能")
                 }
             }
-            .task {
-                if store.availableSkills.isEmpty {
-                    await store.refreshModelsAndWorkspaces()
+            .task(id: "\(provider.rawValue):\(store.activeProfile?.id ?? ""):\(refreshCount)") {
+                isLoading = true
+                failed = false
+                allSkills = []
+                do {
+                    let skills = try await store.fetchSkills(provider: provider, refresh: refreshCount > 0)
+                    guard !Task.isCancelled else { return }
+                    allSkills = skills
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    failed = true
                 }
+                isLoading = false
             }
         }
     }
 
     private func skillRow(_ skill: SkillOption, highlighted: Bool) -> some View {
         Button {
-            onSelect(skill.name)
+            onSelect(skill)
             dismiss()
         } label: {
             HStack(alignment: .top, spacing: 10) {
@@ -1423,7 +1435,7 @@ private struct SkillPickerSheet: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text("/\(skill.name)")
+                        Text(skill.invocation)
                             .font(.subheadline.weight(.semibold).monospaced())
                             .foregroundStyle(.primary)
                         if let src = skill.source, !src.isEmpty {
@@ -1482,6 +1494,7 @@ struct ConversationDetailView: View {
     @State private var showInlineQuota = false
     @State private var showProjectFiles = false
     @State private var showSkillPicker = false
+    @State private var insertedSkill: SkillOption?
 
     private var activeQuotaAlert: ActiveModelQuotaAlert? {
         quotaAlertFor(
@@ -1539,29 +1552,6 @@ struct ConversationDetailView: View {
         return activeModelSelection?.family.name
             ?? modelOptions.first(where: { $0.id == selectedModel })?.label
             ?? selectedModel
-    }
-
-    private func insertSkillPrefix(_ skillName: String) {
-        let prefix = "/\(skillName) "
-        let current = currentDraft.text
-        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            draftStore.setText(prefix, hostId: hostId, conversationId: conversation.id)
-            return
-        }
-        // Replace existing leading /skill if present, preserving the rest of the user's message.
-        if trimmed.hasPrefix("/") {
-            if let spaceIdx = trimmed.firstIndex(where: { $0.isWhitespace }) {
-                let remainder = trimmed[spaceIdx...].trimmingCharacters(in: .whitespaces)
-                let updated = remainder.isEmpty ? prefix : "\(prefix)\(remainder)"
-                draftStore.setText(updated, hostId: hostId, conversationId: conversation.id)
-                return
-            } else {
-                draftStore.setText(prefix, hostId: hostId, conversationId: conversation.id)
-                return
-            }
-        }
-        draftStore.setText("\(prefix)\(current)", hostId: hostId, conversationId: conversation.id)
     }
 
     private func applyModelSelection(_ newModelId: String) {
@@ -1729,7 +1719,7 @@ struct ConversationDetailView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: "wand.and.stars")
                                         .font(.system(size: 10))
-                                    Text("/ Skill")
+                                    Text(conversation.effectiveProvider == .codex ? "$ Skill" : "/ Skill")
                                         .font(.caption2.weight(.semibold))
                                 }
                                 .padding(.horizontal, 9)
@@ -2057,8 +2047,10 @@ struct ConversationDetailView: View {
             ProjectFilesSheet(store: store, initialPath: conversation.projectPath)
         }
         .sheet(isPresented: $showSkillPicker) {
-            SkillPickerSheet(store: store) { skillName in
-                insertSkillPrefix(skillName)
+            SkillPickerSheet(store: store, provider: conversation.effectiveProvider) { skill in
+                let text = skill.inserting(into: currentDraft.text, replacing: insertedSkill)
+                draftStore.setText(text, hostId: hostId, conversationId: conversation.id)
+                insertedSkill = skill
             }
             .presentationDetents([.medium, .large])
         }

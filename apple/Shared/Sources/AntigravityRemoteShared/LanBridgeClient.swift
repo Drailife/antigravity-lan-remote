@@ -283,9 +283,12 @@ public actor LanBridgeClient {
         return result.workspaces
     }
 
-    public func fetchSkills(refresh: Bool = false) async throws -> [SkillOption] {
-        let result: SkillsResponse = try await get(["skills"], query: refresh ? [.init(name: "refresh", value: "1")] : [])
-        return result.skills
+    public func fetchSkills(provider: AgentProvider, refresh: Bool = false) async throws -> [SkillOption] {
+        var query = [URLQueryItem(name: "provider", value: provider.rawValue)]
+        if refresh { query.append(.init(name: "refresh", value: "1")) }
+        let result: SkillsResponse = try await get(["skills"], query: query)
+        var seen = Set<String>()
+        return result.skills.filter { $0.provider == provider.rawValue && seen.insert($0.name).inserted }
     }
 
     public struct UploadedMedia: Codable, Sendable, Equatable {

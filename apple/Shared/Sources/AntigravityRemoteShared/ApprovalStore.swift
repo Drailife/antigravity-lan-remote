@@ -49,7 +49,6 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public private(set) var isLoadingQuota = false
     public private(set) var availableModels = AvailableModels()
     public private(set) var workspaces: [WorkspaceFolder] = []
-    public private(set) var availableSkills: [SkillOption] = []
     public private(set) var inFlightApprovalIds: Set<String> = []
     public private(set) var lastError: String?
     public private(set) var activeProfile: HostProfile?
@@ -206,7 +205,6 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         inFlightApprovalIds = []
         quotaUsage = nil
         workspaces = []
-        availableSkills = []
         mediaCache.removeAll()
         activeTranscriptIds.removeAll()
         for decision in decisions.values { decision.cancel() }
@@ -637,12 +635,17 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         guard let bridge = client else { return }
         async let modelsTask = try? bridge.fetchModels(refresh: force)
         async let workspacesTask = try? bridge.fetchWorkspaces()
-        async let skillsTask = try? bridge.fetchSkills(refresh: force)
-        let (models, folders, skills) = await (modelsTask, workspacesTask, skillsTask)
+        let (models, folders) = await (modelsTask, workspacesTask)
         guard client === bridge else { return }
         if let models { availableModels = models }
         if let folders { workspaces = folders }
-        if let skills { availableSkills = skills }
+    }
+
+    public func fetchSkills(provider: AgentProvider, refresh: Bool = false) async throws -> [SkillOption] {
+        guard let bridge = client else { throw BridgeClientError.network("未连接到电脑") }
+        let skills = try await bridge.fetchSkills(provider: provider, refresh: refresh)
+        guard client === bridge else { throw CancellationError() }
+        return skills
     }
 
     public func fetchProjectFiles(path: String) async throws -> ProjectDirectoryListing {
