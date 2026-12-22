@@ -859,6 +859,46 @@ export class Conversations {
     if (!this.codex) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started Codex tasks can be cancelled');
     return this.codex.cancel(id);
   }
+  async deleteConversation(id) {
+    if (typeof id !== 'string' || !id.trim()) throw invalid('Invalid conversation ID');
+    if (id.startsWith('codex:')) {
+      if (!this.codex) throw unavailable();
+      return this.codex.deleteConversation(id);
+    }
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
+    const summary = this.summaries.get(id);
+    if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (summary.runState === 'running' || summary.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先等待或停止正在运行的任务再删除');
+    }
+    const source = this.sessionSource.get(id);
+    if (source === 'cli') {
+      if (!this.agyBin) throw new BridgeError(503, 'AGENTAPI_UNAVAILABLE', 'agy CLI unavailable');
+      try {
+        await agentExec(this.agyBin, ['conversations', 'clean', '--yes', id], { timeout: 20_000 });
+      } catch (err) {
+        throw new BridgeError(502, 'AGENTAPI_ERROR', redact(err.stderr || err.message || 'Delete failed').slice(0, 300));
+      }
+    } else {
+      const relay = await this.callDesktopRelay('/delete-conversation', { conversationId: id });
+      if (!relay.reachable) {
+        throw new BridgeError(
+          503,
+          'AGENTAPI_UNAVAILABLE',
+          '桌面端 Sidecar 中继（LAN Remote Agent Relay）未运行，无法删除桌面端会话。'
+        );
+      }
+      if (!relay.ok) {
+        throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error || 'Delete failed');
+      }
+    }
+    this.summaries.delete(id);
+    this.tails.delete(id);
+    this.baseState.delete(id);
+    this.sessionSource.delete(id);
+    this.emit('conversation.deleted', { conversationId: id });
+    return { ok: true, conversationId: id, deleted: true };
+  }
   async createConversation(prompt, title, options = {}) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw invalid('Expected a prompt');
     const { provider = 'antigravity' } = options;

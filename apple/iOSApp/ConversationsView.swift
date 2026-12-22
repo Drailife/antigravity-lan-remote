@@ -186,6 +186,7 @@ struct ConversationsView: View {
     @State private var showNewConversationSheet = false
     @State private var showQuotaSheet = false
     @State private var navigatedConversation: ConversationSummary?
+    @State private var pendingDeleteConversation: ConversationSummary?
 
     private var pinnedIds: Set<String> { decodeIdSet(pinnedIdsRaw) }
     private var collapsedFolders: Set<String> { decodeIdSet(collapsedFoldersRaw) }
@@ -420,6 +421,21 @@ struct ConversationsView: View {
                 )
                 .presentationDetents([.medium, .large])
             }
+            .sheet(item: $pendingDeleteConversation) { conv in
+                DeleteConversationSheet(store: store, conversation: conv) {
+                    var pins = pinnedIds
+                    if pins.remove(conv.id) != nil {
+                        pinnedIdsRaw = encodeIdSet(pins)
+                    }
+                    draftStore.clearSentSnapshot(
+                        sentText: draftStore.draft(hostId: store.activeProfile?.id, conversationId: conv.id).text.trimmingCharacters(in: .whitespacesAndNewlines),
+                        sentImageIds: Set(draftStore.draft(hostId: store.activeProfile?.id, conversationId: conv.id).images.map(\.id)),
+                        hostId: store.activeProfile?.id,
+                        conversationId: conv.id
+                    )
+                }
+                .presentationDetents([.medium])
+            }
         }
     }
 
@@ -442,11 +458,25 @@ struct ConversationsView: View {
             }
             .tint(.indigo)
         }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button {
+                pendingDeleteConversation = conv
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .tint(.red)
+        }
         .contextMenu {
             Button {
                 togglePin(conv.id)
             } label: {
                 Label(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin")
+            }
+            Divider()
+            Button(role: .destructive) {
+                pendingDeleteConversation = conv
+            } label: {
+                Label("删除会话…", systemImage: "trash")
             }
         }
     }
@@ -508,6 +538,112 @@ private struct GlobalConnectionStrip: View {
             .background(Color(.secondarySystemGroupedBackground).opacity(0.85), in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Strict Delete Confirmation Sheet
+
+private struct DeleteConversationSheet: View {
+    @Bindable var store: ApprovalStore
+    let conversation: ConversationSummary
+    let onDeleted: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmed = false
+    @State private var isDeleting = false
+    @State private var errorMessage: String?
+
+    private var isBusy: Bool {
+        conversation.runState == .running || conversation.runState == .cancelling
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("永久删除会话")
+                                .font(.headline)
+                            Text("此操作会直接删除 Mac 本地的会话记录与历史上下文，无法恢复。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("待删除会话信息") {
+                    LabeledContent("标题") {
+                        Text(conversation.title)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("引擎") {
+                        Text(conversation.effectiveProvider == .codex ? "Codex" : "Antigravity")
+                    }
+                    if let project = conversation.projectPath, !project.isEmpty {
+                        LabeledContent("目录") {
+                            Text(URL(fileURLWithPath: project).lastPathComponent)
+                        }
+                    }
+                }
+
+                if isBusy {
+                    Section {
+                        Label("该会话当前正在运行中，请先停止任务后再删除。", systemImage: "hand.raised.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    Section {
+                        Toggle(isOn: $confirmed) {
+                            Text("我已确认永久删除，此操作不可撤销")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .tint(.red)
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "xmark.octagon.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("删除确认")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isDeleting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isDeleting ? "删除中…" : "确认删除", role: .destructive) {
+                        isDeleting = true
+                        errorMessage = nil
+                        Task {
+                            let ok = await store.deleteConversation(id: conversation.id)
+                            isDeleting = false
+                            if ok {
+                                onDeleted()
+                                dismiss()
+                            } else {
+                                errorMessage = store.lastError ?? "删除失败，请检查 Mac 连接状态。"
+                            }
+                        }
+                    }
+                    .tint(.red)
+                    .fontWeight(.semibold)
+                    .disabled(!confirmed || isBusy || isDeleting)
+                }
+            }
+        }
     }
 }
 

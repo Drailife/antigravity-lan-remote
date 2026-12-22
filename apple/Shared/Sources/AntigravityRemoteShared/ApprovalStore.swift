@@ -232,6 +232,11 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             }
             conversations = unique([conversation] + conversations).sorted { $0.updatedAt > $1.updatedAt }
             if conversation.runState == .running { stops[conversation.id] = nil }
+        case let .conversationDeleted(conversationId):
+            conversations.removeAll { $0.id == conversationId }
+            transcriptsByConversation[conversationId] = nil
+            activeTranscriptIds.remove(conversationId)
+            stops[conversationId] = nil
         case let .transcriptDelta(delta):
             transcriptsByConversation[delta.conversationId] = mergeTranscript(
                 existing: transcriptsByConversation[delta.conversationId] ?? [],
@@ -572,6 +577,13 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public func cancelConversation(id: String) async -> Bool {
         guard let bridge = client else { return false }
         return await perform(bridge, { try await bridge.cancelConversation(id: id) }) { _ in }
+    }
+
+    public func deleteConversation(id: String) async -> Bool {
+        guard let bridge = client else { return false }
+        return await perform(bridge, { try await bridge.deleteConversation(id: id) }) { _ in
+            apply(event: .conversationDeleted(id))
+        }
     }
 
     public func answerQuestion(id: String, selectedOption: String?, freeText: String? = nil) async -> Bool {

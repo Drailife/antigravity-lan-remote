@@ -577,6 +577,42 @@ export class Codex {
     return { ok: true, conversationId: id, cancelled: true };
   }
 
+  async deleteConversation(id) {
+    const raw = id.slice(6);
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
+    const session = this.summaries.get(id);
+    if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (this.activeRuns.has(id) || session.runState === 'running' || session.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再删除');
+    }
+    if (!this.bin || this.closed) throw unavailable();
+    const env = { ...process.env, CODEX_HOME: this.dir };
+    let deleted = false;
+    if (this.desktopIds.has(id) && this.hasDaemonSocket()) {
+      try {
+        await execFileAsync(this.bin, ['delete', '--remote', 'unix://', raw], { env, timeout: 15000 });
+        deleted = true;
+      } catch {
+        /* Fallback to local delete if thread is not in daemon */
+      }
+    }
+    if (!deleted) {
+      try {
+        await execFileAsync(this.bin, ['delete', raw], { env, timeout: 15000 });
+      } catch (err) {
+        throw new BridgeError(502, 'CODEX_DELETE_FAILED', redact(err.stderr || err.message || 'Delete failed').slice(0, 300));
+      }
+    }
+    for (const [p, t] of this.tails) {
+      if (t.id === id) this.tails.delete(p);
+    }
+    this.desktopIds.delete(id);
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+    this.emit('conversation.deleted', { conversationId: id });
+    return { ok: true, conversationId: id, deleted: true };
+  }
+
   launch(args, cwd, prompt, { id, title, markDesktop = false }) {
     if (!this.bin || this.closed) throw unavailable();
     const env = { ...process.env, CODEX_HOME: this.dir };

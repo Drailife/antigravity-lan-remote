@@ -531,6 +531,12 @@ export class Bridge {
       for (const peer of this.peers) if (peer.identity.deviceId === id) peer.close(1008);
       return result;
     }
+    if (!admin && id && parts.length === 2 && parts[0] === 'DELETE conversations') {
+      if (url.searchParams.get('confirm') !== 'true') {
+        throw invalid('Deletion requires explicit confirmation (?confirm=true)');
+      }
+      return this.conversations.deleteConversation(id);
+    }
     if (id && parts.length === 3) {
       if (parts[0] === 'POST approvals' && parts[2] === 'decision')
         return { approval: this.approvals.decide(id, body, actor.deviceId ?? 'mac') };

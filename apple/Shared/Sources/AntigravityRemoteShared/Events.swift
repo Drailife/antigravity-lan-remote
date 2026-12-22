@@ -13,6 +13,7 @@ public enum ServerEvent: Sendable, Equatable {
     case approvalRequested(ApprovalRequest)
     case approvalResolved(ApprovalResolvedPayload)
     case conversationUpdated(ConversationSummary)
+    case conversationDeleted(String)
     case transcriptDelta(TranscriptDeltaPayload)
     case taskStopped(TaskStoppedPayload)
     case modeChanged(RemoteMode)
@@ -27,7 +28,7 @@ public enum ServerEvent: Sendable, Equatable {
         let event: ServerEvent
 
         enum Keys: CodingKey { case type, seq, timestamp, payload }
-        enum Fields: CodingKey { case mode, serverTime }
+        enum Fields: CodingKey { case mode, serverTime, conversationId }
 
         init(from decoder: Decoder) throws {
             let box = try decoder.container(keyedBy: Keys.self)
@@ -39,6 +40,9 @@ public enum ServerEvent: Sendable, Equatable {
             case "approval.requested": event = .approvalRequested(try box.decode(ApprovalRequest.self, forKey: .payload))
             case "approval.resolved": event = .approvalResolved(try box.decode(ApprovalResolvedPayload.self, forKey: .payload))
             case "conversation.updated": event = .conversationUpdated(try box.decode(ConversationSummary.self, forKey: .payload))
+            case "conversation.deleted":
+                let fields = try box.nestedContainer(keyedBy: Fields.self, forKey: .payload)
+                event = .conversationDeleted(try fields.decode(String.self, forKey: .conversationId))
             case "transcript.delta": event = .transcriptDelta(try box.decode(TranscriptDeltaPayload.self, forKey: .payload))
             case "task.stopped": event = .taskStopped(try box.decode(TaskStoppedPayload.self, forKey: .payload))
             case "question.requested": event = .questionRequested(try box.decode(RemoteQuestion.self, forKey: .payload))
