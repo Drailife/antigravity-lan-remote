@@ -426,6 +426,133 @@ private struct AuthenticatedImageThumbnail: View {
     }
 }
 
+struct LocalFullScreenImageViewer: View {
+    let image: UIImage
+    var onDelete: (() -> Void)? = nil
+    let onDismiss: () -> Void
+
+    @State private var showControls = true
+    @State private var isZoomed = false
+    @State private var dragOffset: CGSize = .zero
+    @State private var showShareSheet = false
+
+    private var dismissProgress: CGFloat {
+        min(1, max(0, abs(dragOffset.height) / 260))
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+                .opacity(Double(1.0 - dismissProgress * 0.7))
+                .ignoresSafeArea()
+
+            ZoomableImageScrollView(
+                image: image,
+                isZoomed: $isZoomed,
+                onSingleTap: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls.toggle()
+                    }
+                }
+            )
+            .ignoresSafeArea()
+            .offset(y: dragOffset.height)
+            .scaleEffect(1.0 - dismissProgress * 0.14)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 16)
+                    .onChanged { value in
+                        guard !isZoomed else { return }
+                        if abs(value.translation.height) > abs(value.translation.width) {
+                            dragOffset = value.translation
+                        }
+                    }
+                    .onEnded { value in
+                        guard !isZoomed else {
+                            dragOffset = .zero
+                            return
+                        }
+                        if abs(value.translation.height) > 110 || abs(value.predictedEndTranslation.height) > 280 {
+                            onDismiss()
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                dragOffset = .zero
+                            }
+                        }
+                    }
+            )
+
+            if showControls {
+                VStack {
+                    HStack {
+                        Button {
+                            onDismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+
+                        Spacer()
+
+                        Text("待发送预览 · \(Int(image.size.width * image.scale)) × \(Int(image.size.height * image.scale))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+
+                        Spacer()
+
+                        HStack(spacing: 10) {
+                            if let onDelete {
+                                Button(role: .destructive) {
+                                    onDelete()
+                                    onDismiss()
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.red)
+                                        .frame(width: 36, height: 36)
+                                        .background(.ultraThinMaterial, in: Circle())
+                                }
+                            }
+                            Button {
+                                showShareSheet = true
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+
+                    Spacer()
+
+                    Text("双击缩放 · 下滑关闭")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.black.opacity(0.35), in: Capsule())
+                        .padding(.bottom, 16)
+                }
+                .transition(.opacity)
+            }
+        }
+        .statusBarHidden(!showControls)
+        .sheet(isPresented: $showShareSheet) {
+            ImageShareSheet(items: [image])
+                .presentationDetents([.medium, .large])
+        }
+    }
+}
+
 private struct FullScreenImageViewer: View {
     let path: String
     let previewImage: UIImage
@@ -701,6 +828,22 @@ private struct ImageShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+func stripMarkdownForPreview(_ source: String) -> String {
+    let stripped = cleanMessageForCopy(source)
+        .replacingOccurrences(of: #"\r\n|\n"#, with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !stripped.isEmpty else { return "" }
+    let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    if let attr = try? AttributedString(markdown: stripped, options: opts) {
+        return String(attr.characters)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return stripped
+        .replacingOccurrences(of: #"[`*_#]+"#, with: "", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 func cleanMessageForCopy(_ source: String) -> String {

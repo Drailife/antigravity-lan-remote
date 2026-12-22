@@ -175,6 +175,7 @@ private func encodeIdSet(_ set: Set<String>) -> String {
 
 struct ConversationsView: View {
     @Bindable var store: ApprovalStore
+    @Bindable var draftStore: ChatDraftStore
     @Binding var selectedTab: Int
 
     @State private var filter: ProviderFilter = .all
@@ -245,13 +246,9 @@ struct ConversationsView: View {
     var body: some View {
         NavigationStack {
             List {
-                // Global Status + Pending Shortcut + Compact Quota
+                // Pending Shortcut + Compact Quota + Provider Filter
                 Section {
                     VStack(spacing: 8) {
-                        GlobalConnectionStrip(store: store) {
-                            selectedTab = 2
-                        }
-
                         if pendingActionCount > 0 {
                             Button {
                                 selectedTab = 1
@@ -361,9 +358,9 @@ struct ConversationsView: View {
             }
             .listStyle(.insetGrouped)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索会话、项目或消息")
-            .navigationTitle("会话")
+            .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $navigatedConversation) { conv in
-                ConversationDetailView(store: store, conversation: conv)
+                ConversationDetailView(store: store, draftStore: draftStore, conversation: conv)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -374,6 +371,11 @@ struct ConversationsView: View {
                             .symbolRenderingMode(.hierarchical)
                     }
                     .accessibilityLabel(groupByFolder ? "切换为按时间排序" : "切换为按文件夹分组")
+                }
+                ToolbarItem(placement: .principal) {
+                    GlobalConnectionStrip(store: store) {
+                        selectedTab = 2
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -423,9 +425,13 @@ struct ConversationsView: View {
     @ViewBuilder
     private func conversationLinkRow(_ conv: ConversationSummary, showFolder: Bool, isPinned: Bool) -> some View {
         NavigationLink {
-            ConversationDetailView(store: store, conversation: conv)
+            ConversationDetailView(store: store, draftStore: draftStore, conversation: conv)
         } label: {
-            ConversationRowView(conversation: conv, showFolder: showFolder)
+            ConversationRowView(
+                conversation: conv,
+                showFolder: showFolder,
+                draftPreview: draftStore.draftPreview(hostId: store.activeProfile?.id, conversationId: conv.id)
+            )
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
@@ -471,13 +477,19 @@ private struct GlobalConnectionStrip: View {
         }
     }
 
+    private var displayHostName: String {
+        let raw = store.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "未配对 Mac" }
+        return raw.hasSuffix(".local") ? String(raw.dropLast(6)) : raw
+    }
+
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 7, height: 7)
-                Text(store.hostName.isEmpty ? "未配对 Mac" : store.hostName)
+                Text(displayHostName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -485,16 +497,14 @@ private struct GlobalConnectionStrip: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                 if store.rules?.autoApproveSafe == true {
-                    Text("自动审批")
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.indigo.opacity(0.14), in: Capsule())
+                    Image(systemName: "bolt.shield.fill")
+                        .font(.system(size: 10))
                         .foregroundStyle(.indigo)
                 }
-                Spacer()
             }
-            .padding(.vertical, 2)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(.secondarySystemGroupedBackground).opacity(0.85), in: Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -883,6 +893,7 @@ private struct FolderSectionHeader: View {
 struct ConversationRowView: View {
     let conversation: ConversationSummary
     var showFolder: Bool = true
+    var draftPreview: String? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
@@ -907,7 +918,14 @@ struct ConversationRowView: View {
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer()
-                    if conversation.runState == .running {
+                    if conversation.pendingApprovalCount > 0 {
+                        Text("\(conversation.pendingApprovalCount) 待审")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(.orange.opacity(0.2), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else if conversation.runState == .running {
                         HStack(spacing: 3) {
                             ProgressView()
                                 .controlSize(.mini)
@@ -915,13 +933,6 @@ struct ConversationRowView: View {
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.blue)
                         }
-                    } else if conversation.pendingApprovalCount > 0 {
-                        Text("\(conversation.pendingApprovalCount) 待审")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(.orange.opacity(0.2), in: Capsule())
-                            .foregroundStyle(.orange)
                     } else {
                         Text(compactRelativeTime(conversation.updatedAt))
                             .font(.caption2)
@@ -929,8 +940,18 @@ struct ConversationRowView: View {
                     }
                 }
 
-                if let preview = conversation.lastMessagePreview, !preview.isEmpty {
-                    Text(preview)
+                if let draftPreview, !draftPreview.isEmpty {
+                    HStack(spacing: 4) {
+                        Text("[草稿]")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text(draftPreview)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else if let preview = conversation.lastMessagePreview, !preview.isEmpty {
+                    Text(stripMarkdownForPreview(preview))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -963,12 +984,6 @@ struct ConversationRowView: View {
 
 // MARK: - Conversation Detail View
 
-private struct PendingUploadImage: Identifiable {
-    let id = UUID()
-    let uiImage: UIImage
-    let jpegData: Data
-}
-
 private struct QuickPromptChip: Identifiable {
     let id: String
     let label: String
@@ -983,36 +998,43 @@ private let defaultQuickPrompts: [QuickPromptChip] = [
     QuickPromptChip(id: "test", label: "跑测试", icon: "checkmark.circle", prompt: "请运行当前项目相关测试并汇报结果。"),
 ]
 
-private func compressImageForUpload(_ rawData: Data, maxDimension: CGFloat = 1800) -> PendingUploadImage? {
-    guard let image = UIImage(data: rawData) else { return nil }
-    let size = image.size
-    let longest = max(size.width, size.height)
-    let finalImage: UIImage
-    if longest > maxDimension, longest > 0 {
-        let scale = maxDimension / longest
-        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1.0
-        finalImage = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
-        }
-    } else {
-        finalImage = image
-    }
-    guard let jpeg = finalImage.jpegData(compressionQuality: 0.82) else { return nil }
-    return PendingUploadImage(uiImage: finalImage, jpegData: jpeg)
+private struct PendingImagePreviewTarget: Identifiable {
+    let id: UUID
+    let image: UIImage
 }
 
 struct ConversationDetailView: View {
     @Bindable var store: ApprovalStore
+    @Bindable var draftStore: ChatDraftStore
     let conversation: ConversationSummary
-    @State private var draft = ""
     @State private var selectedModel = ""
     @State private var photoPickerItems: [PhotosPickerItem] = []
-    @State private var pendingImages: [PendingUploadImage] = []
-    @State private var isSending = false
+    @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
     @State private var scrollToBottomTrigger = 0
+
+    private var hostId: String? {
+        store.activeProfile?.id
+    }
+
+    private var currentDraft: ConversationDraft {
+        draftStore.draft(hostId: hostId, conversationId: conversation.id)
+    }
+
+    private var draftTextBinding: Binding<String> {
+        Binding(
+            get: { draftStore.draft(hostId: hostId, conversationId: conversation.id).text },
+            set: { draftStore.setText($0, hostId: hostId, conversationId: conversation.id) }
+        )
+    }
+
+    private var pendingImages: [PendingDraftImage] {
+        currentDraft.images
+    }
+
+    private var isSending: Bool {
+        currentDraft.isSending
+    }
 
     private var liveConversation: ConversationSummary {
         store.conversations.first(where: { $0.id == conversation.id }) ?? conversation
@@ -1089,17 +1111,19 @@ struct ConversationDetailView: View {
                     .prefix(3)
                     .map { "> \($0)" }
                     .joined(separator: "\n")
-                draft = draft.isEmpty ? "\(prefix)\n\n" : "\(draft)\n\(prefix)\n"
+                let existing = currentDraft.text
+                let updated = existing.isEmpty ? "\(prefix)\n\n" : "\(existing)\n\(prefix)\n"
+                draftStore.setText(updated, hostId: hostId, conversationId: conversation.id)
             }
 
             // Modern Composer with Quick Commands, Photo Picker & Model Selector
             VStack(spacing: 6) {
-                if draft.isEmpty && pendingImages.isEmpty {
+                if currentDraft.text.isEmpty && pendingImages.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(defaultQuickPrompts) { chip in
                                 Button {
-                                    draft = chip.prompt
+                                    draftStore.setText(chip.prompt, hostId: hostId, conversationId: conversation.id)
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: chip.icon)
@@ -1208,36 +1232,45 @@ struct ConversationDetailView: View {
                         .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, draft.isEmpty && pendingImages.isEmpty ? 2 : 8)
+                .padding(.top, currentDraft.text.isEmpty && pendingImages.isEmpty ? 2 : 8)
 
                 if !pendingImages.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             ForEach(pendingImages) { img in
                                 ZStack(alignment: .topTrailing) {
-                                    Image(uiImage: img.uiImage)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 60, height: 60)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10)
-                                                .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
-                                        )
                                     Button {
-                                        pendingImages.removeAll { $0.id == img.id }
+                                        if let full = img.fullImage() {
+                                            previewingPendingImage = PendingImagePreviewTarget(id: img.id, image: full)
+                                        }
+                                    } label: {
+                                        Image(uiImage: img.thumbnail)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 64, height: 64)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10)
+                                                    .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        draftStore.removeImage(id: img.id, hostId: hostId, conversationId: conversation.id)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 16))
+                                            .font(.system(size: 17))
                                             .symbolRenderingMode(.palette)
-                                            .foregroundStyle(.white, .black.opacity(0.7))
+                                            .foregroundStyle(.white, .black.opacity(0.75))
                                     }
-                                    .offset(x: 4, y: -4)
+                                    .buttonStyle(.plain)
+                                    .offset(x: 5, y: -5)
                                 }
+                                .padding(.top, 5)
                             }
                         }
                         .padding(.horizontal, 12)
-                        .padding(.top, 2)
                     }
                 }
 
@@ -1257,21 +1290,24 @@ struct ConversationDetailView: View {
                     .onChange(of: photoPickerItems) { _, newItems in
                         guard !newItems.isEmpty else { return }
                         let picked = newItems
+                        let targetHost = hostId
+                        let targetConv = conversation.id
                         photoPickerItems = []
                         Task {
+                            var loaded: [PendingDraftImage] = []
                             for item in picked {
-                                if pendingImages.count >= 4 { break }
                                 if let data = try? await item.loadTransferable(type: Data.self),
-                                   let compressed = compressImageForUpload(data) {
-                                    pendingImages.append(compressed)
+                                   let compressed = PendingDraftImage.compress(data) {
+                                    loaded.append(compressed)
                                 }
                             }
+                            draftStore.appendImages(loaded, hostId: targetHost, conversationId: targetConv, maxCount: 4)
                         }
                     }
 
                     TextField(
                         conversation.effectiveProvider == .codex ? "向 Codex 发送追问…" : "向 Antigravity 发送追问…",
-                        text: $draft,
+                        text: draftTextBinding,
                         axis: .vertical
                     )
                     .lineLimit(1...5)
@@ -1283,43 +1319,57 @@ struct ConversationDetailView: View {
                             .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
                     )
 
-                    let canSend = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
+                    let canSend = currentDraft.hasContent
                     Button {
-                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let snapshotHost = hostId
+                        let snapshotConv = conversation.id
+                        let text = currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         let imagesToSend = pendingImages
-                        guard !text.isEmpty || !imagesToSend.isEmpty else { return }
-                        isSending = true
+                        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending else { return }
+                        draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
                         actionError = nil
                         let modelToUse = selectedModel.isEmpty ? nil : selectedModel
                         Task {
                             var uploaded: [TranscriptImage] = []
                             for img in imagesToSend {
+                                guard store.activeProfile?.id == snapshotHost else {
+                                    draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
+                                    return
+                                }
                                 if let item = await store.uploadMedia(
                                     data: img.jpegData,
                                     mimeType: "image/jpeg",
-                                    conversationId: conversation.id
+                                    conversationId: snapshotConv
                                 ) {
                                     uploaded.append(item)
                                 } else {
                                     actionError = store.lastError ?? "图片上传失败"
-                                    isSending = false
+                                    draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
                                     return
                                 }
                             }
+                            guard store.activeProfile?.id == snapshotHost else {
+                                draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
+                                return
+                            }
                             let ok = await store.sendMessage(
-                                conversationId: conversation.id,
+                                conversationId: snapshotConv,
                                 text: text,
                                 model: modelToUse,
                                 images: uploaded
                             )
                             if ok {
-                                draft = ""
-                                pendingImages = []
+                                draftStore.clearSentSnapshot(
+                                    sentText: text,
+                                    sentImageIds: Set(imagesToSend.map(\.id)),
+                                    hostId: snapshotHost,
+                                    conversationId: snapshotConv
+                                )
                                 scrollToBottomTrigger += 1
                             } else {
                                 actionError = store.lastError ?? "发送失败"
+                                draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
                             }
-                            isSending = false
                         }
                     } label: {
                         if isSending {
@@ -1342,6 +1392,17 @@ struct ConversationDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(item: $previewingPendingImage) { target in
+            LocalFullScreenImageViewer(
+                image: target.image,
+                onDelete: {
+                    draftStore.removeImage(id: target.id, hostId: hostId, conversationId: conversation.id)
+                },
+                onDismiss: {
+                    previewingPendingImage = nil
+                }
+            )
+        }
         .task(id: conversation.id) {
             selectedModel = ModelPreferenceStore.model(forConversation: conversation.id)
             if store.availableModels.antigravity.isEmpty {
@@ -1420,6 +1481,7 @@ private struct ConversationApprovalBanner: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                let isBusy = store.inFlightApprovalIds.contains(topApproval.id)
                 Button("允许") {
                     Task {
                         _ = await store.decide(approvalId: topApproval.id, decision: .allow, reason: "Approved in conversation view")
@@ -1428,6 +1490,7 @@ private struct ConversationApprovalBanner: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
                 .controlSize(.small)
+                .disabled(isBusy)
 
                 Button("拒绝", role: .destructive) {
                     Task {
@@ -1437,6 +1500,7 @@ private struct ConversationApprovalBanner: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .controlSize(.small)
+                .disabled(isBusy)
             }
             .padding(10)
             .background(.orange.opacity(0.14))
@@ -1577,6 +1641,7 @@ private struct ConversationTranscriptListView: View {
                     .padding(.vertical, 12)
                 }
                 .defaultScrollAnchor(.bottom)
+                .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await store.loadTranscript(conversationId: conversationId)
                 }
