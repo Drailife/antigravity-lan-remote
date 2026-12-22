@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { createHash, randomBytes } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
@@ -18,6 +19,7 @@ import {
 } from './auth.mjs';
 import { Approvals, redact } from './approvals.mjs';
 import { Conversations } from './conversations.mjs';
+import { listProjectDirectory, readProjectTextFile } from './files.mjs';
 import { Notifications } from './notifications.mjs';
 import { Questions } from './questions.mjs';
 import { addresses, advertise } from './bonjour.mjs';
@@ -354,6 +356,24 @@ export class Bridge {
       if (isMediaUpload) {
         return json(res, 200, this.saveUploadedMedia(body));
       }
+      if (!local && route === 'GET files/read') {
+        const extraRoots = (this.conversations.listWorkspaces().workspaces ?? []).map((w) => w.path);
+        const fileData = readProjectTextFile(url.searchParams.get('path'), { extraRoots });
+        const rawJson = Buffer.from(JSON.stringify(fileData), 'utf8');
+        const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+        if (acceptsGzip && rawJson.length > 1024) {
+          const compressed = gzipSync(rawJson, { level: 6 });
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-encoding': 'gzip',
+            'content-length': compressed.length,
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+          });
+          return res.end(compressed);
+        }
+        return json(res, 200, fileData);
+      }
       const result = await this.api(route, url, body, actor);
       json(res, 200, result);
     } catch (err) {
@@ -616,6 +636,10 @@ export class Bridge {
         return this.conversations.fetchModels(url.searchParams.get('refresh') === '1');
       case 'GET workspaces':
         return this.conversations.listWorkspaces();
+      case 'GET files/list': {
+        const extraRoots = (this.conversations.listWorkspaces().workspaces ?? []).map((w) => w.path);
+        return listProjectDirectory(url.searchParams.get('path'), { extraRoots });
+      }
       default:
         throw notFound();
     }

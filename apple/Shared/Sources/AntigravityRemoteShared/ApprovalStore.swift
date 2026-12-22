@@ -617,6 +617,16 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         if let folders { workspaces = folders }
     }
 
+    public func fetchProjectFiles(path: String) async throws -> ProjectDirectoryListing {
+        guard let bridge = client else { throw BridgeClientError.network("未连接到电脑") }
+        return try await bridge.fetchProjectFiles(path: path)
+    }
+
+    public func readProjectTextFile(path: String) async throws -> ProjectTextFile {
+        guard let bridge = client else { throw BridgeClientError.network("未连接到电脑") }
+        return try await bridge.readProjectTextFile(path: path)
+    }
+
     public func cancelConversation(id: String) async -> Bool {
         guard let bridge = client else { return false }
         return await perform(bridge, { try await bridge.cancelConversation(id: id) }) { _ in }

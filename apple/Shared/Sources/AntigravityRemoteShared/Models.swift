@@ -829,3 +829,35 @@ public struct WorkspaceFolder: Codable, Sendable, Equatable, Identifiable, Hasha
         self.conversationCount = conversationCount
     }
 }
+
+public struct ProjectFileEntry: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public var id: String { path }
+    public var name: String
+    public var path: String
+    public var isDirectory: Bool
+    public var size: Int
+    public var isText: Bool
+    public var tooLarge: Bool
+    public var modifiedAt: String?
+}
+
+public struct ProjectDirectoryListing: Codable, Sendable, Equatable {
+    public var path: String
+    public var name: String
+    public var parentPath: String?
+    public var maxFileBytes: Int
+    public var truncated: Bool?
+    public var entries: [ProjectFileEntry]
+}
+
+public struct ProjectTextFile: Codable, Sendable, Equatable {
+    public static let hardMaxBytes = 5 * 1024 * 1024
+    public var path: String
+    public var name: String
+    public var size: Int
+    public var maxFileBytes: Int
+    public var lineCount: Int
+    public var language: String
+    public var modifiedAt: String?
+    public var content: String
+}

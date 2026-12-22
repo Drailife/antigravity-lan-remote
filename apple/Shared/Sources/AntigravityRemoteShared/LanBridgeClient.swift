@@ -330,6 +330,14 @@ public actor LanBridgeClient {
         return result.devices
     }
 
+    public func fetchProjectFiles(path: String) async throws -> ProjectDirectoryListing {
+        try await get(["files", "list"], query: [.init(name: "path", value: path)])
+    }
+
+    public func readProjectTextFile(path: String) async throws -> ProjectTextFile {
+        try await get(["files", "read"], query: [.init(name: "path", value: path)])
+    }
+
     public func revokeDevice(deviceId: String) async throws { _ = try await data("DELETE", ["devices", deviceId]) }
 
     public struct WebSocketTicket: Codable, Sendable, Equatable {

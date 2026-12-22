@@ -186,6 +186,7 @@ struct ConversationsView: View {
     @AppStorage("pinnedConversationIds") private var pinnedIdsRaw = ""
     @AppStorage("collapsedFolderIds") private var collapsedFoldersRaw = ""
     @State private var showNewConversationSheet = false
+    @State private var showProjectFilesSheet = false
     @State private var quotaSheetTab: QuotaProviderTab?
     @State private var navigatedConversation: ConversationSummary?
     @State private var pendingDeleteConversation: ConversationSummary?
@@ -359,7 +360,16 @@ struct ConversationsView: View {
                         selectedTab = 2
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showProjectFilesSheet = true
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .symbolRenderingMode(.hierarchical)
+                    }
+                    .accessibilityLabel("查看项目文件")
+                    .disabled(store.activeProfile == nil)
+
                     Button {
                         showNewConversationSheet = true
                     } label: {
@@ -396,6 +406,9 @@ struct ConversationsView: View {
                 ) { created in
                     navigatedConversation = created
                 }
+            }
+            .sheet(isPresented: $showProjectFilesSheet) {
+                ProjectFilesSheet(store: store, initialPath: nil)
             }
             .sheet(item: $quotaSheetTab) { tab in
                 QuotaDetailSheet(
@@ -1262,7 +1275,7 @@ private struct QuickPromptChip: Identifiable {
 private let defaultQuickPrompts: [QuickPromptChip] = [
     QuickPromptChip(id: "continue", label: "继续", icon: "play.fill", prompt: "继续完成当前任务。"),
     QuickPromptChip(id: "summary", label: "总结进度", icon: "list.bullet.clipboard", prompt: "简要总结已完成内容、当前进度和下一步计划。"),
-    QuickPromptChip(id: "screenshot", label: "截屏看看", icon: "camera.viewfinder", prompt: "请截取当前 Mac 屏幕画面并展示给我查看。"),
+    QuickPromptChip(id: "screenshot", label: "截屏看看", icon: "camera.viewfinder", prompt: "请截取当前 Mac 屏幕画面，并用 Markdown 图片语法 ![截屏](/绝对路径.png) 输出给我查看。"),
 ]
 
 private struct PendingImagePreviewTarget: Identifiable {
@@ -1281,6 +1294,7 @@ struct ConversationDetailView: View {
     @State private var scrollToBottomTrigger = 0
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
+    @State private var showProjectFiles = false
 
     private var activeQuotaAlert: ActiveModelQuotaAlert? {
         quotaAlertFor(
@@ -1580,14 +1594,22 @@ struct ConversationDetailView: View {
                     }
 
                     if let project = conversation.projectPath, !project.isEmpty {
-                        HStack(spacing: 3) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 10))
-                            Text(URL(fileURLWithPath: project).lastPathComponent)
-                                .font(.caption2)
-                                .lineLimit(1)
+                        Button {
+                            showProjectFiles = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 10))
+                                Text(URL(fileURLWithPath: project).lastPathComponent)
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Color.secondary.opacity(0.1), in: Capsule())
+                            .foregroundStyle(.secondary)
                         }
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
                     }
 
                     Spacer()
@@ -1759,6 +1781,20 @@ struct ConversationDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showProjectFiles = true
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .symbolRenderingMode(.hierarchical)
+                }
+                .accessibilityLabel("查看项目文件")
+            }
+        }
+        .sheet(isPresented: $showProjectFiles) {
+            ProjectFilesSheet(store: store, initialPath: conversation.projectPath)
+        }
         .fullScreenCover(item: $previewingPendingImage) { target in
             LocalFullScreenImageViewer(
                 image: target.image,
