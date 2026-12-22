@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
 import { Codex, modelCatalog, unavailable, validateOptions } from './codex.mjs';
-import { Followups } from './followups.mjs';
+import { followup } from './followups.mjs';
 import { DeepSeekHarness } from './deepseek.mjs';
 
 const agentExec = promisify(execFile);
@@ -304,7 +304,6 @@ export class Conversations {
     this.agyBin = this.findAgyBin(options);
     this.agyChildren = new Set();
     this.agyRuns = new Map();
-    this.followups = new Followups(this);
     this.stopRequests = new Map();
     this.sessionSource = new Map();
     this.cliBrainDir =
@@ -468,11 +467,10 @@ export class Conversations {
         this.cliWatcher.on('error', () => this.cliWatcher.close());
       } catch {}
     }
-    this.poll = setInterval(() => { changed(); this.followups.tick(); }, 1000);
+    this.poll = setInterval(changed, 1000);
     this.poll.unref();
   }
   close() {
-    this.followups.queues.clear();
     this.codex?.close();
     this.deepseek?.close();
     for (const id of this.stopRequests.keys()) this.clearStop(id);
@@ -1077,7 +1075,6 @@ export class Conversations {
     return value;
   }
   async sendMessage(id, text, options = {}) {
-    if (options.delivery === 'clear') return this.followups.submit(id, null, 'clear');
     if (this.isStopping(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', '正在等待任务停止');
     const rawText = typeof text === 'string' ? text.trim() : '';
     const rawImages = Array.isArray(options?.images) ? options.images : [];
@@ -1098,7 +1095,7 @@ export class Conversations {
       throw invalid('Invalid model');
     }
     if (options.delivery !== undefined)
-      return this.followups.submit(id, {text:finalText, model}, options.delivery);
+      return followup(this, id, finalText, model, options.delivery);
     if (id.startsWith('codex:')) {
       if (!this.codex) throw unavailable();
       return this.codex.sendMessage(id, finalText, model);
@@ -1107,10 +1104,19 @@ export class Conversations {
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
       return this.deepseek.sendMessage(id, finalText, model);
     }
+    const state = this.summaries.get(id)?.runState;
+    if (state && state !== 'idle') throw new BridgeError(409, 'CONVERSATION_BUSY', '请在任务结束后手动发送');
     if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
       if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
       const source = this.sessionSource.get(id);
       if (source !== 'cli') {
+        // 从 Mac 发起的任务可能尚未同步到手机，发送前核对桌面实际状态。
+        const list = await this.callDesktopRelayGet('/list-conversations');
+        const desktop = list.data?.conversations?.find(item => item.id === id);
+        if (source === 'desktop' && (!list.ok || !desktop?.runState))
+          throw new BridgeError(503, 'AGENTAPI_UNAVAILABLE', '无法确认桌面会话状态，请刷新后重试');
+        if (desktop && desktop.runState !== 'RUN_STATE_IDLE')
+          throw new BridgeError(409, 'CONVERSATION_BUSY', '请在任务结束后手动发送');
         const relay = await this.callDesktopRelay('/send-message', {
           conversationId: id,
           message: finalText,

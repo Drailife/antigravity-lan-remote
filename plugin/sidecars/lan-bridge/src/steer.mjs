@@ -23,7 +23,7 @@ export function steer(socketPath, threadId, expectedTurnId, text) {
       if (error) reject(new BridgeError(409, 'STEER_FAILED', error));
       else resolve({ ok: true, steered: true });
     }
-    const offline = () => finish('无法连接 Codex 桌面服务，可改用排队发送');
+    const offline = () => finish('无法连接 Codex 桌面服务');
     req.on('error', offline).on('response', offline);
     req.on('upgrade', (streamResponse, stream, head) => {
       socket = stream;
@@ -32,7 +32,7 @@ export function steer(socketPath, threadId, expectedTurnId, text) {
         let msg;
         try { msg = JSON.parse(raw); } catch { return offline(); }
         if (msg.method || ![1, 2].includes(msg.id)) return;
-        if (msg.error) return finish('Codex 未接受引导，请确认当前轮次仍在运行，或选择排队发送');
+        if (msg.error) return finish('Codex 未接受引导，请确认当前轮次仍在运行');
         if (msg.id === 1) {
           peer.send(JSON.stringify({ method: 'initialized' }));
           peer.send(JSON.stringify({ id: 2, method: 'turn/steer', params: {

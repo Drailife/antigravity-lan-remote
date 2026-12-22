@@ -137,7 +137,7 @@ public enum AgentProvider: String, Codable, Sendable, Equatable, Hashable, CaseI
 }
 
 public enum FollowupMode: String, Sendable, Hashable {
-    case steer, queue, restart, clear
+    case steer, restart
 }
 
 public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
@@ -148,21 +148,13 @@ public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Ident
     public var projectPath: String?
     public var codexDesktop: Bool?
     public var agyStopMode: String?
-    public var queuedCount: Int?
-    public var queueFailed: Bool?
-
-    public var followupModes: [FollowupMode] {
-        guard runState == .running || runState == .waitingApproval else {
-            return (queuedCount ?? 0) > 0 ? [.queue] : []
+    public var followupMode: FollowupMode? {
+        guard runState == .running || runState == .waitingApproval else { return nil }
+        switch effectiveProvider {
+        case .codex: return codexDesktop == true ? .steer : .restart
+        case .antigravity: return agyStopMode == "process" ? .restart : nil
+        case .deepseek: return .restart
         }
-        if effectiveProvider == .codex && codexDesktop == true ||
-           effectiveProvider == .antigravity && agyStopMode == "request" {
-            return [.steer, .queue]
-        }
-        if (queuedCount ?? 0) > 0 || (effectiveProvider == .antigravity && agyStopMode != "process") {
-            return [.queue]
-        }
-        return [.queue, .restart]
     }
 
     public var canStopTask: Bool {

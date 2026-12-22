@@ -234,14 +234,12 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 
 ### 运行中追加消息
 
-已配对设备调用 `POST /api/v1/conversations/{id}/followup`。除清空外，`text`、`images` 和 `model` 与发送消息接口一致。必填字段 `delivery` 支持以下值。
+已配对设备调用 `POST /api/v1/conversations/{id}/followup`。`text`、`images` 和 `model` 与发送消息接口一致。必填字段 `delivery` 仅支持以下值。
 
-- `steer` 向 Codex Desktop 的当前轮次发送 `turn/steer`，使用 `expectedTurnId` 校验轮次，沿用当前模型。Antigravity 桌面通过用户消息接口转发，`forwarded: true` 只确认转发，处理时间由桌面端决定。
-- `queue` 按会话入队，等待空闲后依次发送，最多 10 条。`queued: true` 表示已入队。
-- `restart` 仅用于桥接持有且无排队消息的独立任务。请求终止进程，再将新消息入队。
-- `clear` 无需正文，清除待发消息，无法撤回已发出的请求。
+- `steer` 向 Codex Desktop 当前轮次发送 `turn/steer`，使用 `expectedTurnId` 校验轮次，沿用当前模型。
+- `restart` 仅用于桥接持有的独立任务。终止旧进程，在本次请求内等待退出，确认会话空闲后直接发送一次。等待超过 5 秒或状态异常则报错，不再投递。
 
-会话摘要用 `queuedCount` 和 `queueFailed` 表示队列长度与投递失败状态。失败后暂停投递，清空后可重新排队。队列只保存在内存中，调用取消接口或重启桥接会清空待发消息。
+旧版 `queue` 和 `clear` 请求会被拒绝。Antigravity 桌面任务运行时不接受追加，空闲后需手动发送。
 
 ### 停止 Antigravity 任务
 

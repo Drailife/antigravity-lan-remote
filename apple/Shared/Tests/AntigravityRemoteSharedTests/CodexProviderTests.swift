@@ -145,18 +145,22 @@ private let thread = "codex:thread_1234"
     item.runState = .running
     item.provider = .codex
     item.codexDesktop = true
-    #expect(item.followupModes == [.steer, .queue])
+    #expect(item.followupMode == .steer)
     item.codexDesktop = false
-    #expect(item.followupModes == [.queue, .restart])
+    #expect(item.followupMode == .restart)
     item.provider = .deepseek
-    #expect(item.followupModes == [.queue, .restart])
+    #expect(item.followupMode == .restart)
     item.provider = .antigravity
     item.agyStopMode = "request"
-    #expect(item.followupModes == [.steer, .queue])
+    #expect(item.followupMode == nil)
+    item.agyStopMode = "process"
+    #expect(item.followupMode == .restart)
     item.runState = .idle
-    #expect(item.followupModes.isEmpty)
-    item.queuedCount = 1
-    #expect(item.followupModes == [.queue])
+    #expect(item.followupMode == nil)
+    item.runState = .cancelling
+    #expect(item.followupMode == nil)
+    #expect(FollowupMode(rawValue: "queue") == nil)
+    #expect(FollowupMode(rawValue: "clear") == nil)
     let mock = MockHTTP { req in
         #expect(req.url?.path == "/api/v1/conversations/c/followup")
         let body = try JSONDecoder().decode([String:String].self, from: req.httpBody!)

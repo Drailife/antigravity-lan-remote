@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { once, EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,53 +35,53 @@ test('本地 Codex 引导必须匹配当前轮次，支持较长中文消息', a
   await assert.rejects(steer(path,'demo','old',text),{code:'STEER_FAILED'});
 });
 
-test('队列按会话串行投递，不重复发送，失败不自动重试', async t => {
-  const c = new Conversations({brainDir:'',agyBin:false});
-  t.after(()=>c.close());
-  c.update('a',{runState:'running'});
-  const sent=[];
-  for(const msg of ['一','二']) await c.sendMessage('a',msg,{delivery:'queue'});
-  const send = c.sendMessage.bind(c);
-  c.sendMessage = async (id,msg) => {
-    sent.push(msg);
-    if(msg==='二') throw new Error('offline');
-    c.update(id,{runState:'running'});
-  };
-  c.followups.tick();
-  assert.equal(sent.length,0);
-  c.update('a',{runState:'idle'});
-  c.followups.tick(); c.followups.tick(); await settle();
-  assert.deepEqual(sent,['一']);
-  assert.equal(c.summaries.get('a').queuedCount,1);
-  c.update('a',{runState:'idle'});
-  c.followups.tick(); await settle(); c.followups.tick();
-  assert.deepEqual(sent,['一','二']);
-  assert.equal(c.summaries.get('a').queueFailed,true);
-  await send('a','',{delivery:'clear'});
-  assert.equal(c.summaries.get('a').queuedCount,0);
+test('拒绝旧版队列指令和运行中的桌面追加，不转发任何消息', async t => {
+  const c = new Conversations({brainDir:'', agyBin:false});
+  t.after(() => c.close());
+  c.update('desktop1', {runState:'running'});
+  c.callDesktopRelay = async () => assert.fail('不可转发');
+  for (const delivery of ['queue', 'clear', 'steer', 'restart', undefined]) {
+    await assert.rejects(c.sendMessage('desktop1','调整',{delivery}));
+  }
+  c.update('desktop1',{runState:'idle'});
+  await assert.rejects(c.sendMessage('desktop1','调整',{delivery:'queue'}));
 });
 
-test('桌面追加只走中继，独立任务先退出再继续', async t => {
-  const c = new Conversations({brainDir:'',agyBin:false});
-  t.after(()=>c.close());
-  c.update('a',{runState:'running'});
-  c.callDesktopRelay = async (route,payload) => {
-    assert.equal(route,'/send-message');
-    assert.equal(payload.message,'调整');
-    return {ok:true};
-  };
-  assert.ok((await c.sendMessage('a','调整',{delivery:'steer'})).forwarded);
-  await assert.rejects(c.sendMessage('a','调整',{delivery:'restart'}));
-  let killed=false;
-  c.agyRuns.set('a',{child:{exitCode:null,signalCode:null,kill(){killed=true;return true;}}});
-  await c.sendMessage('a','调整',{delivery:'restart'});
-  assert.ok(killed);
-  let calls=0;
-  c.sendMessage=async()=>{calls++};
-  c.followups.tick();
-  assert.equal(calls,0);
-  c.agyRuns.delete('a');
-  c.update('a',{runState:'idle'});
-  c.followups.tick(); await settle();
-  assert.equal(calls,1);
+test('停止后继续仅在进程退出时直发一次，停止失败不会延迟发送', async t => {
+  const c = new Conversations({brainDir:'', agyBin:false});
+  t.after(() => c.close());
+  const send = c.sendMessage.bind(c);
+  const sent = [];
+  c.sendMessage = async (id, text) => sent.push(text);
+  for (const ok of [false, true]) {
+    c.update('a',{runState:'running'});
+    const child = Object.assign(new EventEmitter(), {exitCode:null,signalCode:null,kill:()=>ok});
+    c.agyRuns.set('a',{child});
+    const result = send('a','调整',{delivery:'restart'});
+    if (!ok) await assert.rejects(result);
+    await settle();
+    assert.deepEqual(sent,[]);
+    c.agyRuns.delete('a');
+    c.update('a',{runState:'idle'});
+    child.emit('close');
+    if (ok) await result;
+  }
+  assert.deepEqual(sent,['调整']);
+});
+
+test('桌面状态尚未同步时拒绝忙碌会话，确认空闲后允许手动发送', async t => {
+  const c = new Conversations({brainDir:'', agyBin:false});
+  t.after(() => c.close());
+  const id = 'desktop1';
+  c.sessionSource.set(id,'desktop');
+  c.update(id,{runState:'idle'});
+  let sent = 0;
+  c.callDesktopRelay = async () => { sent++; return {ok:true,reachable:true}; };
+  let runState = 'RUN_STATE_RUNNING';
+  c.callDesktopRelayGet = async () => ({ok:true,data:{conversations:[{id,runState}]}});
+  await assert.rejects(c.sendMessage(id,'调整'),{code:'CONVERSATION_BUSY'});
+  assert.equal(sent,0);
+  runState = 'RUN_STATE_IDLE';
+  await c.sendMessage(id,'调整');
+  assert.equal(sent,1);
 });

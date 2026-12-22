@@ -1489,12 +1489,8 @@ struct ConversationDetailView: View {
     @State private var showCameraPicker = false
     @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
-    @State private var selectedDelivery: FollowupMode?
-    private var delivery: FollowupMode? {
-        let modes = liveConversation.followupModes
-        if let selectedDelivery, modes.contains(selectedDelivery) { return selectedDelivery }
-        return modes.first
-    }
+    @State private var confirmRestart = false
+    private var delivery: FollowupMode? { liveConversation.followupMode }
     @State private var scrollToBottomTrigger = 0
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
@@ -1619,7 +1615,6 @@ struct ConversationDetailView: View {
                     hostId: snapshotHost,
                     conversationId: snapshotConv
                 )
-                selectedDelivery = nil
                 scrollToBottomTrigger += 1
             } else {
                 actionError = store.lastError ?? "发送失败"
@@ -1628,52 +1623,26 @@ struct ConversationDetailView: View {
         }
     }
 
-    private func label(_ mode: FollowupMode) -> String {
-        switch mode {
-        case .steer: conversation.effectiveProvider == .codex ? "立即引导" : "追加到桌面"
-        case .queue: "排队发送"
-        case .restart: "停止后继续"
-        case .clear: "清空队列"
-        }
-    }
-
     @ViewBuilder private var deliveryBar: some View {
-        if let delivery {
+        if liveConversation.runState == .running || liveConversation.runState == .waitingApproval {
             HStack {
-                Menu {
-                    ForEach(liveConversation.followupModes, id: \.self) { mode in
-                        Button {
-                            selectedDelivery = mode
-                        } label: {
-                            if mode == delivery { Label(label(mode), systemImage: "checkmark") }
-                            else { Text(label(mode)) }
-                        }
-                    }
-                } label: {
-                    Label(label(delivery), systemImage: "chevron.up.chevron.down")
-                        .fontWeight(.semibold)
-                }
-                Spacer()
-                if (liveConversation.queuedCount ?? 0) > 0 {
-                    Text(liveConversation.queueFailed == true ? "投递失败" : "排队中 \(liveConversation.queuedCount ?? 0)")
-                    Button("清空", role: .destructive) {
-                        Task {
-                            if !(await store.sendMessage(conversationId: conversation.id, text: "", delivery: .clear)) {
-                                actionError = store.lastError
-                            }
-                        }
-                    }
+                if delivery == .steer {
+                    Label("立即引导", systemImage: "arrow.up.circle")
+                    Spacer()
+                    Text("沿用当前模型和强度")
+                } else if delivery == .restart {
+                    Label("停止后继续", systemImage: "arrow.clockwise")
+                    Spacer()
+                    Text("发送前会确认中断当前任务")
                 } else {
-                    Text(delivery == .queue ? "当前任务结束后发送" :
-                         delivery == .restart ? "将中断当前任务" :
-                         conversation.effectiveProvider == .codex ? "沿用当前模型和强度" : "桌面端可能排队")
-                        .foregroundStyle(.secondary)
+                    Text("可先编辑草稿，任务结束后请手动发送")
+                    Spacer()
                 }
             }
             .font(.caption)
+            .foregroundStyle(.secondary)
             .padding(.horizontal, 14)
             .padding(.vertical, 5)
-            .disabled(isSending)
         }
     }
 
@@ -1681,9 +1650,6 @@ struct ConversationDetailView: View {
         VStack(spacing: 0) {
             ConversationRunningBanner(store: store, conversation: conversation, actionError: $actionError)
             deliveryBar
-                .onChange(of: liveConversation.runState) { _, state in
-                    if state == .idle { selectedDelivery = nil }
-                }
 
             if let actionError, !actionError.isEmpty {
                 HStack(spacing: 6) {
@@ -2072,9 +2038,10 @@ struct ConversationDetailView: View {
                             .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
                     )
 
-                    let canSend = currentDraft.hasContent && liveConversation.runState != .cancelling
+                    let canSend = currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
                     Button {
-                        sendDraft(mode: delivery)
+                        if delivery == .restart { confirmRestart = true }
+                        else { sendDraft(mode: delivery) }
                     } label: {
                         if isSending {
                             ProgressView()
@@ -2086,6 +2053,13 @@ struct ConversationDetailView: View {
                         }
                     }
                     .disabled(isSending || !canSend)
+                    .confirmationDialog("停止当前任务并发送新消息？", isPresented: $confirmRestart, titleVisibility: .visible) {
+                        Button("停止后继续", role: .destructive) {
+                            guard delivery == .restart else { return }
+                            sendDraft(mode: .restart)
+                        }
+                        Button("取消", role: .cancel) {}
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
