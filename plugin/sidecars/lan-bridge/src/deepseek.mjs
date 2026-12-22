@@ -610,10 +610,38 @@ export class DeepSeekHarness {
     const env = { ...process.env, DSH_HOME: this.dir };
     const existingIds = knownId ? null : new Set(this.summaries.keys());
     const child = spawn(this.bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-    const run = { child, cancelled: false, stderr: '' };
+    const run = { child, cancelled: false, stderr: '', jsonError: '' };
     let id = knownId;
     let settled = false;
     let buffer = '';
+
+    const formatDshError = (rawErr) => {
+      const clean = redact(String(rawErr || '').trim()).slice(0, 400);
+      if (/session\.lock|lock|already held|busy|in use/i.test(clean)) {
+        return `该 DeepSeek 会话正被 Mac 桌面端占用锁定（${clean.slice(0, 120)}）。请在桌面端切换到其他会话后重试，或在手机端新建会话。`;
+      }
+      if (/EPERM|Operation not permitted/i.test(clean)) {
+        return `macOS 目录权限受限（${clean.slice(0, 120)}），请尝试在非受保护目录新建会话或检查系统隐私权限。`;
+      }
+      return clean || 'DeepSeek 执行失败';
+    };
+
+    const pushErrorBubble = (convId, message) => {
+      if (!convId || !message) return;
+      const errItem = {
+        id: 'dsh_err_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+        conversationId: convId,
+        role: 'system',
+        kind: 'error',
+        toolName: null,
+        toolStatus: null,
+        text: message,
+        timestamp: new Date().toISOString(),
+      };
+      const existing = this.transcripts.get(convId) ?? [];
+      this.transcripts.set(convId, [...existing, errItem]);
+      this.emit('transcript.delta', { conversationId: convId, items: [errItem] });
+    };
 
     const register = (nextId, resolveStart) => {
       if (id && id !== nextId) return;
@@ -686,6 +714,10 @@ export class DeepSeekHarness {
           if (typeof foundId === 'string' && SESSION_ID_RE.test(foundId)) {
             register('dsh:' + foundId, resolveStart);
           }
+          const errMsg = msg.reason?.error?.message || msg.error?.message;
+          if (typeof errMsg === 'string' && errMsg.trim()) {
+            run.jsonError = errMsg.trim();
+          }
         } catch {
           const match = /session-[a-zA-Z0-9_-]{8,80}/.exec(line);
           if (match) register('dsh:' + match[0], resolveStart);
@@ -705,9 +737,12 @@ export class DeepSeekHarness {
         this.activeRuns.delete(id);
         this.update(id, { runState: 'idle' });
       }
+      const friendly = formatDshError(err.message);
       if (!settled) {
         settled = true;
-        rejectStart(new BridgeError(502, 'DEEPSEEK_LAUNCH_FAILED', redact(err.message)));
+        rejectStart(new BridgeError(502, 'DEEPSEEK_LAUNCH_FAILED', friendly));
+      } else if (id) {
+        pushErrorBubble(id, friendly);
       }
     });
 
@@ -730,6 +765,7 @@ export class DeepSeekHarness {
       if (id) {
         this.update(id, { runState: 'idle' });
       }
+      const rawErr = run.jsonError || run.stderr.trim() || `dsh exited with code ${code ?? signal}`;
       if (!settled) {
         settled = true;
         if (code === 0 || id) {
@@ -738,18 +774,21 @@ export class DeepSeekHarness {
             conversationId: id || null,
             conversation: id ? this.summaries.get(id) : undefined,
           });
+          if (code !== 0 && !run.cancelled && id) {
+            pushErrorBubble(id, formatDshError(rawErr));
+          }
         } else {
-          const detail = redact(run.stderr.trim() || `dsh exited with code ${code ?? signal}`);
-          rejectStart(new BridgeError(502, 'DEEPSEEK_EXIT_ERROR', detail.slice(0, 400)));
+          rejectStart(new BridgeError(502, 'DEEPSEEK_EXIT_ERROR', formatDshError(rawErr)));
         }
       } else if (code !== 0 && !run.cancelled && id) {
-        const detail = redact(run.stderr.trim() || `dsh exited with code ${code ?? signal}`).slice(0, 400);
+        const friendly = formatDshError(rawErr);
+        pushErrorBubble(id, friendly);
         this.emit('task.stopped', {
           conversationId: id,
           title: this.summaries.get(id)?.title || id,
           terminationReason: 'error',
-          error: detail,
-          summary: detail,
+          error: friendly,
+          summary: friendly,
         });
       }
     });
