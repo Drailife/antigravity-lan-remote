@@ -302,7 +302,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             if before == revision { pendingApprovals = unique(values.filter { $0.status == .pending && !resolved.contains($0.id) }) }
         }
         before = revision
-        _ = await perform(bridge, { try await bridge.fetchConversations(limit: 50) }) { values in
+        _ = await perform(bridge, { try await bridge.fetchConversations(limit: 100) }) { values in
             if before == revision { conversations = unique(values) }
         }
         saveSnapshot()

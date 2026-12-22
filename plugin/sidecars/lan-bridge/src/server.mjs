@@ -154,7 +154,11 @@ export class Bridge {
       fetchImpl: options.notificationFetchImpl ?? options.fetchImpl,
     });
     const emit = (type, payload) => this.emit(type, payload);
-    this.conversations = new Conversations({ ...options, emit });
+    this.conversations = new Conversations({
+      ...options,
+      ...(options.maxSessions === undefined && options.codexDir === undefined ? { maxSessions: 120 } : {}),
+      emit,
+    });
     this.approvals = new Approvals({
       ...options,
       dataDir: this.dataDir,
@@ -184,7 +188,7 @@ export class Bridge {
       mode: this.approvals.mode,
       hostName: this.hostName,
       pendingApprovals: this.approvals.list(),
-      conversations: this.conversations.list(),
+      conversations: this.conversations.list(80),
       pendingQuestions: this.questions.list(),
       connectedDevices: this.auth.list(this.online()).filter((d) => d.online),
     };
@@ -571,7 +575,7 @@ export class Bridge {
         return this.approvals.rules;
       case 'GET conversations':
         await this.conversations.refresh();
-        return { conversations: this.conversations.list(limit(url, 20)) };
+        return { conversations: this.conversations.list(limit(url, 80)) };
       case 'GET usage':
         return this.conversations.fetchUsage(url.searchParams.get('refresh') === '1');
       case 'GET models':

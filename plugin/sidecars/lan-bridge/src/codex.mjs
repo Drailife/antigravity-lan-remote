@@ -160,6 +160,30 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
     if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
   } else if (row.type === 'turn_context') {
     if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
+  } else if (row.type === 'response_item' && tail.id && p.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
+    const content = Array.isArray(p.content) ? p.content : [];
+    const rawText = content
+      .filter((v) => typeof v?.text === 'string' && ['input_text', 'output_text', 'text', 'Text'].includes(v?.type))
+      .map((v) => v.text)
+      .join('\n');
+    const text = redact(rawText).trim();
+    if (text && !text.startsWith('# AGENTS.md') && !text.startsWith('<environment_context>')) {
+      const date = new Date(string(row.timestamp) || mtime);
+      const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+      const images = extractImages(text);
+      tail.fallbackItems ??= [];
+      tail.fallbackItems.push({
+        id: 'cdx_ri_' + offset,
+        conversationId: tail.id,
+        role: p.role,
+        kind: 'text',
+        text,
+        toolName: null,
+        toolStatus: null,
+        timestamp,
+        ...(images.length ? { images } : {}),
+      });
+    }
   } else if (row.type === 'event_msg' && tail.id) {
     if (p.type === 'token_count' && p.rate_limits && typeof p.rate_limits === 'object') {
       const date = new Date(string(row.timestamp) || mtime);
@@ -327,11 +351,33 @@ export class Codex {
     return summary;
   }
 
-  forget(id) {
-    if (!this.activeRuns.has(id)) {
-      this.summaries.delete(id);
-      this.transcripts.delete(id);
+  forget(id, excludedPath) {
+    if (!id || this.activeRuns.has(id)) return;
+    for (const [p, t] of this.tails) {
+      if (p !== excludedPath && t.id === id && !t.filtered) return;
     }
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+  }
+
+  mergedItemsForId(id) {
+    const matching = [];
+    for (const t of this.tails.values()) {
+      if (t.id !== id || t.filtered) continue;
+      const list = t.items.length ? t.items : (t.fallbackItems ?? []);
+      if (list.length) matching.push({ mtimeMs: t.mtimeMs ?? 0, list });
+    }
+    matching.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const seen = new Set();
+    const merged = [];
+    for (const { list } of matching) {
+      for (const item of list) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    return merged;
   }
 
   scan() {
@@ -342,8 +388,8 @@ export class Codex {
     for (const [path, tail] of this.tails) {
       if (!paths.has(path)) {
         this.evictedOffsets.set(path, tail.offset);
-        this.forget(tail.id);
         this.tails.delete(path);
+        this.forget(tail.id, path);
       }
     }
     for (const { path, stat } of files) {
@@ -358,20 +404,24 @@ export class Codex {
     let tail = this.tails.get(path);
     let minStopOffset = 0;
     if (!tail || tail.ino !== st.ino || tail.offset > st.size) {
-      if (tail) this.forget(tail.id);
+      if (tail) this.forget(tail.id, path);
       if (this.evictedOffsets.has(path)) {
         minStopOffset = this.evictedOffsets.get(path);
         this.evictedOffsets.delete(path);
       }
-      tail = { ino: st.ino, offset: 0, items: [] };
+      tail = { ino: st.ino, offset: 0, mtimeMs: st.mtimeMs, filtered: false, items: [] };
       this.tails.set(path, tail);
     }
+    tail.mtimeMs = st.mtimeMs;
     const before = tail.items.length;
     const stops = [];
     readLines(path, st.size, tail, (row, offset) =>
       ingest(tail, row, offset, st.mtime, stops, (ts, rl) => this.recordRateLimits(ts, rl))
     );
-    const { id, sessionId, source, originator, firstUser, lastText } = tail;
+    const { id, sessionId, source, originator, firstUser } = tail;
+    const effectiveItems = tail.items.length ? tail.items : (tail.fallbackItems ?? []);
+    const lastText = tail.lastText ?? effectiveItems.findLast((i) => i.kind === 'text')?.text;
+    const effectiveFirstUser = firstUser ?? firstLine(effectiveItems.find((i) => i.role === 'user')?.text ?? '');
     if (!id) return;
     const raw = id.slice(6);
     const title = this.titles.get(raw);
@@ -381,14 +431,16 @@ export class Codex {
     const isInternalCollab =
       originator === 'codex_exec' &&
       !this.activeRuns.has(id) &&
-      internalCollabPromptRe.test(firstUser ?? '');
+      internalCollabPromptRe.test(effectiveFirstUser);
     if (source === 'subagent' || title === 'Guardian review' || isInternalCollab ||
         (sessionId && raw !== sessionId && firstUser === undefined) ||
         (lastText === undefined && !prev)) {
+      tail.filtered = true;
       if (source === 'subagent' || title === 'Guardian review' || isInternalCollab) tail.items.length = 0;
-      this.forget(id);
+      this.forget(id, path);
       return;
     }
+    tail.filtered = false;
     const isDesktop = originator === 'Codex Desktop' || source === 'vscode';
     if (isDesktop) this.desktopIds.add(id);
     // Only new lifecycle records can override a state set by spawn/close.
@@ -396,14 +448,23 @@ export class Codex {
     const state = prev?.runState === 'cancelling' && tail.state !== 'idle'
       ? 'cancelling' : tail.state ?? prev?.runState ?? 'idle';
     tail.state = undefined;
-    const added = tail.items.slice(this.transcripts.has(id) ? before : 0);
-    this.transcripts.set(id, tail.items);
+    const hadTranscript = this.transcripts.has(id);
+    const added = tail.items.slice(hadTranscript ? before : 0);
+    const merged = this.mergedItemsForId(id);
+    if (merged.length || !hadTranscript) this.transcripts.set(id, merged);
+    const mtimeIso = st.mtime.toISOString();
+    const nextUpdatedAt = !prev
+      ? mtimeIso
+      : (added.length || lifecycleChanged)
+        ? (mtimeIso > prev.updatedAt ? mtimeIso : prev.updatedAt)
+        : prev.updatedAt;
+    const latestMergedText = merged.findLast((i) => i.kind === 'text')?.text ?? lastText;
     const summary = this.update(id, {
-      title: title || prev?.title || firstUser || firstLine(lastText ?? '') || id,
+      title: title || prev?.title || effectiveFirstUser || firstLine(latestMergedText ?? '') || id,
       projectPath: tail.cwd || prev?.projectPath || '',
-      lastMessagePreview: lastText?.slice(0, 240) ?? prev?.lastMessagePreview ?? '',
+      lastMessagePreview: latestMergedText?.slice(0, 240) ?? prev?.lastMessagePreview ?? '',
       runState: state,
-      updatedAt: added.length || lifecycleChanged || !prev ? st.mtime.toISOString() : prev.updatedAt,
+      updatedAt: nextUpdatedAt,
     });
     if (added.length) this.emit('transcript.delta', { conversationId: id, items: added });
     if (!this.initialScan) {
