@@ -11,16 +11,23 @@ import { fileURLToPath } from 'node:url';
 import { BridgeError, invalid } from './auth.mjs';
 import { redact } from './approvals.mjs';
 
+export function windowsCodexBins(root, arch = process.arch) {
+  const target = arch === 'arm64' ? 'aarch64' : 'x86_64';
+  const pkg = join(root, 'node_modules', '@openai', 'codex');
+  const native = join('vendor', target + '-pc-windows-msvc', 'bin', 'codex.exe');
+  return [join(root, 'codex.exe'), join(pkg, 'node_modules', '@openai', 'codex-win32-' + arch, native), join(pkg, native)];
+}
+
 export function findCodexBin({ codexBin } = {}) {
   const paths = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
-  const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd', 'codex'] : ['codex'];
+  const windows = process.platform === 'win32';
   const candidates = [
     codexBin,
     process.env.AGY_REMOTE_CODEX_BIN,
-    ...paths.flatMap((dir) => names.map((n) => join(dir, n))),
+    ...paths.flatMap(dir => windows ? windowsCodexBins(dir) : [join(dir, 'codex')]),
     ...(process.platform === 'win32'
       ? [
-          join(process.env.APPDATA ?? '', 'npm', 'codex.cmd'),
+          ...windowsCodexBins(join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'npm')),
           join(homedir(), '.codex', 'packages', 'app-server-daemon', 'current', 'bin', 'codex.exe'),
         ]
       : [
@@ -30,7 +37,7 @@ export function findCodexBin({ codexBin } = {}) {
         ]),
   ];
   for (const file of candidates) {
-    if (!file) continue;
+    if (!file || (windows && !/\.exe$/i.test(file))) continue;
     try {
       if (!statSync(file).isFile()) continue;
       if (process.platform !== 'win32') accessSync(file, constants.X_OK);
@@ -486,7 +493,7 @@ export class Codex {
         JOIN threads t ON t.project_id=p.id WHERE t.archived=0
         UNION ALL SELECT p.id,p.name,NULL,r.path FROM projects p JOIN project_roots r ON p.id=r.project_id
         ORDER BY 4`;
-      const { stdout } = await execFileAsync('sqlite3', ['-readonly','-json',db,sql], { timeout: 3000 });
+      const stdout = await readProjectRows(db, sql);
       if (this.closed) return;
       this.projectRows = JSON.parse(stdout || '[]').sort((a,b) => (b.path?.length || 0) - (a.path?.length || 0));
       for (const id of this.summaries.keys()) this.update(id, {});
@@ -865,7 +872,30 @@ export function modelArgs(dir, model, remote = false) {
   return args;
 }
 
+// 计划任务的 PATH 可能与交互终端不同。Windows 优先用 Node 内置只读 SQLite，隔离数据库锁等待。
+export async function readProjectRows(db, sql, windows = process.platform === 'win32') {
+  const options = { timeout: 3000, maxBuffer: 16 * 1024 * 1024, windowsHide: true };
+  if (windows) {
+    const script = "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});process.stdout.write(JSON.stringify(db.prepare(process.argv[2]).all()));db.close()";
+    try {
+      return (await execFileAsync(process.execPath, ['-e', script, db, sql], options)).stdout;
+    } catch { /* 兼容没有 node:sqlite 的旧版 Node */ }
+  }
+  return (await execFileAsync('sqlite3', ['-readonly','-json',db,sql], options)).stdout;
+}
+
+function projectPathKey(input) {
+  const path = input.replace(/^\\\\\?\\/, '');
+  if (!/^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(path)) return path;
+  return path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+}
+
 export function desktopGroup(rows, raw, cwd) {
-  const match = rows.find(r => r.thread === raw) ?? rows.find(r => r.path && (cwd === r.path || cwd.startsWith(r.path + '/')));
+  const folder = projectPathKey(cwd);
+  const match = rows.find(r => r.thread === raw) ?? rows.find(r => {
+    if (!r.path) return false;
+    const root = projectPathKey(r.path);
+    return folder === root || folder.startsWith(root + '/');
+  });
   return { desktopProjectId: match?.id ?? '', desktopProjectName: match?.name ?? '最近' };
 }

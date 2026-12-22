@@ -330,14 +330,14 @@ export class Conversations {
     if (options.agyBin === false) return null;
     if (typeof options.agyBin === 'string') return options.agyBin;
     const paths = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
-    const names = process.platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy'];
+    const names = process.platform === 'win32' ? ['agy.exe'] : ['agy'];
     const candidates = [
       process.env.AGY_REMOTE_AGY_BIN,
       ...paths.flatMap((d) => names.map((n) => join(d, n))),
       ...(process.platform === 'win32'
         ? [
             join(homedir(), '.local', 'bin', 'agy.exe'),
-            join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+            join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Programs', 'Antigravity', 'bin', 'agy.exe'),
           ]
         : [
             join(homedir(), '.local/bin/agy'),
@@ -347,6 +347,7 @@ export class Conversations {
     ].filter(Boolean);
     for (const candidate of candidates) {
       try {
+        if (process.platform === 'win32' && !/\.exe$/i.test(candidate)) continue;
         if (!statSync(candidate).isFile()) continue;
         if (process.platform !== 'win32') accessSync(candidate, constants.X_OK);
         return candidate;
@@ -864,14 +865,16 @@ export class Conversations {
         agyError = redact(err.stderr || err.message || 'Failed to fetch usage').slice(0, 240);
       }
     } else {
-      agyError = 'agy CLI unavailable';
+      agyError = '主机未找到 agy CLI，请安装并登录后重启桥接服务。';
     }
+    if (!agyGroups.length && !agyError) agyError = 'agy 未返回额度，请检查 CLI 登录状态。';
     const groups = [...agyGroups, ...codexGroups];
     const value = {
       available: groups.length > 0,
       fetchedAt: new Date().toISOString(),
       description,
       groups,
+      ...(agyError ? { agyError } : {}),
       ...(groups.length === 0 && agyError ? { error: agyError } : {}),
     };
     if (groups.length > 0) this.usageCache = { at: now, value };

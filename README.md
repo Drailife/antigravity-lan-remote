@@ -146,6 +146,10 @@ cd apple/Shared && swift test
 
 桥接层（`lan-bridge`）与三引擎适配（Antigravity / Codex / DeepSeek Harness）均已兼容 Windows（Node.js 22/24+）：
 
+Windows 桥接优先使用 npm 包内原生 `codex.exe` 和 Node 内置只读 SQLite。桌面中继支持直接调用 `language_server.exe agentapi`。额度功能需要另行安装并登录 [Antigravity CLI](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli)，确认 `agy usage --json` 可用。若计划任务看不到 CLI，可将用户环境变量 `AGY_REMOTE_AGY_BIN` 指向 `agy.exe` 的绝对路径，然后重启桥接。
+
+更新已有部署时，先确认没有正在执行的任务，在仓库根目录运行 `git pull --ff-only`，重新执行 `scripts/windows/install-relay.ps1` 并重启 Antigravity 桌面端。停止再启动计划任务 `AntigravityLANRemoteBridge`，无需重新配对或重装隧道。
+
 1. **在 Windows 上启动桥接服务（默认开启局域网 HTTPS/TLS）**：
 
    ```powershell

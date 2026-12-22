@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -21,13 +22,17 @@ const DEFAULT_AGENTAPI = path.join(
   'bin',
   process.platform === 'win32' ? 'agentapi.exe' : 'agentapi'
 );
-const AGENTAPI_BIN =
-  process.env.AGENTAPI_BIN ||
-  (fs.existsSync(DEFAULT_AGENTAPI)
-    ? DEFAULT_AGENTAPI
-    : process.platform === 'win32'
-      ? 'agentapi.exe'
-      : 'agentapi');
+// Windows 的 agentapi.bat 实际转到 language_server.exe agentapi。
+// 直接以参数数组调用原生程序，避免命令解释器处理用户消息。
+const windows = process.platform === 'win32';
+const helper = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+  'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe');
+const configured = process.env.AGENTAPI_BIN;
+const AGENTAPI_BIN = (configured && (!windows || /\.exe$/i.test(configured)) && configured)
+  || (fs.existsSync(DEFAULT_AGENTAPI) ? DEFAULT_AGENTAPI
+    : windows ? (fs.existsSync(helper) ? helper : 'agentapi.exe') : 'agentapi');
+const prefix = windows && path.basename(AGENTAPI_BIN).toLowerCase() === 'language_server.exe' ? ['agentapi'] : [];
+const projectPathCache = new Map();
 
 fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 
@@ -93,7 +98,8 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
 
 async function runAgentApi(args, timeoutMs = 30000) {
   try {
-    const { stdout, stderr } = await execFileAsync(AGENTAPI_BIN, args, {
+    const { stdout, stderr } = await execFileAsync(AGENTAPI_BIN, [...prefix, ...args], {
+      windowsHide: true,
       env: process.env,
       timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
@@ -129,6 +135,77 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (req.method === 'GET' && url.pathname === '/list-conversations') {
+      const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+      const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+      if (!lsAddress || !csrfToken) {
+        return sendJson(res, 503, { ok: false, error: 'Desktop language server credentials unavailable' });
+      }
+      const resp = await fetch(`http://${lsAddress}/product.v1.ConversationService/ListConversations`, {
+        redirect: 'error',
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'connect-protocol-version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+        },
+        body: JSON.stringify({ pageSize: 100, includeArchived: false }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '');
+        return sendJson(res, 502, { ok: false, error: text || `LS returned ${resp.status}` });
+      }
+      const data = await resp.json();
+      const rawConvs = Array.isArray(data.conversations) ? data.conversations : [];
+      // Resolve unique uncached projectIds once via official agentapi get-conversation-metadata
+      const uncachedByProject = new Map();
+      for (const c of rawConvs) {
+        const pid = c.metadata?.projectId;
+        if (pid && !projectPathCache.has(pid) && !uncachedByProject.has(pid) && VALID_ID_RE.test(c.id || '')) {
+          uncachedByProject.set(pid, c.id);
+        }
+      }
+      await Promise.all(
+        [...uncachedByProject.entries()].map(async ([pid, sampleId]) => {
+          const metaRes = await runAgentApi(['get-conversation-metadata', sampleId], 8000);
+          if (!metaRes.ok || !metaRes.stdout) return;
+          try {
+            const parsed = JSON.parse(metaRes.stdout);
+            const meta = parsed?.response?.conversationMetadata?.metadata;
+            const uri =
+              meta?.workspaces?.[0]?.workspaceFolderAbsoluteUri ||
+              meta?.workspaceUris?.[0] ||
+              '';
+            if (uri.startsWith('file://')) {
+              projectPathCache.set(pid, fileURLToPath(uri));
+            } else if (uri) {
+              projectPathCache.set(pid, uri);
+            } else {
+              projectPathCache.set(pid, '');
+            }
+          } catch {}
+        })
+      );
+      const conversations = rawConvs.map((c) => {
+        const pid = c.metadata?.projectId || '';
+        return {
+          id: c.id,
+          title: c.annotations?.title || c.state?.summary || '',
+          summary: c.state?.summary || '',
+          projectId: pid,
+          ...(projectPathCache.get(pid) ? { projectPath: projectPathCache.get(pid) } : {}),
+          runState: c.state?.runState || '',
+          updateTime: c.state?.updateTime || '',
+        };
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        complete: Array.isArray(data.conversations) && !data.nextPageToken,
+        conversations,
+      });
+    }
+
     if (req.method === 'GET' && url.pathname.startsWith('/metadata/')) {
       const id = decodeURIComponent(url.pathname.slice('/metadata/'.length));
       if (!VALID_ID_RE.test(id)) {

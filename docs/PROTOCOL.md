@@ -248,3 +248,7 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 运行或等待审批时，已配对设备可调用 `POST /api/v1/conversations/{id}/cancel`。进程模式向对应子进程发送 SIGTERM，返回 `cancelled: true`，等待子进程退出。桌面模式需在手机确认，向该会话发送用户停止指令，返回 `requested: true` 只表示已请求。若检查时已空闲，则不发送指令。停止期间拒绝同一会话的待审批和后续 PreToolUse 调用，不改变其他会话的权限。
 
 桌面端收到 Stop 空闲事件或同步到空闲状态后解除拦截。60 秒未确认则恢复常规审批和实际状态，可重新请求。已在执行的操作可能继续，桌面消息可能排队。无法送达时返回错误并解除拦截，已拒绝的审批不恢复。
+
+### 主机额度
+
+`GET /api/v1/usage?refresh=1` 强制刷新。响应的 `groups` 保留可用引擎的额度。可选字符串 `agyError` 单独说明 Antigravity 查询失败原因，即使 Codex 有数据也会返回。全部不可用时保留旧字段 `error`。客户端应仅在 Antigravity 视图显示 `agyError`。
