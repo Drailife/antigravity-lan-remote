@@ -1,0 +1,121 @@
+import Foundation
+import Testing
+import AntigravityRemoteShared
+
+private let statusJSON = #"{"mode":"desk","hostName":"Mac","bridgeId":"b","onlineDeviceCount":1,"pendingApprovalCount":0,"activeConversationCount":1}"#
+private let availableJSON = #"{"codexAvailable":true,\#(statusJSON.dropFirst())"#
+private let thread = "codex:thread_1234"
+
+@Test func providerCompatibility() throws {
+    let legacy = try fixture(ConversationSummary.self, conversationJSON)
+    #expect(legacy.provider == nil)
+    #expect(legacy.effectiveProvider == .antigravity)
+    #expect(try fixture(BridgeStatus.self, statusJSON).codexAvailable == nil)
+    #expect(try fixture(BridgeStatus.self, availableJSON).codexAvailable == true)
+    for provider in AgentProvider.allCases {
+        let json = #"{"provider":"\#(provider.rawValue)",\#(conversationJSON.dropFirst())"#
+        let summary = try fixture(ConversationSummary.self, json)
+        #expect(summary.provider == provider)
+        #expect(summary.effectiveProvider == provider)
+    }
+}
+
+@Test func codexRequestBodiesAndPendingStart() async throws {
+    let http = MockHTTP { request in
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let body = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
+        switch request.url?.path {
+        case "/api/v1/conversations":
+            if body["prompt"] == "wait" {
+                #expect(body == ["prompt": "wait", "provider": "codex"])
+                return (200, #"{"ok":true,"provider":"codex","pending":true}"#)
+            }
+            #expect(body == ["prompt": "start", "provider": "codex", "title": "Title",
+                             "cwd": "/work dir", "sandbox": "read-only"])
+            return (200, #"{"ok":true,"provider":"codex","conversationId":"\#(thread)"}"#)
+        case "/api/v1/conversations/\(thread)/cancel":
+            #expect(body.isEmpty)
+            #expect(request.httpBody == Data("{}".utf8))
+            return (200, #"{"ok":true,"cancelled":true}"#)
+        default:
+            Issue.record("Unexpected URL \(request)")
+            return (404, "{}")
+        }
+    }
+    let client = LanBridgeClient(profile: testProfile, httpTransport: http)
+    let id = try await client.createConversation(prompt: "start", title: "Title", provider: .codex,
+                                                 cwd: "/work dir", sandbox: "read-only")
+    #expect(id == thread)
+    #expect(try await client.createConversation(prompt: "wait", provider: .codex) == nil)
+    try await client.cancelConversation(id: thread)
+    #expect(await http.requests.count == 3)
+}
+
+@Test func codexMutationsNeverFailOver() async {
+    let http = MockHTTP { _ in throw URLError(.timedOut) }
+    let client = LanBridgeClient(profile: testProfile, httpTransport: http)
+    await #expect(throws: BridgeClientError.self) { try await client.cancelConversation(id: thread) }
+    await #expect(throws: BridgeClientError.self) { try await client.createConversation(prompt: "x", provider: .codex) }
+    let requests = await http.requests
+    #expect(requests.map { $0.url?.host } == [testProfile.lanHost, testProfile.lanHost])
+}
+
+@MainActor @Test func codexStoreRefreshForwardingAndReset() async throws {
+    let http = MockHTTP { request in
+        switch request.url?.path {
+        case "/api/v1/status": return (200, availableJSON)
+        case "/api/v1/approvals": return (200, #"{"approvals":[]}"#)
+        case "/api/v1/devices": return (200, #"{"devices":[]}"#)
+        case "/api/v1/rules": return (200, rulesJSON)
+        case "/api/v1/notifications":
+            return (200, #"{"bark":{"enabled":false,"serverUrl":"","deviceKey":"","group":"","sound":"","notifyOnApproval":false,"notifyOnTaskStopped":false,"notifyOnQuestion":false,"notifyOnError":false}}"#)
+        case "/api/v1/conversations":
+            if request.httpMethod == "GET" { return (200, #"{"conversations":[]}"#) }
+            let body = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
+            #expect(body == ["prompt": "x", "title": "t", "provider": "codex", "cwd": "/tmp", "sandbox": "read-only"])
+            return (200, #"{"ok":true,"pending":true}"#)
+        case "/api/v1/conversations/\(thread)/cancel":
+            return (200, #"{"ok":true,"cancelled":true}"#)
+        default: return (404, "{}")
+        }
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, _ in
+        LanBridgeClient(profile: p, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    #expect(!store.codexAvailable)
+    store.connect(profile: testProfile)
+    await store.refreshAll()
+    #expect(store.codexAvailable)
+    let created = await store.createConversation(prompt: "x", title: "t", provider: .codex, cwd: "/tmp", sandbox: "read-only")
+    #expect(created)
+    #expect(await store.cancelConversation(id: thread))
+    #expect(await http.requests.filter { $0.httpMethod == "POST" }.count == 2)
+    store.disconnect()
+    #expect(!store.codexAvailable)
+    #expect(await store.cancelConversation(id: thread) == false)
+    #expect(await store.createConversation(prompt: "x") == false)
+}
+
+@MainActor @Test func codexStoreIgnoresLateResponsesAfterDisconnect() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    let http = MockHTTP { request in
+        for await _ in gate.stream { break }
+        if request.url?.path == "/api/v1/status" { return (200, availableJSON) }
+        return (409, #"{"error":{"code":"NOT_CANCELLABLE","message":"Already done"}}"#)
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, _ in
+        LanBridgeClient(profile: p, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    let refresh = Task { await store.refreshAll() }
+    let cancel = Task { await store.cancelConversation(id: thread) }
+    try await eventually { await http.requests.count == 2 }
+    store.disconnect()
+    gate.continuation.finish()
+    await refresh.value
+    #expect(await cancel.value == false)
+    #expect(!store.codexAvailable)
+    #expect(store.lastError == nil)
+}

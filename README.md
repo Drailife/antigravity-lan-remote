@@ -1,92 +1,214 @@
-# Antigravity LAN Remote (`antigravity-lan-remote`)
+# Antigravity Remote (`antigravity-lan-remote`)
 
-一款运行在**局域网内**（零 Google 中继依赖、不挑代理节点）的 **Antigravity 远程监控与操控系统**，由三部分组成：
-
-1. **Mac 端 Antigravity 插件（Plugin）**：基于 Antigravity 官方 **Sidecar + Lifecycle Hooks + `agentapi` + `ConversationService` + 可选 MCP**，在本机局域网暴露 HTTP/WebSocket 桥接服务与 Bonjour 服务发现。
-2. **iOS App（iPhone）**：实时查看 Antigravity 会话状态与流式输出、审批工具执行、向现有会话发送追问、发起新任务、管理自动放行/审批过滤规则。
-3. **watchOS App（Apple Watch）**：抬腕查看运行进度、接收任务完成/阻塞提醒、**一键点击 `Approve` / `Deny` / `回电脑审`**、语音回复追问。
+一款让你在 **iPhone** 上随时查看、控制并审批 Mac 上 **Antigravity**、**OpenAI Codex**（桌面端 & CLI）与 **DeepSeek Harness (`dsh`)** 任务的远程客户端与桥接系统，支持 **局域网 HTTPS/WSS 证书指纹锁定直连** 与 **自建公网 VPS 加密反向隧道**。
 
 > [!NOTE]
-> 已按 Phase 1–4 完成全栈实现（Mac 插件 Sidecar + Hooks + MCP `ask_remote_user` + Aux Pane Web UI + `apple/Shared` SwiftPM + iOS / watchOS / WidgetKit 表盘组件）。接口契约见 [`SPEC.md`](./SPEC.md) 与 `docs/`。
+> 本项目在原版局域网远程控制基础上深度增强，新增了 Codex 桌面端/CLI 与 DeepSeek Harness (`dsh`) 三引擎支持、自建 VPS 公网加密通道、局域网 TLS 自动指纹锁定、图文收发与全屏缩放、双引擎额度监控与会话内查询、高危审批安全放行、会话归档/删除、草稿持久化与 Bark 离线推送等完整体验。
 
-## 快速开始与验证
+---
 
-### 1. 运行自动化测试
+## 核心特性
+
+- **三引擎统一管理**：同时接管 Mac 上的 **Antigravity**（Desktop + CLI）、**OpenAI Codex**（Desktop App + CLI）与 **DeepSeek Harness (`dsh`)**（原生增量解析多帧 Zstd 会话日志，支持新建/追问/停止/归档/删除），按项目文件夹分组展示、置顶与搜索，自动过滤内部子会话。
+- **全链路加密通信**：
+  - **局域网（LAN）**：支持 `AGY_REMOTE_TLS=1` 自动签发持久化 P-256 证书，iOS 端锁定 SHA-256 证书指纹（HTTPS/WSS），防公共 Wi-Fi 窃听与劫持；
+  - **公网远程（可选）**：通过自有 VPS（Caddy 自动申请 HTTPS 证书 + 受限 SSH 反向隧道 + 隔离回环端口 `127.0.0.1:18766` + `X-Remote-Proxy-Secret` 校验）实现无域名、跨外网安全访问；通过 VPS HTTPS 认证后还可自动同步并锁定 Mac 的局域网证书指纹。
+- **原生级移动端交互**：
+  - 实时流式 Markdown 渲染、代码块一键复制、连续工具调用自动折叠；
+  - 双向图片支持：手机相册上传图片给 AI、自动识别 AI 截屏与生成图（支持缩略图省流 + 点开无缝加载高清原图 + 原生双指缩放与保存）；
+  - 模型与思考深度（`Low / Medium / High / XHigh`）分离选择，按会话持久化并在会话内提示切换；
+  - 一键调用已安装的 **Skill（`/ Skill`）**：自动发现本机插件与自定义 Skill，置顶推荐 `/codex-swarm`、`/codex-collab`、`/grill-me` 等协作开发工作流，支持搜索与无损插入草稿；
+  - 未发送文字与图片草稿按会话自动持久化、支持待发图片全屏预览与删除。
+- **双引擎额度监控与告警**：Antigravity（Gemini / Claude & GPT）与 Codex Pro 额度严格拆分展示；支持在会话输入框上方一键开关 **「额度查询」** 卡片，以及低额度/用尽自动横幅提醒。
+- **项目文件远程查看（严格省流限额）**：支持在手机端直接浏览任意项目目录、查看源码/Markdown/日志与图片，**硬性限制纯文本文件 ≤ 5 MB（自动 gzip 压缩）、图片 ≤ 10 MB（优先加载缩略图，可按需看原图）**，自动跳过 `node_modules`/`.git` 并屏蔽 `.env`/`*.pem`/`*.key` 等敏感凭证文件。
+- **精细化审批与离线推送**：支持「安全自动放行（仅拦截高危命令与跨工作区写入）」、自定义正则规则、以及 **Bark** 离线系统推送（待审批 / 任务完成 / AI 提问 / 异常中断）。
+
+---
+
+## 系统架构
+
+```text
+iPhone (Antigravity Remote iOS App)
+  ├── [同局域网] ── HTTPS / WSS (SHA-256 证书指纹锁定) ───────────▶ Mac LAN Bridge (:18765)
+  └── [外网/蜂窝] ─ HTTPS / WSS (VPS Caddy + Let's Encrypt)
+                        └── SSH Ed25519 反向隧道 (无 Shell) ─────▶ Mac Remote Listener (127.0.0.1:18766)
+                                                                        ├── Antigravity Relay Sidecar (agentapi)
+                                                                        ├── Codex Daemon / CLI (unix:// & rollout)
+                                                                        ├── DeepSeek Harness (dsh headless & zstd sessions)
+                                                                        └── Lifecycle Hooks / MCP / Bark Push
+```
+
+---
+
+## 快速开始
+
+### 1. 环境准备
+
+- **Mac**：macOS 14+，已安装 Node.js 20+、Xcode 16+、[`xcodegen`](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），以及 Antigravity 和/或 Codex CLI。
+- **iPhone**：iOS 17+（开启「开发者模式」）。
+
+### 2. 运行自动化测试（验证环境）
 
 ```bash
-# Mac 端 Sidecar、Hooks 与 MCP 单元测试 + 端到端测试（28 项，零外部 npm 依赖）
+# Mac 端 Sidecar、Hooks、MCP 与 Codex 桥接测试（78 项，零外部 npm 依赖）
 ./plugin/hooks/run-node.sh --test ./plugin/sidecars/lan-bridge/test/*.test.mjs
 
-# Apple Shared Swift Package 单元测试（17 项，Swift 6）
+# Apple Shared SwiftPM 单元测试（43 项，Swift 6）
 cd apple/Shared && swift test
 ```
 
-### 2. 安装 Mac 端 Antigravity 插件
+### 3. 安装并启动 Mac 端服务
 
 ```bash
-# 默认软链安装至 ~/.gemini/config/plugins/antigravity-lan-remote 并安全备份/合并 config.json
+# 安装插件至 ~/.gemini/config/plugins/antigravity-lan-remote 并安全合并配置
 ./scripts/install-plugin.sh --symlink
 
-# 如需通过手机发起新会话（agentapi new-conversation），可指定默认 projectId：
-./scripts/install-plugin.sh --symlink --project-id <your-project-id>
-
-# 卸载：
+# 如需卸载：
 ./scripts/uninstall-plugin.sh
 ```
 
-重启或重载 Antigravity 后，右侧 Aux Pane 将出现 **LAN Remote** 面板（也可直接访问 `http://127.0.0.1:18765`），点击 **添加设备** 即可展示二维码与 6 位配对码。
+**推荐开启局域网 HTTPS/WSS 加密（防公共 Wi-Fi 明文风险）**：
+在启动 `lan-bridge` 时设置环境变量 `AGY_REMOTE_TLS=1`（或在你的 `LaunchAgent` plist 中加入 `<key>AGY_REMOTE_TLS</key><string>1</string>`），桥接服务会自动生成并持久化 `tls-identity.json`，并在配对二维码中携带 SHA-256 证书指纹。
 
-### 3. 生成并运行 iOS + watchOS 工程
+启动后，在 Antigravity 右侧打开 **LAN Remote** 面板（或浏览器访问 `https://127.0.0.1:18765` / `http://127.0.0.1:18765`），点击 **添加设备** 即可显示配对二维码与 6 位动态配对码。
 
-```bash
-cd apple
-xcodegen generate
-open AntigravityLANRemote.xcodeproj
-```
+### 4. 编译并安装 iOS App
 
-> 若尚未安装 `xcodegen`，可通过 `brew install xcodegen` 安装；本地 SwiftPM 模块（`apple/Shared`）与三端 SwiftUI 源码均已在 Swift 6 严格并发模式下通过 iOS 17+ / watchOS 10+ SDK 编译检查。
+1. 复制签名模板并填入你自己的 Apple Team ID 与 Bundle ID（`apple/Local.xcconfig` 已加入 `.gitignore`，不会提交到 Git）：
+
+   ```bash
+   cp apple/Local.xcconfig.example apple/Local.xcconfig
+   # 编辑 apple/Local.xcconfig，填入 DEVELOPMENT_TEAM 和 PRODUCT_BUNDLE_IDENTIFIER
+   ```
+
+2. 生成 Xcode 工程并运行：
+
+   ```bash
+   cd apple
+   xcodegen generate
+   open AntigravityLANRemote.xcodeproj
+   ```
+
+   在 Xcode 中选中 `AntigravityRemoteiOS` Target → `Signing & Capabilities` 选择你的开发团队后，即可直接运行到你的 iPhone；也可以使用命令行指定 `Local.xcconfig` 编译安装：
+
+   ```bash
+   xcodebuild -project AntigravityLANRemote.xcodeproj \
+     -scheme AntigravityRemoteiOS \
+     -xcconfig Local.xcconfig \
+     -destination "id=<你的iPhone_UDID>" \
+     -allowProvisioningUpdates build
+   ```
+
+3. 打开 iPhone 上的 **Antigravity Remote** → **设置 → 添加 / 配对 Mac**，扫描 Mac 端二维码完成绑定。
+
+---
+
+## 可选进阶配置
+
+### 1. 配置公网 VPS 远程访问（外出随时可控）
+
+如果你有一台公网 Linux VPS（假设公网 IP 为 `203.0.113.10`，开放 `443` 端口），可以按最小权限搭建纯加密通道（详细设计见 [`docs/VPS_REMOTE_SPEC.md`](./docs/VPS_REMOTE_SPEC.md)）：
+
+1. **Mac 端创建隔离远程配置** `~/.gemini/antigravity/sidecar_data/antigravity-lan-remote/lan-bridge/data/remote-proxy.json`（权限 `0600`）：
+
+   ```json
+   {
+     "enabled": true,
+     "host": "127.0.0.1",
+     "port": 18766,
+     "secret": "<替换为随机生成的64位十六进制密钥>",
+     "publicOrigin": "https://203.0.113.10"
+   }
+   ```
+
+2. **VPS 端配置受限隧道账号与 Caddy HTTPS 反代**：
+   - 创建专用无 Shell 账号 `agy-tunnel`，在 `authorized_keys` 中限制 `restrict,port-forwarding,permitlisten="127.0.0.1:18766"`；
+   - Caddy 反向代理 `/api/v1/*` 与 `/ws` 到 `127.0.0.1:18766`，注入 `X-Remote-Proxy-Secret`，同时拦截 `/api/v1/local/*`、`/api/v1/pair`、`/ui/*` 返回 `403`；
+   - VPS 的 SSH 建议锁定 `PermitRootLogin no` 与 `PasswordAuthentication no`。
+3. **Mac 端建立持久化 SSH 反向隧道**：
+
+   ```bash
+   ssh -N -T -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+     -i ~/.ssh/agy_remote_tunnel_ed25519 \
+     -R 127.0.0.1:18766:127.0.0.1:18766 \
+     agy-tunnel@203.0.113.10
+   ```
+
+4. **iPhone 端填写公网地址**：进入 **设置 → 点击 Mac 右侧网络图标 → 网络与远程设置**，填入 `203.0.113.10` 和端口 `443`，测试通过后保存。
+
+### 2. 配置 Bark 离线推送
+
+1. 在 iPhone App Store 搜索下载 **「Bark - 给你的手机发推送」**（开发者：`Finb`）并允许通知；
+2. 复制 Bark 首页显示的专属地址（如 `https://api.day.app/<your-key>/`）；
+3. 在 **Antigravity Remote → 设置 → Bark 离线推送** 中启用并粘贴链接，点击「测试推送」验证即可。
+
+### 3. Windows 部署与 Mac + Windows 双机同时在线
+
+桥接层（`lan-bridge`）与三引擎适配（Antigravity / Codex / DeepSeek Harness）均已兼容 Windows（Node.js 22/24+）：
+
+1. **在 Windows 上启动桥接服务（默认开启局域网 HTTPS/TLS）**：
+
+   ```powershell
+   # 前台测试运行
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\start-bridge.ps1
+
+   # 注册 Windows 任务计划程序，开机静默后台常驻
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\install-tasks.ps1
+   ```
+
+2. **在 iPhone 上同时绑定两台电脑**：
+   - 打开 Windows 浏览器访问 `https://127.0.0.1:18765` → 点击 **添加设备**；
+   - 在 iPhone App 的 **设置 → 添加 / 配对 Mac（或 PC）** 扫码绑定；之后可在设置页一键切换控制 Mac 或 Windows。
+3. **Mac + Windows 共用同一台公网 VPS（零冲突）**：
+   - 在 VPS 上为第二台电脑单独开一个 HTTPS 端口（例如 `8443`）并反代至独立回环端口（例如 `127.0.0.1:18767`）+ 独立 SSH 隧道密钥与 `X-Remote-Proxy-Secret`；
+   - 在 Windows 上使用 `install-tasks.ps1 -VpsHost 203.0.113.10 -SshKeyPath "$env:USERPROFILE\.ssh\agy_remote_win_ed25519" -VpsTunnelPort 18767` 注册常驻隧道，iPhone 端对应主机填写端口 `8443` 即可与 Mac 同时在线互不干扰。
+
+---
+
+## 安全说明
+
+- **设备凭证**：配对生成 256-bit 随机 `deviceToken` 存入 iOS Keychain；Mac 端仅存 SHA-256 哈希并以恒定时间校验。
+- **公网隔离**：公网入口（`127.0.0.1:18766`）强制禁用设备配对、禁用本地管理页，并要求每个请求（含 `/api/v1/health`）同时通过代理密钥与设备 Token 校验。
+- **公共 Wi-Fi 防护**：开启 Mac 端 `AGY_REMOTE_TLS=1` 后，局域网流量强制走证书指纹锁定 HTTPS/WSS；若在未启用 LAN TLS 的环境下连接陌生公共 Wi-Fi，建议在 App 中将连接策略切换为 **「仅远程 VPS」**。
+
+---
+
+## 常见问题与已知限制
+
+- **手机新建「Codex 桌面端」会话时，为什么 Mac Codex 桌面端侧边栏会把它放到另一个文件夹下？**
+  - 这是官方 `codex exec --remote unix://` 的接口限制：在 `--remote` 模式下，Codex CLI 不允许传入 `-C <工作目录>` 参数，因此 Mac 端 Codex Desktop 会把远程新建的会话默认归类到桌面端最近活跃的项目目录下。
+  - **实际执行与手机端分组均正确**：桥接层会在首条提示词中附加 `[工作目录: <所选路径>]` 引导 Codex 在你选择的文件夹内实际读写文件，且手机端列表会自动解析该路径并归到对应文件夹下。
+  - 如果你希望底层工作目录严格绑定且不依赖桌面端侧边栏，新建会话时选择 **「Codex (CLI)」** 模式即可（原生支持 `-C`）。
+- **手机给 Antigravity 发送图片时，为什么 Mac 桌面端用户气泡显示的是本地路径？**
+  - 官方公开的 `agentapi send-message` 命令行目前仅接受纯文本参数，暂无图片附件参数；因此手机上传图片后会先保存到 Mac 本地目录并附带路径提示供 AI 通过 `read_file` 查看。手机端会自动将其渲染为图片卡片，不影响 AI 识图。
+
+---
 
 ## 文档索引
 
-| 文档 | 内容说明 |
+| 文档 | 说明 |
 | :--- | :--- |
-| [`AGENTS.md`](./AGENTS.md) | 给接手 Agent 的开发准则、环境信息、严格约束与验收要求 |
-| [`docs/PRD.md`](./docs/PRD.md) | 产品需求、核心使用场景（P0/P1/P2）、过滤策略与安全模型 |
-| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | 整体架构与 Antigravity 官方插件/Sidecar/Hook/`agentapi`/MCP 精确规范 |
-| [`docs/PROTOCOL.md`](./docs/PROTOCOL.md) | Mac Sidecar ↔ iOS / watchOS 的 REST API、WebSocket 事件与审批状态机 |
-| [`docs/IOS_WATCH_SPEC.md`](./docs/IOS_WATCH_SPEC.md) | iOS + Apple Watch 架构（含 WatchConnectivity 与直连策略）、页面设计与交互规范 |
-| [`docs/IMPLEMENTATION_PLAN.md`](./docs/IMPLEMENTATION_PLAN.md) | 分阶段里程碑（Phase 1–4）、任务拆解与可验证的验收标准 |
+| [`AGENTS.md`](./AGENTS.md) | 架构约定、开发规范与验收要求 |
+| [`docs/PRD.md`](./docs/PRD.md) | 产品需求、使用场景与过滤策略 |
+| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | Mac 插件 / Sidecar / Hooks / `agentapi` / MCP 架构 |
+| [`docs/PROTOCOL.md`](./docs/PROTOCOL.md) | REST API、WebSocket 事件与审批状态机协议 |
+| [`docs/VPS_REMOTE_SPEC.md`](./docs/VPS_REMOTE_SPEC.md) | 公网 VPS 反向隧道隔离端口与安全规范 |
+| [`docs/IOS_WATCH_SPEC.md`](./docs/IOS_WATCH_SPEC.md) | iOS / watchOS 客户端设计与交互规范 |
 
-## 目标仓库目录结构（供实现阶段参考）
+## 仓库目录结构
 
 ```text
 antigravity-lan-remote/
 ├── README.md
-├── AGENTS.md
-├── docs/
-│   ├── PRD.md
-│   ├── ARCHITECTURE.md
-│   ├── PROTOCOL.md
-│   ├── IOS_WATCH_SPEC.md
-│   └── IMPLEMENTATION_PLAN.md
-├── plugin/                          # Antigravity 插件本体（可安装至 ~/.gemini/config/plugins/）
-│   ├── plugin.json
-│   ├── hooks.json
-│   ├── mcp_config.json              # Phase 4: 可选 ask_remote_user MCP 工具
-│   ├── rules/
-│   │   └── AGENTS.md
-│   ├── hooks/
-│   │   ├── pre-tool-use.mjs
-│   │   ├── post-tool-use.mjs
-│   │   └── stop.mjs
-│   └── sidecars/
-│       └── lan-bridge/
-│           ├── sidecar.json
-│           ├── package.json
-│           └── src/
+├── docs/                            # 架构、协议、VPS 远程与移动端设计文档
+├── scripts/                         # Mac 插件安装/卸载脚本
+├── plugin/                          # Antigravity 插件本体（Sidecar + Hooks + MCP）
+│   ├── hooks/                       # pre-tool-use / post-tool-use / stop
+│   └── sidecars/lan-bridge/         # Node 桥接服务（LAN/Remote/Codex/Bark/TLS）
 └── apple/                           # iOS + watchOS 工程（SwiftUI + SwiftPM / XcodeGen）
-    ├── project.yml                  # 推荐使用 XcodeGen 声明，避免手改 .xcodeproj
-    ├── Shared/                      # 跨 iOS / watchOS 共享模型、协议、加密与状态机
-    ├── iOSApp/                      # iPhone 客户端
-    └── WatchApp/                    # Apple Watch 客户端 + WidgetKit 表盘组件
+    ├── project.yml                  # 通用 XcodeGen 工程描述（不含个人签名）
+    ├── Local.xcconfig.example       # 本地签名配置模板（复制为 Local.xcconfig 使用）
+    ├── Shared/                      # 跨端协议、TLS 证书锁定、状态机与单元测试
+    ├── iOSApp/                      # iPhone 客户端与自定义 App Icon
+    └── WatchApp/                    # Apple Watch 客户端与 WidgetKit 组件
 ```

@@ -24,13 +24,11 @@ struct ApprovalsView: View {
                     Section("远程确认（MCP）") {
                         ForEach(store.pendingQuestions) { question in
                             RemoteQuestionCard(question: question) { option, freeText in
-                                Task {
-                                    _ = await store.answerQuestion(
-                                        id: question.id,
-                                        selectedOption: option,
-                                        freeText: freeText
-                                    )
-                                }
+                                await store.answerQuestion(
+                                    id: question.id,
+                                    selectedOption: option,
+                                    freeText: freeText
+                                )
                             }
                         }
                     }
@@ -105,7 +103,7 @@ struct ApprovalsView: View {
                     }
                 }
             }
-            .navigationTitle("审批")
+            .toolbar(.hidden, for: .navigationBar)
             .refreshable {
                 await store.refreshAll()
             }
@@ -157,6 +155,27 @@ struct ApprovalsView: View {
                 .frame(width: 124)
                 .disabled(store.activeProfile == nil)
             }
+
+            if let rules = store.rules {
+                Toggle(isOn: Binding(
+                    get: { rules.autoApproveSafe },
+                    set: { enabled in
+                        Task { _ = await store.setAutoApproveSafe(enabled) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("自动审批（仅拦截高危命令）", systemImage: "bolt.shield.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(rules.autoApproveSafe ? .indigo : .primary)
+                        Text(rules.autoApproveSafe
+                             ? "已开启：仅 rm / sudo / force push / reset --hard 等高危命令需要审批"
+                             : "已关闭：普通写操作与未加白命令会推送到此处审批")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(.indigo)
+            }
         }
     }
 
@@ -171,9 +190,9 @@ struct ApprovalsView: View {
     private var connectionDescription: String {
         switch store.connectionState {
         case let .connected(endpoint):
-            return "已直连 \(endpoint)"
+            return "\(store.connectionChannelLabel) 已连接 · \(endpoint)"
         case .connecting:
-            return "正在连接局域网 Bridge…"
+            return "正在连接 Mac Bridge…"
         case let .reconnecting(attempt):
             return "重连中（第 \(attempt) 次）…"
         case .disconnected:
@@ -269,13 +288,13 @@ struct ApprovalCardView: View {
                     }
                     .buttonStyle(.bordered)
                 }
-                .disabled(isBusy)
+                .disabled(isBusy || remaining <= 0)
 
                 Button("放行并记住此规则") {
                     onApprove(true)
                 }
                 .font(.caption)
-                .disabled(isBusy)
+                .disabled(isBusy || remaining <= 0)
             }
             .padding(10)
             .overlay(
@@ -302,8 +321,9 @@ struct ApprovalCardView: View {
 
 struct RemoteQuestionCard: View {
     let question: RemoteQuestion
-    let onAnswer: (String?, String?) -> Void
+    let onAnswer: (String?, String?) async -> Bool
     @State private var freeText = ""
+    @State private var isSubmitting = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -311,24 +331,38 @@ struct RemoteQuestionCard: View {
                 .font(.subheadline.bold())
             ForEach(question.options, id: \.self) { option in
                 Button {
-                    onAnswer(option, nil)
+                    guard !isSubmitting else { return }
+                    isSubmitting = true
+                    Task {
+                        _ = await onAnswer(option, nil)
+                        isSubmitting = false
+                    }
                 } label: {
                     Text(option)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(isSubmitting)
             }
             if question.allowFreeText {
                 HStack {
                     TextField("自定义回复…", text: $freeText)
                         .textFieldStyle(.roundedBorder)
-                    Button("发送") {
+                        .disabled(isSubmitting)
+                    Button(isSubmitting ? "发送中…" : "发送") {
                         let text = freeText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !text.isEmpty else { return }
-                        onAnswer(nil, text)
-                        freeText = ""
+                        guard !text.isEmpty, !isSubmitting else { return }
+                        isSubmitting = true
+                        Task {
+                            let ok = await onAnswer(nil, text)
+                            if ok && freeText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                                freeText = ""
+                            }
+                            isSubmitting = false
+                        }
                     }
                     .buttonStyle(.bordered)
+                    .disabled(isSubmitting || freeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }

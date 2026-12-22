@@ -19,7 +19,7 @@ public struct CertificatePinningValidator: Sendable {
         SHA256.hash(data: derData).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func validFingerprint(_ pin: String) -> Bool {
+    public static func validFingerprint(_ pin: String) -> Bool {
         pin.utf8.count == 64 && pin.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
@@ -159,6 +159,7 @@ public enum BridgeClientError: Error, LocalizedError, Sendable, Equatable {
         case 404: return .notFound(message)
         case 409 where detail?.code == "APPROVAL_ALREADY_RESOLVED": return .approvalAlreadyResolved
         case 503 where detail?.code == "AGENTAPI_UNAVAILABLE": return .agentApiUnavailable(message)
+        case 502, 503, 504: return .network(message)
         default:
             if let code = detail?.code, code.hasPrefix("PAIR_CODE_") { return .pairError(code: code, message: message) }
             return .invalidRequest(message)

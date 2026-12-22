@@ -41,23 +41,23 @@ extension LanBridgeClient {
     }
 
     private func runStream(id: UUID, output: AsyncStream<BridgeEventNotification>.Continuation) async {
-        var host = endpoint
+        var current = endpoint
         var attempt = 0
         while streamID == id && !Task.isCancelled {
-            let transport = makeSocket()
+            let transport = makeSocket(for: current)
             var heartbeat: Task<Void, Never>?
             var opened = false
             do {
-                let request = try authenticatedRequest(host: host, path: ["ws"], webSocket: true)
+                let request = try authenticatedRequest(endpoint: current, path: ["ws"], webSocket: true)
                 // Cancellation must also close a socket whose handshake is still suspended.
                 try await withTaskCancellationHandler {
                     try await transport.connect(request: request)
                 } onCancel: { Task { await transport.close() } }
                 try Task.checkCancellation()
                 opened = true
-                endpoint = host
+                endpoint = current
                 socket = transport
-                output.yield(.connectionState(.connected(endpoint: host)))
+                output.yield(.connectionState(.connected(endpoint: current.host)))
                 for conversation in subscriptions.sorted() {
                     if subscriptions.contains(conversation) {
                         try await Self.send(.subscribe(conversationId: conversation), to: transport)
@@ -95,11 +95,11 @@ extension LanBridgeClient {
                 if !(opened && failure is CancellationError) {
                     guard case BridgeClientError.network = failure, !(error is DecodingError) else { break }
                 }
-                if let next = fallback(after: host) {
-                    host = next
+                if let next = fallback(after: current) {
+                    current = next
                     if !opened { continue }
                 } else {
-                    host = profile.lanHost
+                    current = orderedEndpoints().first ?? endpoint
                 }
                 attempt += 1
                 output.yield(.connectionState(.reconnecting(attempt: attempt)))

@@ -172,9 +172,14 @@ function makeMatrix(version, codewords) {
   }
 
   const aligns = ALIGNMENT_PATTERNS[version];
-  for (const r of aligns) {
-    for (const c of aligns) {
-      if (isFunc[r][c]) continue;
+  for (let ai = 0; ai < aligns.length; ai++) {
+    for (let aj = 0; aj < aligns.length; aj++) {
+      // Only skip the three corner positions occupied by finder patterns
+      if ((ai === 0 && aj === 0) || (ai === 0 && aj === aligns.length - 1) || (ai === aligns.length - 1 && aj === 0)) {
+        continue;
+      }
+      const r = aligns[ai];
+      const c = aligns[aj];
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
@@ -262,7 +267,7 @@ function renderQrSvg(text) {
   const codewords = buildDataCodewords(bytes, version);
   const matrix = makeMatrix(version, codewords);
   const size = matrix.length;
-  const quiet = 2;
+  const quiet = 4;
   const dim = size + quiet * 2;
   const paths = [];
   for (let r = 0; r < size; r++) {

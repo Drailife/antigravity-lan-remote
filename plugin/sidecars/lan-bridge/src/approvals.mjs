@@ -7,6 +7,7 @@ import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 const defaults = {
   autoAllowReadOnly: true,
   respectHostTurboMode: true,
+  autoApproveSafe: false,
   readOnlyTools: [
     'read_file',
     'view_file',
@@ -54,7 +55,7 @@ function validate(rules, override = false) {
     } else if (key === 'readOnlyTools') {
       if (!Array.isArray(value) || !value.every((s) => typeof s === 'string'))
         throw invalid('Expected tool names');
-    } else if (key === 'autoAllowReadOnly' || key === 'respectHostTurboMode') {
+    } else if (key === 'autoAllowReadOnly' || key === 'respectHostTurboMode' || key === 'autoApproveSafe') {
       if (typeof value !== 'boolean') throw invalid('Expected boolean');
     } else if (!override && key === 'projectOverrides' && record(value)) {
       for (const project of Object.values(value)) validate(project, true);
@@ -228,12 +229,15 @@ export class Approvals {
         (p) => matches(p) && (!defaults.allowCommandPatterns.includes(p) || defaultReadOnly(command))
       );
     if (readOnly || allowed) return { decision: 'allow', reason: 'Auto-allowed by LAN Remote rule' };
+    const writing = /write|edit|replace|patch|delete|create/i.test(toolName);
+    const highRiskCommand = patterns('highRiskPatterns').some(matches);
+    const high = highRiskCommand || (writing && outside(path, hook.cwd, roots));
+    if ((override.autoApproveSafe ?? this.rules.autoApproveSafe) && !high) {
+      return { decision: 'allow', reason: 'Auto-approved non-high-risk action' };
+    }
     if (this.mode === 'desk') return { decision: 'ask', reason: 'Desk mode active' };
     if (this.requireOnlineClient && !this.online())
       return { decision: 'ask', reason: 'No remote client online' };
-    const writing = /write|edit|replace|patch|delete|create/i.test(toolName);
-    const high =
-      patterns('highRiskPatterns').some(matches) || (writing && outside(path, hook.cwd, roots));
     const safeArgs = cleanArgs(args);
     const preview = redact(target || toolName + ' ' + JSON.stringify(safeArgs)).slice(0, 240);
     const now = Date.now();
@@ -289,7 +293,18 @@ export class Approvals {
     }
     if (rememberRule === true && decision === 'allow') {
       const key = entry.command ? 'allowCommandPatterns' : 'readOnlyTools';
-      const value = entry.command ? '^' + RegExp.escape(entry.command) + '$' : entry.approval.toolName;
+      const value = entry.command
+        ? '^' +
+          (typeof RegExp.escape === 'function'
+            ? RegExp.escape(entry.command)
+            : entry.command
+                .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+                .replace(/\n/g, '\\n')
+                .replace(/\r/g, '\\r')
+                .replace(/\u2028/g, '\\u2028')
+                .replace(/\u2029/g, '\\u2029')) +
+          '$'
+        : entry.approval.toolName;
       this.updateRules({ [key]: [...new Set([...this.rules[key], value])] });
     }
     return this.resolve(

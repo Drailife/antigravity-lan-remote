@@ -3,11 +3,13 @@ import Foundation
 public actor LanBridgeClient {
     let profile: HostProfile
     let platform: String
-    let http: any HTTPTransport
-    let makeSocket: @Sendable () -> any WebSocketTransport
+    private let injectedHTTP: (any HTTPTransport)?
+    private let socketFactory: (@Sendable () -> any WebSocketTransport)?
+    private var sessions: [String?: SessionHTTP] = [:]
+    private let endpoints: [BridgeEndpoint]
     let baseDelay: Double
     let heartbeatInterval: Double
-    var endpoint: String
+    var endpoint: BridgeEndpoint
     var streamID: UUID?
     var continuation: AsyncStream<BridgeEventNotification>.Continuation?
     var connectionTask: Task<Void, Never>?
@@ -19,14 +21,58 @@ public actor LanBridgeClient {
                 baseReconnectDelaySeconds: Double = 1.0, heartbeatIntervalSeconds: Double = 15.0) {
         self.profile = profile
         self.platform = platform
-        endpoint = profile.lanHost
-        http = httpTransport ?? SessionHTTP(pin: profile.tlsFingerprint)
-        makeSocket = wsTransportFactory ?? { SessionWebSocket(pin: profile.tlsFingerprint) }
+        endpoints = Self.candidates(for: profile)
+        endpoint = endpoints.first ?? BridgeEndpoint(host: profile.lanHost, port: profile.port,
+                                                     useTLS: profile.useTLS, tlsFingerprint: profile.tlsFingerprint)
+        injectedHTTP = httpTransport
+        socketFactory = wsTransportFactory
         baseDelay = min(30, max(0.001, baseReconnectDelaySeconds))
         heartbeatInterval = max(0.001, heartbeatIntervalSeconds)
     }
 
-    public func activeEndpointHost() -> String { endpoint }
+    private static func candidates(for profile: HostProfile) -> [BridgeEndpoint] {
+        var hosts = [profile.lanHost]
+        if let tail = profile.tailscaleHost, tail != profile.lanHost { hosts.append(tail) }
+        var local = hosts.filter { !$0.isEmpty }.map {
+            BridgeEndpoint(host: $0, port: profile.port, useTLS: profile.useTLS,
+                           tlsFingerprint: profile.tlsFingerprint)
+        }
+        let remote = profile.remoteEndpoint.flatMap { value -> BridgeEndpoint? in
+            guard !value.host.isEmpty else { return nil }
+            return BridgeEndpoint(host: value.host, port: value.port, useTLS: true,
+                                  tlsFingerprint: value.tlsFingerprint, isRemote: true)
+        }
+        switch profile.effectiveConnectionPreference {
+        case .remoteOnly:
+            return remote.map { [$0] } ?? local
+        case .remoteFirst:
+            return [remote].compactMap { $0 } + local.filter(\.useTLS)
+        case .auto:
+            if let remote, !local.contains(where: { $0.host == remote.host && $0.port == remote.port && $0.useTLS }) {
+                local.append(remote)
+            }
+            return local
+        }
+    }
+
+    public func orderedEndpoints() -> [BridgeEndpoint] { endpoints }
+    public func activeEndpointHost() -> String { endpoint.host }
+    public func activeEndpoint() -> BridgeEndpoint { endpoint }
+    public func isUsingRemoteTLS() -> Bool { endpoint.isRemote && endpoint.useTLS }
+
+    func httpTransport(for endpoint: BridgeEndpoint) -> any HTTPTransport {
+        if let injectedHTTP { return injectedHTTP }
+        let pin = endpoint.tlsFingerprint
+        if let cached = sessions[pin] { return cached }
+        let session = SessionHTTP(pin: pin)
+        sessions[pin] = session
+        return session
+    }
+
+    func makeSocket(for endpoint: BridgeEndpoint) -> any WebSocketTransport {
+        // Each handshake needs its own socket so cancellation cannot close a newer connection.
+        socketFactory?() ?? SessionWebSocket(pin: endpoint.tlsFingerprint)
+    }
 
     private static func request(host: String, port: Int, scheme: String, path: [String],
                                 query: [URLQueryItem] = []) throws -> URLRequest {
@@ -35,7 +81,7 @@ public actor LanBridgeClient {
         parts.scheme = scheme
         parts.host = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
         parts.port = port
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~:"))
         let segments = try path.map { segment in
             guard !segment.isEmpty, segment != ".", segment != "..",
                   let encoded = segment.addingPercentEncoding(withAllowedCharacters: allowed) else { throw BridgeClientError.invalidURL }
@@ -79,40 +125,60 @@ public actor LanBridgeClient {
         return try BridgeCoding.decoder().decode(PairingResponse.self, from: data)
     }
 
-    func authenticatedRequest(host: String, path: [String], query: [URLQueryItem] = [], webSocket: Bool = false) throws -> URLRequest {
-        if profile.tlsFingerprint != nil && !profile.useTLS { throw BridgeClientError.certificatePinMismatch }
-        let scheme = webSocket ? (profile.useTLS ? "wss" : "ws") : (profile.useTLS ? "https" : "http")
-        var req = try Self.request(host: host, port: profile.port, scheme: scheme, path: path, query: query)
+    public static func testRemoteStatus(endpoint: RemoteEndpoint, deviceToken: String, platform: String = "ios",
+                                        httpTransport: (any HTTPTransport)? = nil) async throws -> BridgeStatus {
+        var req = try request(host: endpoint.host, port: endpoint.port, scheme: "https", path: ["api", "v1", "status"])
+        req.setValue("Bearer " + deviceToken, forHTTPHeaderField: "Authorization")
+        req.setValue(platform, forHTTPHeaderField: "X-Client-Platform")
+        let data = try await checkedData(req, using: httpTransport ?? SessionHTTP(pin: endpoint.tlsFingerprint))
+        return try BridgeCoding.decoder().decode(BridgeStatus.self, from: data)
+    }
+
+    func authenticatedRequest(endpoint: BridgeEndpoint, path: [String], query: [URLQueryItem] = [],
+                              webSocket: Bool = false) throws -> URLRequest {
+        if endpoint.tlsFingerprint != nil && !endpoint.useTLS { throw BridgeClientError.certificatePinMismatch }
+        guard !endpoints.isEmpty else { throw BridgeClientError.invalidURL }
+        let scheme = webSocket ? (endpoint.useTLS ? "wss" : "ws") : (endpoint.useTLS ? "https" : "http")
+        var req = try Self.request(host: endpoint.host, port: endpoint.port, scheme: scheme, path: path, query: query)
         req.setValue("Bearer " + profile.deviceToken, forHTTPHeaderField: "Authorization")
         req.setValue(platform, forHTTPHeaderField: "X-Client-Platform")
+        req.setValue("deepseek", forHTTPHeaderField: "X-Client-Capabilities")
         if webSocket { req.setValue("agyremote.v1", forHTTPHeaderField: "Sec-WebSocket-Protocol") }
         return req
     }
 
-    func fallback(after host: String) -> String? {
-        guard host == profile.lanHost, let alternate = profile.tailscaleHost,
-              !alternate.isEmpty, alternate != host else { return nil }
-        return alternate
+    func fallback(after current: BridgeEndpoint) -> BridgeEndpoint? {
+        guard let index = endpoints.firstIndex(of: current), index + 1 < endpoints.count else { return nil }
+        return endpoints[index + 1]
     }
 
     private func data(_ method: String, _ path: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> Data {
-        func send(to host: String) async throws -> Data {
-            var req = try authenticatedRequest(host: host, path: ["api","v1"] + path, query: query)
+        let first = endpoint
+        let attempts: [BridgeEndpoint]
+        if method == "GET", let start = endpoints.firstIndex(of: first) {
+            attempts = Array(endpoints[start...]) + Array(endpoints[..<start])
+        } else {
+            attempts = [first]
+        }
+        var index = 0
+        while true {
+            let current = attempts[index]
+            var req = try authenticatedRequest(endpoint: current, path: ["api","v1"] + path, query: query)
             req.httpMethod = method
             if let body {
                 req.httpBody = body
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
-            return try await Self.checkedData(req, using: http)
-        }
-        let first = endpoint
-        do { return try await send(to: first) }
-        catch {
-            guard case BridgeClientError.network = error, let next = fallback(after: first) else { throw error }
-            try Task.checkCancellation()
-            let data = try await send(to: next)
-            endpoint = next
-            return data
+            do {
+                let result = try await Self.checkedData(req, using: httpTransport(for: current))
+                if current != first { endpoint = current }
+                return result
+            } catch {
+                guard method == "GET", case BridgeClientError.network = error,
+                      index + 1 < attempts.count else { throw error }
+                try Task.checkCancellation()
+                index += 1
+            }
         }
     }
 
@@ -125,8 +191,10 @@ public actor LanBridgeClient {
     private struct Decision: Decodable { let approval: ApprovalRequest }
     private struct Conversations: Decodable { let conversations: [ConversationSummary] }
     private struct Devices: Decodable { let devices: [DeviceInfo] }
+    private struct WorkspacesResponse: Decodable { let workspaces: [WorkspaceFolder] }
 
     public func fetchStatus() async throws -> BridgeStatus { try await get(["status"]) }
+    public func fetchAuthenticatedHealth() async throws -> BridgeHealth { try await get(["health"]) }
 
     public func setMode(_ mode: RemoteMode, deferPending: Bool = true) async throws -> RemoteMode {
         let body: [String: JSONValue] = ["mode": .string(mode.rawValue), "deferPending": .bool(deferPending)]
@@ -177,14 +245,84 @@ public actor LanBridgeClient {
         return result.items
     }
 
-    public func sendMessage(conversationId: String, text: String) async throws {
-        _ = try await data("POST", ["conversations", conversationId, "messages"], body: BridgeCoding.encoder().encode(["text": text]))
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [String]? = nil) async throws {
+        var body: [String: JSONValue] = ["text": .string(text)]
+        if let model, !model.isEmpty { body["model"] = .string(model) }
+        if let images, !images.isEmpty { body["images"] = .array(images.map(JSONValue.string)) }
+        _ = try await data("POST", ["conversations", conversationId, "messages"], body: BridgeCoding.encoder().encode(body))
     }
 
-    public func createConversation(prompt: String, title: String? = nil) async throws {
+    @discardableResult
+    public func createConversation(prompt: String, title: String? = nil, provider: AgentProvider? = nil,
+                                   cwd: String? = nil, sandbox: String? = nil,
+                                   model: String? = nil, target: String? = nil) async throws -> String? {
+        struct Created: Decodable { let conversationId: String? }
         var body = ["prompt": prompt]
         body["title"] = title
-        _ = try await data("POST", ["conversations"], body: BridgeCoding.encoder().encode(body))
+        body["provider"] = provider?.rawValue
+        body["cwd"] = cwd
+        body["sandbox"] = sandbox
+        if let model, !model.isEmpty { body["model"] = model }
+        if let target, !target.isEmpty { body["target"] = target }
+        let response = try await data("POST", ["conversations"], body: BridgeCoding.encoder().encode(body))
+        return try BridgeCoding.decoder().decode(Created.self, from: response).conversationId
+    }
+
+    public func fetchUsage(refresh: Bool = false) async throws -> QuotaUsage {
+        try await get(["usage"], query: refresh ? [.init(name: "refresh", value: "1")] : [])
+    }
+
+    public func fetchModels(refresh: Bool = false) async throws -> AvailableModels {
+        try await get(["models"], query: refresh ? [.init(name: "refresh", value: "1")] : [])
+    }
+
+    private struct SkillsResponse: Decodable { let skills: [SkillOption] }
+
+    public func fetchWorkspaces() async throws -> [WorkspaceFolder] {
+        let result: WorkspacesResponse = try await get(["workspaces"])
+        return result.workspaces
+    }
+
+    public func fetchSkills(refresh: Bool = false) async throws -> [SkillOption] {
+        let result: SkillsResponse = try await get(["skills"], query: refresh ? [.init(name: "refresh", value: "1")] : [])
+        return result.skills
+    }
+
+    public struct UploadedMedia: Codable, Sendable, Equatable {
+        public let ok: Bool
+        public let path: String
+        public let mimeType: String
+        public let size: Int
+    }
+
+    public func fetchMedia(path: String, thumbnail: Bool = false) async throws -> Data {
+        var query = [URLQueryItem(name: "path", value: path)]
+        if thumbnail { query.append(.init(name: "variant", value: "thumb")) }
+        return try await data("GET", ["media"], query: query)
+    }
+
+    public func uploadMedia(data imageData: Data, mimeType: String = "image/jpeg", conversationId: String? = nil) async throws -> UploadedMedia {
+        var body: [String: String] = [
+            "mimeType": mimeType,
+            "dataBase64": imageData.base64EncodedString(),
+        ]
+        if let conversationId, !conversationId.isEmpty {
+            body["conversationId"] = conversationId
+        }
+        let response = try await data("POST", ["media", "upload"], body: BridgeCoding.encoder().encode(body))
+        return try BridgeCoding.decoder().decode(UploadedMedia.self, from: response)
+    }
+
+    public func cancelConversation(id: String) async throws {
+        _ = try await data("POST", ["conversations", id, "cancel"], body: Data("{}".utf8))
+    }
+
+    public func deleteConversation(id: String) async throws {
+        _ = try await data("DELETE", ["conversations", id], query: [.init(name: "confirm", value: "true")])
+    }
+
+    public func archiveConversation(id: String) async throws {
+        _ = try await data("POST", ["conversations", id, "archive"], body: Data("{}".utf8))
     }
 
     public func answerQuestion(id: String, selectedOption: String?, freeText: String? = nil) async throws {
@@ -197,6 +335,14 @@ public actor LanBridgeClient {
     public func fetchDevices() async throws -> [DeviceInfo] {
         let result: Devices = try await get(["devices"])
         return result.devices
+    }
+
+    public func fetchProjectFiles(path: String) async throws -> ProjectDirectoryListing {
+        try await get(["files", "list"], query: [.init(name: "path", value: path)])
+    }
+
+    public func readProjectTextFile(path: String) async throws -> ProjectTextFile {
+        try await get(["files", "read"], query: [.init(name: "path", value: path)])
     }
 
     public func revokeDevice(deviceId: String) async throws { _ = try await data("DELETE", ["devices", deviceId]) }

@@ -1,0 +1,813 @@
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  accessSync, closeSync, constants, lstatSync, openSync, readdirSync, readFileSync,
+  readSync, statSync, watch,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, delimiter, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { BridgeError, invalid } from './auth.mjs';
+import { redact } from './approvals.mjs';
+
+export function findCodexBin({ codexBin } = {}) {
+  const paths = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd', 'codex'] : ['codex'];
+  const candidates = [
+    codexBin,
+    process.env.AGY_REMOTE_CODEX_BIN,
+    ...paths.flatMap((dir) => names.map((n) => join(dir, n))),
+    ...(process.platform === 'win32'
+      ? [
+          join(process.env.APPDATA ?? '', 'npm', 'codex.cmd'),
+          join(homedir(), '.codex', 'packages', 'app-server-daemon', 'current', 'bin', 'codex.exe'),
+        ]
+      : [
+          '/opt/homebrew/bin/codex',
+          '/usr/local/bin/codex',
+          join(homedir(), '.codex/packages/app-server-daemon/current/bin/codex'),
+        ]),
+  ];
+  for (const file of candidates) {
+    if (!file) continue;
+    try {
+      if (!statSync(file).isFile()) continue;
+      if (process.platform !== 'win32') accessSync(file, constants.X_OK);
+      return resolve(file);
+    } catch { /* Try the next installation. */ }
+  }
+  return null;
+}
+
+function directory(path) {
+  if (typeof path !== 'string' || !path.trim()) return false;
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
+export function validateOptions({ sandbox = 'workspace-write', model, cwd }) {
+  if (!['workspace-write', 'read-only'].includes(sandbox)) throw invalid('Invalid sandbox');
+  if (model !== undefined && (typeof model !== 'string' || !/^[a-zA-Z0-9._:-]{1,80}$/.test(model)
+      || model.startsWith('-'))) throw invalid('Invalid model');
+  if (cwd !== undefined && !directory(cwd)) throw invalid('Invalid working directory');
+}
+
+export function unavailable(stderr = '') {
+  return new BridgeError(503, 'CODEX_UNAVAILABLE', 'Codex unavailable', { stderr });
+}
+
+function parse(line) {
+  try { return JSON.parse(line); } catch { return null; }
+}
+
+function discover(dir, files = []) {
+  let entries;
+  try {
+    if (!lstatSync(dir).isDirectory()) return files;
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch { return files; }
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) discover(path, files);
+    else if (entry.isFile() && path.endsWith('.jsonl')) {
+      try { files.push({ path, stat: lstatSync(path) }); } catch { /* Rotated. */ }
+    }
+  }
+  return files;
+}
+
+// Keep byte offsets stable across split UTF-8 writes. Commit only complete lines.
+function readLines(path, size, tail, consume) {
+  if (size === tail.offset) return;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const buffer = Buffer.allocUnsafe(Math.min(size - tail.offset, 65536));
+    let partial = [];
+    let position = tail.offset;
+    while (position < size) {
+      const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - position), position);
+      if (!n) break;
+      const bytes = buffer.subarray(0, n);
+      let start = 0;
+      for (let end; (end = bytes.indexOf(10, start)) >= 0; start = end + 1) {
+        const part = bytes.subarray(start, end);
+        const line = partial.length ? Buffer.concat([...partial, part]) : part;
+        partial = [];
+        consume(parse(line.toString()), tail.offset);
+        tail.offset = position + end + 1;
+      }
+      if (start < n) partial.push(Buffer.from(bytes.subarray(start)));
+      position += n;
+    }
+  } finally { closeSync(fd); }
+}
+
+const execFileAsync = promisify(execFile);
+const string = (value) => typeof value === 'string' ? value : '';
+const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEnd();
+const internalCollabPromptRe = /^(?:READ-ONLY\s+(?:TECHNICAL|ARCHITECTURE)\s+DISCUSSION|Perform a strict read-only code review|You are collaborating with Antigravity|Read docs\/[A-Z0-9_]+\.md\b)/i;
+const workDirPrefixRe = /^\[工作目录:\s*((?:\/|[A-Za-z]:[\\/])[^\]\r\n]+)\]\s*/;
+function extractWorkDirOverride(text) {
+  if (typeof text !== 'string') return null;
+  const m = workDirPrefixRe.exec(text.trimStart());
+  return m ? m[1].trim() : null;
+}
+function stripWorkDirPrefix(text) {
+  if (typeof text !== 'string') return '';
+  return text.trimStart().replace(workDirPrefixRe, '').trimStart();
+}
+
+function extractImages(text) {
+  if (!text.includes('](')) return [];
+  const images = [];
+  const seen = new Set();
+  for (const [, uri] of text.matchAll(/!?\[[^\[\]\r\n]*\]\(([^)\r\n]+)\)/g)) {
+    let path = uri.trim();
+    if (path.startsWith('<') && path.endsWith('>')) path = path.slice(1, -1).trim();
+    if (path.startsWith('file://')) {
+      try { path = fileURLToPath(path); } catch { continue; }
+    }
+    const isLocalAbs = (path.startsWith('/') && !path.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(path);
+    if (!isLocalAbs || seen.has(path)) continue;
+    const ext = /\.(png|jpe?g|webp|gif|heic)$/i.exec(path)?.[1].toLowerCase();
+    if (!ext || path.includes('[REDACTED]') || redact(path) !== path) continue;
+    seen.add(path);
+    images.push({ path, mimeType: 'image/' + (ext === 'jpg' ? 'jpeg' : ext) });
+  }
+  return images;
+}
+
+function transcriptItem(item, conversationId, offset, timestamp) {
+  if (!item) return;
+  const base = {
+    id: string(item.id) || 'cdx_' + offset, conversationId, toolName: null, toolStatus: null, timestamp,
+  };
+  switch (item.type) {
+    case 'UserMessage':
+    case 'AgentMessage': {
+      const user = item.type === 'UserMessage';
+      const types = user ? ['text', 'input_text'] : ['Text', 'text', 'output_text'];
+      const content = Array.isArray(item.content) ? item.content : [];
+      const rawText = content.filter((v) => types.includes(v?.type) && typeof v.text === 'string')
+        .map((v) => v.text).join('\n');
+      const text = redact(rawText);
+      const images = extractImages(text);
+      return { ...base, role: user ? 'user' : 'assistant', kind: 'text', text,
+        ...(images.length ? { images } : {}) };
+    }
+    case 'CommandExecution': {
+      const command = item.parsed_cmd?.[0]?.cmd || item.command;
+      const cmd = Array.isArray(command) ? command.map(string).join(' ') : string(command);
+      const text = firstLine(cmd.replace(/^\/bin\/(?:zsh|sh) -lc /, ''));
+      return { ...base, role: 'tool', kind: 'tool_call', toolName: 'run_command',
+        toolStatus: typeof item.status === 'string' ? item.status : null,
+        text: '执行命令: ' + redact(text).slice(0, 120) };
+    }
+    case 'FileChange': {
+      const names = Object.keys(item.changes ?? {}).map((path) => redact(basename(path)));
+      return { ...base, role: 'tool', kind: 'tool_call', toolName: 'edit_file',
+        toolStatus: 'completed', text: '已修改 ' + names.join(', ').slice(0, 120) };
+    }
+  }
+}
+
+function ingest(tail, row, offset, mtime, stops, onRateLimits) {
+  const p = row?.payload;
+  if (!p) return;
+  if (row.type === 'session_meta') {
+    const raw = p.id ?? p.session_id;
+    if (typeof raw !== 'string' || !raw) return;
+    tail.id = 'codex:' + raw;
+    tail.sessionId = p.session_id;
+    tail.source = p.source;
+    tail.originator = p.originator;
+    if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
+  } else if (row.type === 'turn_context') {
+    if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
+  } else if (row.type === 'response_item' && tail.id && p.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
+    const content = Array.isArray(p.content) ? p.content : [];
+    const rawText = content
+      .filter((v) => typeof v?.text === 'string' && ['input_text', 'output_text', 'text', 'Text'].includes(v?.type))
+      .map((v) => v.text)
+      .join('\n');
+    const text = redact(rawText).trim();
+    if (text && !text.startsWith('# AGENTS.md') && !text.startsWith('<environment_context>')) {
+      const date = new Date(string(row.timestamp) || mtime);
+      const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+      const images = extractImages(text);
+      tail.fallbackItems ??= [];
+      if (p.role === 'user' && !tail.overrideCwd) {
+        const override = extractWorkDirOverride(text);
+        if (override) tail.overrideCwd = override;
+      }
+      tail.fallbackItems.push({
+        id: 'cdx_ri_' + offset,
+        conversationId: tail.id,
+        role: p.role,
+        kind: 'text',
+        text,
+        toolName: null,
+        toolStatus: null,
+        timestamp,
+        ...(images.length ? { images } : {}),
+      });
+    }
+  } else if (row.type === 'event_msg' && tail.id) {
+    if (p.type === 'token_count' && p.rate_limits && typeof p.rate_limits === 'object') {
+      const date = new Date(string(row.timestamp) || mtime);
+      const ts = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+      onRateLimits?.(ts, p.rate_limits);
+    }
+    switch (p.type) {
+      case 'task_started':
+        tail.state = 'running';
+        break;
+      case 'task_complete':
+      case 'turn_aborted': {
+        tail.state = 'idle';
+        const aborted = p.type === 'turn_aborted';
+        stops.push({
+          terminationReason: aborted ? 'aborted' : 'completed',
+          error: aborted ? redact(string(p.reason) || 'Turn aborted') : null,
+          summary: redact(string(p.last_agent_message) || tail.lastText || '').slice(0, 240),
+          offset,
+        });
+        break;
+      }
+      case 'error': {
+        if (typeof p.message === 'string' && p.message.trim()) {
+          const date = new Date(string(row.timestamp) || mtime);
+          const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+          tail.items.push({
+            id: 'cdx_err_' + offset,
+            conversationId: tail.id,
+            role: 'system',
+            kind: 'error',
+            text: redact(p.message.trim()).slice(0, 600),
+            toolName: null,
+            toolStatus: null,
+            timestamp,
+          });
+        }
+        break;
+      }
+      case 'item_completed': {
+        const date = new Date(string(row.timestamp) || mtime);
+        const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+        const item = transcriptItem(p.item, tail.id, offset, timestamp);
+        if (!item) return;
+        tail.items.push(item);
+        if (item.role === 'user') {
+          if (!tail.overrideCwd) {
+            const override = extractWorkDirOverride(item.text);
+            if (override) tail.overrideCwd = override;
+          }
+          tail.firstUser ??= firstLine(stripWorkDirPrefix(item.text)) || firstLine(item.text);
+        }
+        if (item.kind === 'text') tail.lastText = item.text;
+        break;
+      }
+    }
+  }
+}
+
+export class Codex {
+  constructor(options) {
+    this.dir = resolve(options.codexDir ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'));
+    this.sessions = join(this.dir, 'sessions');
+    this.bin = findCodexBin(options);
+    this.defaultCwd = options.defaultCwd;
+    this.maxSessions = options.maxSessions ?? 40;
+    this.staleRunningMs = options.staleRunningMs ?? 300000;
+    this.startTimeoutMs = options.startTimeoutMs ?? 12000;
+    this.emit = options.emit;
+    this.initialScan = true;
+    this.titles = new Map();
+    this.tails = new Map();
+    this.evictedOffsets = new Map();
+    this.summaries = new Map();
+    this.transcripts = new Map();
+    this.desktopIds = new Set();
+    this.rateLimits = new Map();
+    this.collabLogDir =
+      options.collabLogDir !== undefined
+        ? options.collabLogDir
+        : (options.codexDir === undefined
+            ? join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'codex-collab', 'logs')
+            : null);
+    this.collabLogSeen = new Set();
+    this.collabIds = new Set();
+    this.activeRuns = new Map();
+    this.children = new Set();
+  }
+
+  readCollabIds() {
+    if (!this.collabLogDir) return;
+    let entries;
+    try {
+      entries = readdirSync(this.collabLogDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const buf = Buffer.allocUnsafe(8192);
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.log') || this.collabLogSeen.has(entry.name)) continue;
+      const fullPath = join(this.collabLogDir, entry.name);
+      try {
+        const fd = openSync(fullPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+        let head = '';
+        try {
+          const n = readSync(fd, buf, 0, buf.length, 0);
+          head = buf.toString('utf8', 0, n);
+        } finally {
+          closeSync(fd);
+        }
+        const m = head.match(/"thread_id"\s*:\s*"([a-zA-Z0-9_-]{8,80})"/);
+        if (m) {
+          this.collabIds.add(m[1]);
+          this.collabLogSeen.add(entry.name);
+        } else if (head.length >= 2048) {
+          // Only mark seen once enough bytes have been written; active logs may emit thread.started after a couple seconds.
+          this.collabLogSeen.add(entry.name);
+        }
+      } catch { /* Ignore rotated or unreadable logs. */ }
+    }
+  }
+
+  recordRateLimits(timestamp, rl) {
+    const limitId = string(rl.limit_id) || 'codex';
+    const prev = this.rateLimits.get(limitId);
+    if (!prev || timestamp >= prev.timestamp) {
+      this.rateLimits.set(limitId, { timestamp, rateLimits: rl });
+    }
+  }
+
+  getQuotaGroups() {
+    const groups = [];
+    for (const [limitId, entry] of this.rateLimits.entries()) {
+      const rl = entry.rateLimits;
+      const plan = string(rl.plan_type);
+      const baseName = string(rl.limit_name) || (limitId === 'codex' ? 'Codex' : `Codex (${limitId})`);
+      const name = plan ? `${baseName} (${plan.charAt(0).toUpperCase() + plan.slice(1)})` : baseName;
+      const buckets = [];
+      const addWindow = (slot, key) => {
+        if (!slot || typeof slot !== 'object' || typeof slot.used_percent !== 'number') return;
+        const used = Math.max(0, Math.min(100, slot.used_percent));
+        const remFrac = Math.max(0, Math.min(1, (100 - used) / 100));
+        const remPct = Math.round(remFrac * 100);
+        const mins = typeof slot.window_minutes === 'number' ? slot.window_minutes : 0;
+        const win = mins === 300 ? '5h' : mins === 10080 ? 'weekly' : (mins >= 60 ? `${Math.round(mins / 60)}h` : key);
+        const resetIso = typeof slot.resets_at === 'number' ? new Date(slot.resets_at * 1000).toISOString() : null;
+        const winLabel = win === '5h' ? 'Five Hour Limit Remaining' : win === 'weekly' ? 'Weekly Limit Remaining' : `${win} Limit Remaining`;
+        let desc = `已使用 ${Math.round(used)}%`;
+        if (resetIso) {
+          const d = new Date(resetIso);
+          const pad = (n) => String(n).padStart(2, '0');
+          desc += `，将于 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} 刷新`;
+        }
+        buckets.push({
+          id: `codex-${limitId}-${key}`,
+          name: winLabel,
+          window: win,
+          remainingFraction: remFrac,
+          remainingPercent: remPct,
+          resetTime: resetIso,
+          description: desc,
+        });
+      };
+      addWindow(rl.primary, 'primary');
+      addWindow(rl.secondary, 'secondary');
+      if (!buckets.length) continue;
+      const d = new Date(entry.timestamp);
+      const pad = (n) => String(n).padStart(2, '0');
+      const updatedLabel = Number.isFinite(d.getTime())
+        ? `最近一次 Codex 会话上报于 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+        : null;
+      groups.push({ name, description: updatedLabel, buckets });
+    }
+    return groups;
+  }
+
+  start() {
+    const changed = () => {
+      this.debounce ??= setTimeout(() => {
+        this.debounce = null;
+        this.scan();
+      }, 50);
+    };
+    try {
+      this.watcher = watch(this.sessions, { recursive: true }, changed);
+      this.watcher.on('error', () => this.watcher.close());
+    } catch { /* Polling handles missing directories and platforms without recursive watch. */ }
+    this.poll = setInterval(() => this.scan(), 1500).unref();
+  }
+
+  close() {
+    this.closed = true;
+    clearInterval(this.poll);
+    clearTimeout(this.debounce);
+    this.watcher?.close();
+    for (const child of this.children) child.kill('SIGTERM');
+  }
+
+  readIndex() {
+    const path = join(this.dir, 'session_index.jsonl');
+    try {
+      const st = lstatSync(path);
+      if (!st.isFile()) return;
+      const version = [st.ino, st.size, st.mtimeMs].join(':');
+      if (version === this.indexVersion) return;
+      const titles = new Map();
+      for (const line of readFileSync(path, 'utf8').split('\n')) {
+        const row = parse(line);
+        if (row?.id && typeof row.thread_name === 'string') titles.set(row.id, redact(row.thread_name));
+      }
+      this.titles = titles;
+      this.indexVersion = version;
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        this.titles.clear();
+        this.indexVersion = undefined;
+      }
+    }
+  }
+
+  update(id, patch) {
+    const prev = this.summaries.get(id);
+    const summary = {
+      id, provider: 'codex', pendingApprovalCount: 0, projectPath: '', lastMessagePreview: '',
+      runState: 'idle', updatedAt: new Date().toISOString(), ...prev, ...patch,
+    };
+    this.summaries.set(id, summary);
+    if (JSON.stringify(prev) !== JSON.stringify(summary)) this.emit('conversation.updated', summary);
+    return summary;
+  }
+
+  forget(id, excludedPath) {
+    if (!id || this.activeRuns.has(id)) return;
+    for (const [p, t] of this.tails) {
+      if (p !== excludedPath && t.id === id && !t.filtered) return;
+    }
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+  }
+
+  mergedItemsForId(id) {
+    const matching = [];
+    for (const t of this.tails.values()) {
+      if (t.id !== id || t.filtered) continue;
+      const list = t.items.length ? t.items : (t.fallbackItems ?? []);
+      if (list.length) matching.push({ mtimeMs: t.mtimeMs ?? 0, list });
+    }
+    matching.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const seen = new Set();
+    const merged = [];
+    for (const { list } of matching) {
+      for (const item of list) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
+  scan() {
+    this.readIndex();
+    this.readCollabIds();
+    const files = discover(this.sessions).sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
+      .slice(0, this.maxSessions);
+    const paths = new Set(files.map((f) => f.path));
+    for (const [path, tail] of this.tails) {
+      if (!paths.has(path)) {
+        this.evictedOffsets.set(path, tail.offset);
+        this.tails.delete(path);
+        this.forget(tail.id, path);
+      }
+    }
+    for (const { path, stat } of files) {
+      try { this.readRollout(path, stat); } catch (err) {
+        if (!err.code) throw err;
+      }
+    }
+    this.initialScan = false;
+  }
+
+  readRollout(path, st) {
+    let tail = this.tails.get(path);
+    let minStopOffset = 0;
+    if (!tail || tail.ino !== st.ino || tail.offset > st.size) {
+      if (tail) this.forget(tail.id, path);
+      if (this.evictedOffsets.has(path)) {
+        minStopOffset = this.evictedOffsets.get(path);
+        this.evictedOffsets.delete(path);
+      }
+      tail = { ino: st.ino, offset: 0, mtimeMs: st.mtimeMs, filtered: false, items: [] };
+      this.tails.set(path, tail);
+    }
+    tail.mtimeMs = st.mtimeMs;
+    const before = tail.items.length;
+    const stops = [];
+    readLines(path, st.size, tail, (row, offset) =>
+      ingest(tail, row, offset, st.mtime, stops, (ts, rl) => this.recordRateLimits(ts, rl))
+    );
+    const { id, sessionId, source, originator, firstUser } = tail;
+    const effectiveItems = tail.items.length ? tail.items : (tail.fallbackItems ?? []);
+    const lastText = tail.lastText ?? effectiveItems.findLast((i) => i.kind === 'text')?.text;
+    const effectiveFirstUser = firstUser ?? firstLine(effectiveItems.find((i) => i.role === 'user')?.text ?? '');
+    if (!id) return;
+    const raw = id.slice(6);
+    const title = this.titles.get(raw);
+    const prev = this.summaries.get(id);
+    if (this.initialScan && tail.state === 'running' && !this.activeRuns.has(id)
+        && Date.now() - st.mtimeMs > this.staleRunningMs) tail.state = 'idle';
+    const isInternalCollab =
+      this.collabIds.has(raw) ||
+      (originator === 'codex_exec' &&
+        !this.activeRuns.has(id) &&
+        internalCollabPromptRe.test(effectiveFirstUser));
+    if (source === 'subagent' || title === 'Guardian review' || isInternalCollab ||
+        (sessionId && raw !== sessionId && firstUser === undefined) ||
+        (lastText === undefined && !prev)) {
+      tail.filtered = true;
+      if (source === 'subagent' || title === 'Guardian review' || isInternalCollab) tail.items.length = 0;
+      this.forget(id, path);
+      return;
+    }
+    tail.filtered = false;
+    const isDesktop = originator === 'Codex Desktop' || source === 'vscode';
+    if (isDesktop) this.desktopIds.add(id);
+    // Only new lifecycle records can override a state set by spawn/close.
+    const lifecycleChanged = tail.state !== undefined;
+    const state = prev?.runState === 'cancelling' && tail.state !== 'idle'
+      ? 'cancelling' : tail.state ?? prev?.runState ?? 'idle';
+    tail.state = undefined;
+    const hadTranscript = this.transcripts.has(id);
+    const added = tail.items.slice(hadTranscript ? before : 0);
+    const merged = this.mergedItemsForId(id);
+    if (merged.length || !hadTranscript) this.transcripts.set(id, merged);
+    const mtimeIso = st.mtime.toISOString();
+    const nextUpdatedAt = !prev
+      ? mtimeIso
+      : (added.length || lifecycleChanged)
+        ? (mtimeIso > prev.updatedAt ? mtimeIso : prev.updatedAt)
+        : prev.updatedAt;
+    const latestMergedText = merged.findLast((i) => i.kind === 'text')?.text ?? lastText;
+    const cleanTitle = title ? (stripWorkDirPrefix(title) || title) : undefined;
+    const cleanFirstUser = effectiveFirstUser ? (stripWorkDirPrefix(effectiveFirstUser) || effectiveFirstUser) : undefined;
+    const summary = this.update(id, {
+      title: cleanTitle || prev?.title || cleanFirstUser || firstLine(latestMergedText ?? '') || id,
+      projectPath: tail.overrideCwd || tail.cwd || prev?.projectPath || '',
+      lastMessagePreview: latestMergedText?.slice(0, 240) ?? prev?.lastMessagePreview ?? '',
+      runState: state,
+      updatedAt: nextUpdatedAt,
+    });
+    if (added.length) this.emit('transcript.delta', { conversationId: id, items: added });
+    if (!this.initialScan) {
+      for (const { offset: stopOffset, ...stop } of stops) {
+        if (stopOffset >= minStopOffset)
+          this.emit('task.stopped', { conversationId: id, title: summary.title, ...stop });
+      }
+    }
+  }
+
+  hasDaemonSocket() {
+    try {
+      return statSync(join(this.dir, 'app-server-control', 'app-server-control.sock')).isSocket();
+    } catch {
+      return false;
+    }
+  }
+
+  createConversation(prompt, title, { cwd, model, sandbox = 'workspace-write', target } = {}) {
+    const work = resolve(cwd ?? (directory(this.defaultCwd) ? this.defaultCwd : homedir()));
+    if (target === 'desktop' && this.hasDaemonSocket()) {
+      const fullPrompt = cwd ? `[工作目录: ${work}]\n\n${prompt}` : prompt;
+      const args = [
+        'exec', '--remote', 'unix://', '--json', '--color', 'never',
+        ...(model ? ['-m', model] : []), '-',
+      ];
+      return this.launch(args, work, fullPrompt, {
+        title: redact(title || firstLine(prompt)),
+        markDesktop: true,
+      });
+    }
+    const args = ['exec', '--json', '--color', 'never', '-s', sandbox, '--skip-git-repo-check',
+      '-C', work, ...(model ? ['-m', model] : []), '-'];
+    return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
+  }
+
+  async sendMessage(id, text, model) {
+    const raw = id.slice(6);
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
+    if (model !== undefined && model !== null && model !== '') {
+      if (typeof model !== 'string' || !/^[a-zA-Z0-9._:/-]{1,80}$/.test(model) || model.startsWith('-'))
+        throw invalid('Invalid model');
+    }
+    const session = this.summaries.get(id);
+    if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (this.activeRuns.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy');
+    const cwd = directory(session.projectPath) ? session.projectPath : homedir();
+    // For Codex Desktop / app-server threads, always resume through the running local daemon
+    // (`--remote unix://`) so we don't collide with the daemon's active thread writer lock.
+    if (this.desktopIds.has(id) && this.hasDaemonSocket() && this.bin && !this.closed) {
+      const remoteArgs = [
+        'exec', '--remote', 'unix://', '--json', '--color', 'never',
+        ...(model ? ['-m', model] : []), 'resume', raw, '-',
+      ];
+      return this.launch(remoteArgs, cwd, text, { id });
+    }
+    const args = ['exec', 'resume', '--all', '--json', '--skip-git-repo-check', ...(model ? ['-m', model] : []), raw, '-'];
+    return this.launch(args, cwd, text, { id });
+  }
+
+  cancel(id) {
+    const run = this.activeRuns.get(id);
+    if (!run || run.child.exitCode !== null || run.child.signalCode !== null || !run.child.kill('SIGTERM'))
+      throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started Codex tasks can be cancelled');
+    run.cancelled = true;
+    this.update(id, { runState: 'cancelling' });
+    return { ok: true, conversationId: id, cancelled: true };
+  }
+
+  async deleteConversation(id) {
+    const raw = id.slice(6);
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
+    const session = this.summaries.get(id);
+    if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (this.activeRuns.has(id) || session.runState === 'running' || session.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再删除');
+    }
+    if (!this.bin || this.closed) throw unavailable();
+    const env = { ...process.env, CODEX_HOME: this.dir };
+    let deleted = false;
+    if (this.desktopIds.has(id) && this.hasDaemonSocket()) {
+      try {
+        await execFileAsync(this.bin, ['delete', '--force', '--remote', 'unix://', raw], { env, timeout: 15000 });
+        deleted = true;
+      } catch {
+        /* Fallback to local delete if thread is not in daemon */
+      }
+    }
+    if (!deleted) {
+      try {
+        await execFileAsync(this.bin, ['delete', '--force', raw], { env, timeout: 15000 });
+      } catch (err) {
+        const rawErr = redact(err.stderr || err.message || 'Delete failed').slice(0, 300);
+        const friendly = /failed to delete session|active writer|busy|locked/i.test(rawErr)
+          ? '删除失败：该会话当前正被 Mac 上的 Codex 桌面端窗口打开占用，请先在 Mac 端切换或关闭该会话，或改为「归档」隐藏。'
+          : rawErr;
+        throw new BridgeError(502, 'CODEX_DELETE_FAILED', friendly);
+      }
+    }
+    for (const [p, t] of this.tails) {
+      if (t.id === id) this.tails.delete(p);
+    }
+    this.desktopIds.delete(id);
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+    this.emit('conversation.deleted', { conversationId: id });
+    return { ok: true, conversationId: id, deleted: true };
+  }
+
+  async archiveConversation(id) {
+    const raw = id.slice(6);
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
+    const session = this.summaries.get(id);
+    if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (this.activeRuns.has(id) || session.runState === 'running' || session.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再归档');
+    }
+    let archivedViaCli = false;
+    if (this.bin && !this.closed) {
+      const env = { ...process.env, CODEX_HOME: this.dir };
+      if (this.desktopIds.has(id) && this.hasDaemonSocket()) {
+        try {
+          await execFileAsync(this.bin, ['archive', '--remote', 'unix://', raw], { env, timeout: 15000 });
+          archivedViaCli = true;
+        } catch {
+          /* Try local archive or bridge-level hide below */
+        }
+      }
+      if (!archivedViaCli) {
+        try {
+          await execFileAsync(this.bin, ['archive', raw], { env, timeout: 15000 });
+          archivedViaCli = true;
+        } catch {
+          /* Bridge-level archive hide still succeeds cleanly */
+        }
+      }
+    }
+    for (const [p, t] of this.tails) {
+      if (t.id === id) {
+        t.filtered = true;
+        this.tails.delete(p);
+      }
+    }
+    this.desktopIds.delete(id);
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+    this.emit('conversation.deleted', { conversationId: id, archived: true });
+    return { ok: true, conversationId: id, archived: true, archivedViaCli };
+  }
+
+  launch(args, cwd, prompt, { id, title, markDesktop = false }) {
+    if (!this.bin || this.closed) throw unavailable();
+    const env = { ...process.env, CODEX_HOME: this.dir };
+    const child = spawn(this.bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+    this.children.add(child);
+    const run = { child, cancelled: false };
+    const resume = Boolean(id);
+    const lines = createInterface({ input: child.stdout });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk;
+    });
+    // A startup failure can close stdin before the prompt has drained.
+    child.stdin.on('error', (err) => { if (!stderr) stderr = err.message; });
+    child.on('error', (err) => { if (!stderr) stderr = err.message; });
+
+    return new Promise((resolveStart, rejectStart) => {
+      let settled = false;
+      const doneResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        resolveStart(val);
+      };
+      const doneReject = (err) => {
+        if (settled) return;
+        settled = true;
+        rejectStart(err);
+      };
+      const started = () => doneResolve({ ok: true, conversationId: id, provider: 'codex' });
+      const timeout = setTimeout(() => {
+        if (resume) started();
+        else doneResolve({ ok: true, provider: 'codex', pending: true });
+      }, resume ? 150 : this.startTimeoutMs);
+
+      if (resume) {
+        this.activeRuns.set(id, run);
+        this.update(id, { runState: 'running', updatedAt: new Date().toISOString() });
+      } else {
+        lines.on('line', (line) => {
+          if (id || this.closed) return;
+          const msg = parse(line);
+          if (msg?.type !== 'thread.started' || typeof msg.thread_id !== 'string' || !msg.thread_id) return;
+          clearTimeout(timeout);
+          id = 'codex:' + msg.thread_id;
+          if (markDesktop) this.desktopIds.add(id);
+          if (this.activeRuns.has(id)) {
+            child.kill('SIGTERM');
+            doneReject(new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy'));
+            return;
+          }
+          this.activeRuns.set(id, run);
+          this.update(id, {
+            title, projectPath: cwd, runState: 'running', lastMessagePreview: redact(prompt).slice(0, 240),
+            updatedAt: new Date().toISOString(),
+          });
+          started();
+        });
+      }
+
+      child.once('close', (code, signal) => {
+        clearTimeout(timeout);
+        this.children.delete(child);
+        const error = redact(stderr.trim() || 'Codex exited: ' + (signal ?? code)).slice(0, 500);
+        const failedBeforeStart = !id && settled && code !== 0 && !run.cancelled;
+        if (!id || code !== 0 && !run.cancelled) doneReject(unavailable(error));
+        else started();
+        if (failedBeforeStart && !this.closed) {
+          this.emit('task.stopped', {
+            conversationId: '',
+            title: title || 'Codex',
+            terminationReason: 'error',
+            error,
+            summary: redact(prompt).slice(0, 240),
+          });
+          return;
+        }
+        if (this.activeRuns.get(id) !== run) return;
+        this.activeRuns.delete(id);
+        if (this.closed) return;
+        this.scan();
+        const summary = this.summaries.get(id);
+        if (!['running', 'cancelling'].includes(summary?.runState)) return;
+        const timestamp = new Date().toISOString();
+        this.update(id, { runState: 'idle', updatedAt: timestamp });
+        if (code !== 0 && !run.cancelled) {
+          const items = this.transcripts.get(id) ?? [];
+          const item = { id: 'cdx_error_' + timestamp, conversationId: id, role: 'system', kind: 'error',
+            text: error, toolName: null, toolStatus: null, timestamp };
+          items.push(item);
+          this.transcripts.set(id, items);
+          this.emit('transcript.delta', { conversationId: id, items: [item] });
+          this.emit('task.stopped', { conversationId: id, title: summary.title,
+            terminationReason: 'error', error, summary: summary.lastMessagePreview });
+        }
+      });
+      child.stdin.end(prompt);
+    });
+  }
+}

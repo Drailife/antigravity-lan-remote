@@ -107,6 +107,24 @@ test('default command allowlist cannot authorize compound commands, redirect wri
     await result;
   }
 });
+test('autoApproveSafe allows ordinary actions but reviews risky commands and workspace escapes', async (t) => {
+  const { queue } = fixture(t);
+  queue.updateRules({ autoApproveSafe: true });
+  assert.equal((await queue.request(hook('write_file', { TargetFile: '/project/a.txt' }))).decision, 'allow');
+  assert.equal((await queue.request(cmd('npm test'))).decision, 'allow');
+
+  for (const request of [
+    cmd('rm -rf build'),
+    hook('write_file', { TargetFile: '../project2/a.txt' }),
+    hook('write_file', { Path: '/other/a.txt' }),
+  ]) {
+    const result = queue.request(request);
+    const [approval] = queue.list('pending');
+    assert.equal(approval?.riskLevel, 'high', JSON.stringify(request.toolCall));
+    queue.decide(approval.id, { decision: 'ask' }, 'phone');
+    assert.equal((await result).decision, 'ask');
+  }
+});
 test('workspace escape is high risk, mode switch releases all waiters, timeout asks', async (t) => {
   const { queue } = fixture(t, { approvalTimeoutMs: 15 });
   const first = queue.request(hook('write_file', { TargetFile: '../project2/file' }));
@@ -128,12 +146,13 @@ test('workspace escape is high risk, mode switch releases all waiters, timeout a
 });
 test('remember exact escaped command and tool across restart; history bounded to 50', async (t) => {
   const { queue, config } = fixture(t);
-  for (const h of [cmd('build a.b[1]'), hook('inspect_work')]) {
+  for (const h of [cmd('build a.b[1]'), cmd('echo hello\n'), hook('inspect_work')]) {
     const result = queue.request(h);
     queue.decide(queue.list('pending')[0].id, { decision: 'allow', rememberRule: true }, 'phone');
     await result;
     assert.equal((await new Approvals(config).request(h)).decision, 'allow');
   }
+  assert.ok(queue.rules.allowCommandPatterns.every((pattern) => !/[\r\n]/.test(pattern)));
   for (let i = 0; i < 51; i++) {
     const result = queue.request(cmd('build axb1'));
     queue.decide(queue.list('pending')[0].id, { decision: 'deny' }, 'watch');

@@ -4,6 +4,8 @@
 
 # Xcode & SwiftPM (regenerate via `cd apple && xcodegen generate`)
 apple/*.xcodeproj/
+apple/Local.xcconfig
+apple/project.local.yml
 **/xcuserdata/
 *.xcuserstate
 DerivedData/
@@ -21,3 +23,6 @@ notifications.json
 rules.json
 tls-cert.pem
 tls-key.pem
+tls-identity.json
+remote-proxy.json
+archived-conversations.json

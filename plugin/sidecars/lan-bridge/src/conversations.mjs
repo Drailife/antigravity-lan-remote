@@ -1,10 +1,13 @@
-import { closeSync, fstatSync, openSync, readSync, readdirSync, realpathSync, watch } from 'node:fs';
-import { basename, join } from 'node:path';
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, watch } from 'node:fs';
+import { basename, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
-import { BridgeError, invalid } from './auth.mjs';
+import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
+import { Codex, unavailable, validateOptions } from './codex.mjs';
+import { DeepSeekHarness } from './deepseek.mjs';
 
 const agentExec = promisify(execFile);
 const roles = ['user', 'assistant', 'tool', 'system'];
@@ -111,6 +114,45 @@ function hasToolPayload(value) {
     ([key, arg]) => /^(?:content|target|replacement|diff)$/i.test(key) || hasToolPayload(arg)
   );
 }
+const isLocalAbsPath = (p) =>
+  typeof p === 'string' &&
+  ((p.startsWith('/') && !p.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(p));
+const imageExtRe = /\.(png|jpe?g|webp|gif|heic)$/i;
+function mimeForImagePath(p) {
+  const lower = p.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.heic')) return 'image/heic';
+  return 'image/jpeg';
+}
+function extractImages(raw, text) {
+  const seen = new Set();
+  const images = [];
+  const add = (uri, mimeType) => {
+    if (typeof uri !== 'string') return;
+    let p = uri.trim();
+    if (p.startsWith('<') && p.endsWith('>')) p = p.slice(1, -1).trim();
+    if (p.startsWith('file://')) {
+      try { p = decodeURIComponent(new URL(p).pathname); } catch { return; }
+    }
+    if (!isLocalAbsPath(p) || !imageExtRe.test(p) || seen.has(p)) return;
+    seen.add(p);
+    images.push({ path: p, mimeType: mimeType || mimeForImagePath(p) });
+  };
+  if (Array.isArray(raw?.media)) {
+    for (const m of raw.media) {
+      if (m && typeof m.uri === 'string' && (!m.mime_type || String(m.mime_type).startsWith('image/'))) {
+        add(m.uri, m.mime_type);
+      }
+    }
+  }
+  if (typeof text === 'string' && text.includes('](')) {
+    const mdImgRe = /!?\[[^\]]*\]\(([^)\r\n]+)\)/g;
+    for (const m of text.matchAll(mdImgRe)) add(m[1]);
+  }
+  return images;
+}
 function itemsFrom(line, conversationId, offset, mtime) {
   let raw;
   try {
@@ -119,7 +161,6 @@ function itemsFrom(line, conversationId, offset, mtime) {
     return [];
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
-  if (raw.source === 'SYSTEM' || raw.type === 'SYSTEM_MESSAGE' || raw.type === 'GENERIC') return [];
   const eventId = 'evt_' + offset;
   const ts = new Date(raw.created_at ?? raw.timestamp ?? raw.createdAt ?? mtime);
   const base = {
@@ -129,9 +170,16 @@ function itemsFrom(line, conversationId, offset, mtime) {
     toolStatus: null,
     timestamp: Number.isFinite(ts.getTime()) ? ts.toISOString() : new Date(mtime).toISOString(),
   };
+  if (raw.type === 'ERROR_MESSAGE') {
+    const errText = redact(contentText(raw.content ?? raw.error ?? raw.message).replace(requestTags, '').trim());
+    return errText ? [{ ...base, role: 'system', kind: 'error', text: errText }] : [];
+  }
+  if (raw.source === 'SYSTEM' || raw.type === 'SYSTEM_MESSAGE' || raw.type === 'GENERIC') return [];
   if (raw.type === 'USER_INPUT' || raw.source === 'USER_EXPLICIT') {
     const text = redact(cleanUserText(contentText(raw.content)));
-    return text ? [{ ...base, role: 'user', kind: 'text', text }] : [];
+    const images = extractImages(raw, text);
+    if (!text && !images.length) return [];
+    return [{ ...base, role: 'user', kind: 'text', text: text || '[图片]', ...(images.length ? { images } : {}) }];
   }
   if (raw.type === 'PLANNER_RESPONSE') {
     const items = [];
@@ -150,7 +198,25 @@ function itemsFrom(line, conversationId, offset, mtime) {
       }
     }
     const text = redact(contentText(raw.content).replace(requestTags, '').trim());
-    if (text) items.push({ ...base, id: `${eventId}_msg`, role: 'assistant', kind: 'text', text });
+    const images = extractImages(raw, text);
+    if (raw.status === 'ERROR' && text) {
+      items.push({
+        ...base,
+        id: `${eventId}_err`,
+        role: 'system',
+        kind: 'error',
+        text,
+      });
+    } else if (text || images.length) {
+      items.push({
+        ...base,
+        id: `${eventId}_msg`,
+        role: 'assistant',
+        kind: 'text',
+        text: text || '[图片]',
+        ...(images.length ? { images } : {}),
+      });
+    }
     return items;
   }
 
@@ -184,24 +250,91 @@ function itemsFrom(line, conversationId, offset, mtime) {
 }
 
 export class Conversations {
-  constructor({
-    brainDir = join(homedir(), '.gemini/antigravity/brain'),
-    emit,
-    exec = agentExec,
-    lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS,
-    csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN,
-    fetchImpl = fetch,
-  }) {
+  constructor(options) {
+    const {
+      brainDir = join(homedir(), '.gemini/antigravity/brain'),
+      emit = () => {},
+      exec = agentExec,
+      lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS,
+      csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN,
+      fetchImpl = fetch,
+    } = options;
+    this.archivedPath = options.dataDir ? join(options.dataDir, 'archived-conversations.json') : null;
+    const savedArchived = this.archivedPath ? readJson(this.archivedPath, []) : [];
+    this.archivedIds = new Set(Array.isArray(savedArchived) ? savedArchived.filter((s) => typeof s === 'string') : []);
+    // Production monitors CODEX_HOME and DSH_HOME by default. An explicitly scoped brain
+    // must opt in with codexDir/codex: true or dshDir/deepseek: true to avoid reading host sessions.
+    if (options.codex !== false &&
+        (options.brainDir === undefined || options.codexDir != null || options.codex === true))
+      this.codex = new Codex({ ...options, emit });
+    if (options.deepseek !== false &&
+        (options.brainDir === undefined || options.dshDir != null || options.deepseek === true))
+      this.deepseek = new DeepSeekHarness({ ...options, emit, archivedIds: this.archivedIds });
     Object.assign(this, { brainDir, emit, exec, lsAddress, csrfToken, fetchImpl });
     this.summaries = new Map();
     this.tails = new Map();
     this.baseState = new Map();
+    this.agyBin = this.findAgyBin(options);
+    this.agyChildren = new Set();
+    this.sessionSource = new Map();
+    this.cliBrainDir =
+      options.brainDir === undefined ? join(homedir(), '.gemini/antigravity-cli/brain') : null;
+    this.relayUrl =
+      options.relay === false
+        ? null
+        : (options.relayUrl ?? process.env.LAN_RELAY_URL ?? 'http://127.0.0.1:18767');
+    this.relayTokenPath =
+      options.relayTokenPath ??
+      join(homedir(), '.gemini/antigravity/sidecar_data/lan-bridge-agent/relay-token');
+    this.usageCache = null;
+    this.modelsCache = null;
+  }
+  persistArchived() {
+    if (!this.archivedPath) return;
+    try {
+      saveJson(this.archivedPath, [...this.archivedIds]);
+    } catch { /* Ignore persistence errors in read-only test dirs */ }
+  }
+  findAgyBin(options) {
+    if (options.agyBin === false) return null;
+    if (typeof options.agyBin === 'string') return options.agyBin;
+    const paths = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+    const names = process.platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy'];
+    const candidates = [
+      process.env.AGY_REMOTE_AGY_BIN,
+      ...paths.flatMap((d) => names.map((n) => join(d, n))),
+      ...(process.platform === 'win32'
+        ? [
+            join(homedir(), '.local', 'bin', 'agy.exe'),
+            join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+          ]
+        : [
+            join(homedir(), '.local/bin/agy'),
+            '/opt/homebrew/bin/agy',
+            '/usr/local/bin/agy',
+          ]),
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      try {
+        if (!statSync(candidate).isFile()) continue;
+        if (process.platform !== 'win32') accessSync(candidate, constants.X_OK);
+        return candidate;
+      } catch {}
+    }
+    return null;
+  }
+  get codexAvailable() {
+    return Boolean(this.codex?.bin);
+  }
+  get deepseekAvailable() {
+    return Boolean(this.deepseek?.bin);
   }
   update(id, patch) {
-    if (!id) return;
+    if (!id || id.startsWith('codex:') || id.startsWith('dsh:') || this.archivedIds?.has(id)) return;
     const prev = this.summaries.get(id);
     const next = {
       id,
+      provider: 'antigravity',
       title: id,
       projectPath: '',
       runState: 'idle',
@@ -246,14 +379,30 @@ export class Conversations {
     this.update(id, { pendingApprovalCount: count });
   }
   list(limit = 20) {
-    return [...this.summaries.values()]
+    return [
+      ...this.summaries.values(),
+      ...(this.codex?.summaries.values() ?? []),
+      ...(this.deepseek?.summaries.values() ?? []),
+    ]
+      .filter((c) => !this.archivedIds.has(c.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
   }
   transcript(id, after, limit = 50) {
-    if (!this.summaries.has(id))
+    const codex = id.startsWith('codex:');
+    const dsh = id.startsWith('dsh:');
+    const sourceSummaries = codex
+      ? this.codex?.summaries
+      : dsh
+        ? this.deepseek?.summaries
+        : this.summaries;
+    if (!sourceSummaries?.has(id))
       throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
-    const items = this.tails.get(id)?.items ?? [];
+    const items = (codex
+      ? this.codex.transcripts.get(id)
+      : dsh
+        ? this.deepseek.transcripts.get(id)
+        : this.tails.get(id)?.items) ?? [];
     const start = after
       ? items.findIndex((i) => i.id === after) + 1
       : Math.max(0, items.length - limit);
@@ -261,11 +410,13 @@ export class Conversations {
   }
   start() {
     this.scan();
+    this.codex?.start();
+    this.deepseek?.start();
     const changed = () => {
       if (this.debounce) return;
       this.debounce = setTimeout(() => {
         this.debounce = null;
-        this.scan();
+        this.scanBrain();
       }, 30);
     };
     try {
@@ -274,29 +425,53 @@ export class Conversations {
     } catch {
       /* Polling also discovers a brain directory created after startup. */
     }
+    if (this.cliBrainDir) {
+      try {
+        this.cliWatcher = watch(this.cliBrainDir, { recursive: true }, changed);
+        this.cliWatcher.on('error', () => this.cliWatcher.close());
+      } catch {}
+    }
     this.poll = setInterval(changed, 1000);
     this.poll.unref();
   }
   close() {
+    this.codex?.close();
+    this.deepseek?.close();
+    for (const child of this.agyChildren) child.kill('SIGTERM');
     clearInterval(this.poll);
     clearTimeout(this.debounce);
     this.watcher?.close();
+    this.cliWatcher?.close();
   }
   scan() {
-    let root, entries;
-    try {
-      root = realpathSync(this.brainDir);
-      entries = readdirSync(root, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const path = join(root, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+    this.codex?.scan();
+    this.deepseek?.scan();
+    this.scanBrain();
+  }
+  scanBrain() {
+    const dirs = [
+      { dir: this.brainDir, source: 'desktop' },
+      { dir: this.cliBrainDir, source: 'cli' },
+    ].filter((d) => Boolean(d.dir));
+    for (const { dir, source } of dirs) {
+      let root, entries;
       try {
-        if (realpathSync(path) === path) this.readTail(path, entry.name);
-      } catch (err) {
-        if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes(err.code)) throw err;
+        root = realpathSync(dir);
+        entries = readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('codex:')) continue;
+        const path = join(root, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+        try {
+          if (realpathSync(path) === path) {
+            this.sessionSource.set(entry.name, source);
+            this.readTail(path, entry.name);
+          }
+        } catch (err) {
+          if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes(err.code)) throw err;
+        }
       }
     }
   }
@@ -348,6 +523,7 @@ export class Conversations {
     }
   }
   async refresh(id) {
+    if (id?.startsWith('codex:')) return;
     if (!this.lsAddress || !this.csrfToken) return;
     const base = this.lsAddress.includes('://') ? this.lsAddress : 'http://' + this.lsAddress;
     const method = id ? 'GetConversation' : 'ListConversations';
@@ -378,8 +554,22 @@ export class Conversations {
     }
   }
   async agent(args) {
+    let bin = 'agentapi';
+    if (this.exec === agentExec) {
+      const candidates = [
+        process.env.AGY_REMOTE_AGENTAPI_BIN,
+        join(homedir(), '.gemini/antigravity/bin/agentapi'),
+      ].filter(Boolean);
+      for (const candidate of candidates) {
+        try {
+          accessSync(candidate, constants.X_OK);
+          bin = candidate;
+          break;
+        } catch {}
+      }
+    }
     try {
-      const result = await this.exec('agentapi', args, { timeout: 30000, maxBuffer: 1024 * 1024 });
+      const result = await this.exec(bin, args, { timeout: 30000, maxBuffer: 1024 * 1024 });
       if (result.code || result.exitCode)
         throw Object.assign(Error('agentapi failed'), { stderr: result.stderr });
       return String(result.stdout ?? '').trim();
@@ -390,14 +580,595 @@ export class Conversations {
       });
     }
   }
-  async sendMessage(id, text) {
-    if (typeof text !== 'string' || !text.trim()) throw invalid('Expected message text');
-    await this.agent(['send-message', id, text]);
+  launchAgy(args, cwd, { id, title, prompt }) {
+    if (!this.agyBin) return null;
+    let work = homedir();
+    try {
+      if (cwd && statSync(cwd).isDirectory()) work = cwd;
+    } catch {}
+    const child = spawn(this.agyBin, args, {
+      cwd: work,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    this.agyChildren.add(child);
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk;
+    });
+    const rl = createInterface({ input: child.stdout });
+    const isResume = Boolean(id);
+    if (isResume) {
+      this.observe({ conversationId: id, lastUserInput: prompt }, 'running');
+    }
+    return new Promise((resolveStart, rejectStart) => {
+      let settled = false;
+      const doneResolve = (v) => {
+        if (settled) return;
+        settled = true;
+        resolveStart(v);
+      };
+      const doneReject = (e) => {
+        if (settled) return;
+        settled = true;
+        rejectStart(e);
+      };
+      const timer = setTimeout(() => {
+        if (isResume) doneResolve({ ok: true, conversationId: id, provider: 'antigravity' });
+        else doneResolve({ ok: true, provider: 'antigravity', pending: true });
+      }, isResume ? 250 : 10000);
+
+      rl.on('line', (line) => {
+        if (id) return;
+        try {
+          const obj = JSON.parse(line);
+          const found = obj?.conversation_id ?? obj?.conversationId ?? obj?.session_id;
+          if (typeof found === 'string' && found) {
+            id = found;
+            clearTimeout(timer);
+            this.observe({ conversationId: id, conversationTitle: title, lastUserInput: prompt, cwd: work }, 'running');
+            doneResolve({ ok: true, conversationId: id, provider: 'antigravity' });
+          }
+        } catch {}
+      });
+
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        this.agyChildren.delete(child);
+        doneReject(new BridgeError(503, 'AGENTAPI_UNAVAILABLE', 'agy CLI unavailable: ' + redact(err.message)));
+      });
+
+      child.once('close', (code) => {
+        clearTimeout(timer);
+        this.agyChildren.delete(child);
+        this.scanBrain();
+        if (code !== 0) {
+          const rawErr = redact(stderr.trim() || `agy exited with code ${code}`).slice(0, 400);
+          const msg = /trajectory not found/i.test(rawErr)
+            ? '此会话属于桌面端独立会话，请点右上角 + 新建 Antigravity 会话即可在手机上连续对话。'
+            : rawErr;
+          doneReject(new BridgeError(503, 'AGENTAPI_UNAVAILABLE', msg));
+          if (id) {
+            this.update(id, { runState: 'idle' });
+            const item = {
+              id: 'agy_err_' + Date.now(),
+              conversationId: id,
+              role: 'system',
+              kind: 'error',
+              text: msg,
+              toolName: null,
+              toolStatus: null,
+              timestamp: new Date().toISOString(),
+            };
+            const tail = this.tails.get(id);
+            if (tail) tail.items.push(item);
+            this.emit('transcript.delta', { conversationId: id, items: [item] });
+          }
+          return;
+        }
+        doneResolve({ ok: true, ...(id ? { conversationId: id } : {}), provider: 'antigravity' });
+        if (id) this.update(id, { runState: 'idle' });
+      });
+    });
+  }
+  async callDesktopRelay(route, payload) {
+    if (!this.relayUrl || !this.relayTokenPath) return { reachable: false };
+    let token;
+    try {
+      token = readFileSync(this.relayTokenPath, 'utf8').trim();
+    } catch {
+      return { reachable: false };
+    }
+    if (!token) return { reachable: false };
+    try {
+      const res = await this.fetchImpl(`${this.relayUrl}${route}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-relay-token': token,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(60000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.ok) return { reachable: true, ok: true, data };
+      const msg = redact(data?.stderr || data?.error || `Relay error (${res.status})`).slice(0, 400);
+      return { reachable: true, ok: false, status: res.status, error: msg };
+    } catch {
+      return { reachable: false };
+    }
+  }
+  async fetchUsage(refresh = false) {
+    const now = Date.now();
+    if (!refresh && this.usageCache && now - this.usageCache.at < 60_000) {
+      return this.usageCache.value;
+    }
+    if (refresh) this.codex?.scan();
+    const codexGroups = this.codex?.getQuotaGroups() ?? [];
+    let agyGroups = [];
+    let description = null;
+    let agyError = null;
+    if (this.agyBin) {
+      try {
+        const { stdout } = await agentExec(this.agyBin, ['usage', '--json'], {
+          timeout: 20_000,
+          maxBuffer: 512 * 1024,
+        });
+        const cleaned = String(stdout || '').trim();
+        const jsonStart = cleaned.indexOf('{');
+        const parsed = JSON.parse(jsonStart >= 0 ? cleaned.slice(jsonStart) : cleaned);
+        const data = parsed?.command?.data ?? {};
+        description = data.description ? String(data.description) : null;
+        agyGroups = Array.isArray(data.groups)
+          ? data.groups.map((g) => ({
+              name: String(g.name || ''),
+              description: g.description ? String(g.description) : null,
+              buckets: Array.isArray(g.buckets)
+                ? g.buckets.map((b) => {
+                    const frac = typeof b.remaining_fraction === 'number' ? Math.max(0, Math.min(1, b.remaining_fraction)) : 0;
+                    return {
+                      id: String(b.id || ''),
+                      name: String(b.name || ''),
+                      window: String(b.window || ''),
+                      remainingFraction: frac,
+                      remainingPercent: Math.round(frac * 100),
+                      resetTime: b.reset_time ? String(b.reset_time) : null,
+                      description: b.description ? String(b.description) : null,
+                    };
+                  })
+                : [],
+            }))
+          : [];
+      } catch (err) {
+        agyError = redact(err.stderr || err.message || 'Failed to fetch usage').slice(0, 240);
+      }
+    } else {
+      agyError = 'agy CLI unavailable';
+    }
+    const groups = [...agyGroups, ...codexGroups];
+    const value = {
+      available: groups.length > 0,
+      fetchedAt: new Date().toISOString(),
+      description,
+      groups,
+      ...(groups.length === 0 && agyError ? { error: agyError } : {}),
+    };
+    if (groups.length > 0) this.usageCache = { at: now, value };
+    return value;
+  }
+  async fetchModels(refresh = false) {
+    const now = Date.now();
+    if (!refresh && this.modelsCache && now - this.modelsCache.at < 300_000) {
+      return this.modelsCache.value;
+    }
+    const codexModels = [
+      { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
+      { id: 'gpt-5.4', label: 'GPT-5.4' },
+      { id: 'o3', label: 'o3' },
+    ];
+    let antigravity = [];
+    if (this.agyBin) {
+      try {
+        const { stdout } = await agentExec(this.agyBin, ['models'], {
+          timeout: 20_000,
+          maxBuffer: 256 * 1024,
+        });
+        const lines = String(stdout || '')
+          .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
+          .replace(/\r[^\n]*\r/g, '\n')
+          .replace(/\r/g, '\n')
+          .split('\n');
+        for (const raw of lines) {
+          const line = raw.trim();
+          const m = line.match(/^([a-z0-9][a-z0-9._-]{2,64})(?:\t+|\s{2,})(.+)$/);
+          if (m) antigravity.push({ id: m[1], label: m[2].trim() });
+        }
+      } catch {
+        /* Fallback below if agy models fails */
+      }
+    }
+    if (!antigravity.length) {
+      antigravity = [
+        { id: 'pro', label: 'Pro (Auto)' },
+        { id: 'flash', label: 'Flash (Auto)' },
+        { id: 'flash_lite', label: 'Flash Lite' },
+      ];
+    }
+    const deepseekModels = [
+      { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+      { id: 'deepseek-flash', label: 'DeepSeek V4.1 Flash' },
+    ];
+    const value = { fetchedAt: new Date().toISOString(), antigravity, codex: codexModels, deepseek: deepseekModels };
+    this.modelsCache = { at: now, value };
+    return value;
+  }
+  listWorkspaces() {
+    const map = new Map();
+    const record = (dirPath, updatedAt, countDelta = 0) => {
+      if (!dirPath || typeof dirPath !== 'string') return;
+      const trimmed = dirPath.trim().replace(/\/+$/, '') || '/';
+      try {
+        if (!statSync(trimmed).isDirectory()) return;
+      } catch {
+        return;
+      }
+      const prev = map.get(trimmed);
+      const latest =
+        prev?.lastUsedAt && updatedAt
+          ? (updatedAt > prev.lastUsedAt ? updatedAt : prev.lastUsedAt)
+          : (updatedAt || prev?.lastUsedAt || null);
+      map.set(trimmed, {
+        path: trimmed,
+        name: basename(trimmed) || trimmed,
+        lastUsedAt: latest,
+        conversationCount: (prev?.conversationCount ?? 0) + countDelta,
+      });
+    };
+    for (const s of [
+      ...this.summaries.values(),
+      ...(this.codex?.summaries.values() ?? []),
+      ...(this.deepseek?.summaries.values() ?? []),
+    ]) {
+      if (s.projectPath) record(s.projectPath, s.updatedAt, 1);
+    }
+    for (const root of [join(homedir(), 'Documents', 'Gemini'), join(homedir(), 'Projects'), join(homedir(), 'Code')]) {
+      try {
+        if (!statSync(root).isDirectory()) continue;
+        record(root, null, 0);
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory() && !entry.name.startsWith('.')) {
+            record(join(root, entry.name), null, 0);
+          }
+        }
+      } catch {}
+    }
+    const workspaces = [...map.values()]
+      .sort((a, b) => {
+        if (a.lastUsedAt && b.lastUsedAt) return b.lastUsedAt.localeCompare(a.lastUsedAt);
+        if (a.lastUsedAt) return -1;
+        if (b.lastUsedAt) return 1;
+        return a.name.localeCompare(b.name);
+      })
+      .slice(0, 30);
+    return { workspaces };
+  }
+  listSkills(refresh = false) {
+    const now = Date.now();
+    if (!refresh && this.skillsCache && now - this.skillsCache.at < 60_000) {
+      return this.skillsCache.value;
+    }
+    const home = homedir();
+    const featuredOrder = [
+      'codex-swarm',
+      'codex-collab',
+      'grill-me',
+      'subagent-project-manager',
+      'unified-coding-principles',
+      'understand',
+    ];
+    const featuredSet = new Set(featuredOrder);
+    const byName = new Map();
+
+    const parseSkillFile = (skillFile, fallbackName, source) => {
+      try {
+        if (!statSync(skillFile).isFile()) return;
+        const head = readFileSync(skillFile, 'utf8').slice(0, 1800);
+        let name = fallbackName;
+        let description = '';
+        const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(head);
+        if (fm) {
+          const body = fm[1];
+          const nMatch = /^name:\s*["']?([^"'\r\n]+)["']?/m.exec(body);
+          if (nMatch?.[1]?.trim()) name = nMatch[1].trim();
+          const dMatch = /^description:\s*["']?([^\r\n]+)["']?/m.exec(body);
+          if (dMatch?.[1]?.trim()) {
+            description = dMatch[1].trim().replace(/^["']|["']$/g, '').slice(0, 140);
+          }
+        }
+        if (!name || byName.has(name)) return;
+        byName.set(name, {
+          name,
+          description,
+          source,
+          featured: featuredSet.has(name),
+        });
+      } catch {}
+    };
+
+    const scanSkillsDir = (dir, source) => {
+      try {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.name.startsWith('.') || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
+          parseSkillFile(join(dir, entry.name, 'SKILL.md'), entry.name, source);
+        }
+      } catch {}
+    };
+
+    // 1. Antigravity plugin skills (e.g. codex-collab, codex-swarm; follow symlinks)
+    const pluginsDir = join(home, '.gemini', 'config', 'plugins');
+    try {
+      for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (plugin.name.startsWith('.') || (!plugin.isDirectory() && !plugin.isSymbolicLink())) continue;
+        scanSkillsDir(join(pluginsDir, plugin.name, 'skills'), plugin.name);
+      }
+    } catch {}
+    // 2. Antigravity user skills
+    scanSkillsDir(join(home, '.gemini', 'config', 'skills'), 'antigravity');
+    // 3. Codex skills
+    scanSkillsDir(join(home, '.codex', 'skills'), 'codex');
+
+    const skills = [...byName.values()].sort((a, b) => {
+      const ai = featuredOrder.indexOf(a.name);
+      const bi = featuredOrder.indexOf(b.name);
+      if (ai !== -1 && bi !== -1) return ai - bi;
+      if (ai !== -1) return -1;
+      if (bi !== -1) return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    const value = { fetchedAt: new Date().toISOString(), skills };
+    this.skillsCache = { at: now, value };
+    return value;
+  }
+  async sendMessage(id, text, options = {}) {
+    const rawText = typeof text === 'string' ? text.trim() : '';
+    const rawImages = Array.isArray(options?.images) ? options.images : [];
+    const validImages = rawImages
+      .filter((p) => isLocalAbsPath(p) && imageExtRe.test(p))
+      .slice(0, 6);
+    if (!rawText && !validImages.length) throw invalid('Expected message text or images');
+    const finalText = validImages.length
+      ? [
+          rawText,
+          `[用户从手机上传了 ${validImages.length} 张图片，请使用 read_file 查看以下本地图片路径]\n${validImages.map((p) => `![用户上传图片](${p})`).join('\n')}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : rawText;
+    const model = typeof options?.model === 'string' && options.model.trim() ? options.model.trim() : undefined;
+    if (model && (!/^[a-zA-Z0-9._:/-]{1,80}$/.test(model) || model.startsWith('-'))) {
+      throw invalid('Invalid model');
+    }
+    if (id.startsWith('codex:')) {
+      if (!this.codex) throw unavailable();
+      return this.codex.sendMessage(id, finalText, model);
+    }
+    if (id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      return this.deepseek.sendMessage(id, finalText, model);
+    }
+    if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
+      if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
+      const source = this.sessionSource.get(id);
+      if (source !== 'cli') {
+        const relay = await this.callDesktopRelay('/send-message', {
+          conversationId: id,
+          message: finalText,
+          asUser: true,
+          ...(model ? { model } : {}),
+        });
+        if (relay.reachable) {
+          if (relay.ok) {
+            this.observe({ conversationId: id, lastUserInput: rawText || '[图片]' }, 'running');
+            return { ok: true, conversationId: id, provider: 'antigravity', via: 'desktop-relay' };
+          }
+          throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error);
+        }
+        if (source === 'desktop') {
+          throw new BridgeError(
+            503,
+            'AGENTAPI_UNAVAILABLE',
+            '桌面端 Sidecar 中继（LAN Remote Agent Relay）未运行，请在 Antigravity 的 Automations 页面开启它。'
+          );
+        }
+      }
+      if (this.agyBin) {
+        const cwd = this.summaries.get(id)?.projectPath;
+        return this.launchAgy(
+          [
+            '--conversation',
+            id,
+            '-p',
+            finalText,
+            '--output-format',
+            'stream-json',
+            '--mode',
+            'auto',
+            ...(model ? ['--model', model] : []),
+          ],
+          cwd,
+          { id, prompt: finalText }
+        );
+      }
+    }
+    const args = ['send-message', '--as-user', ...(model ? [`--model=${model}`] : []), id, finalText];
+    await this.agent(args);
     return { ok: true, conversationId: id };
   }
-  async createConversation(prompt, title) {
+  cancelConversation(id) {
+    if (typeof id === 'string' && id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started DeepSeek tasks can be cancelled');
+      return this.deepseek.cancel(id);
+    }
+    if (!this.codex) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started Codex tasks can be cancelled');
+    return this.codex.cancel(id);
+  }
+  async deleteConversation(id) {
+    if (typeof id !== 'string' || !id.trim()) throw invalid('Invalid conversation ID');
+    if (id.startsWith('codex:')) {
+      if (!this.codex) throw unavailable();
+      return this.codex.deleteConversation(id);
+    }
+    if (id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      return this.deepseek.deleteConversation(id);
+    }
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
+    const summary = this.summaries.get(id);
+    if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (summary.runState === 'running' || summary.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先等待或停止正在运行的任务再删除');
+    }
+    const source = this.sessionSource.get(id);
+    if (source === 'cli') {
+      if (!this.agyBin) throw new BridgeError(503, 'AGENTAPI_UNAVAILABLE', 'agy CLI unavailable');
+      try {
+        await agentExec(this.agyBin, ['conversations', 'clean', '--yes', id], { timeout: 20_000 });
+      } catch (err) {
+        throw new BridgeError(502, 'AGENTAPI_ERROR', redact(err.stderr || err.message || 'Delete failed').slice(0, 300));
+      }
+    } else {
+      const relay = await this.callDesktopRelay('/delete-conversation', { conversationId: id });
+      if (!relay.reachable) {
+        throw new BridgeError(
+          503,
+          'AGENTAPI_UNAVAILABLE',
+          '桌面端 Sidecar 中继（LAN Remote Agent Relay）未运行，无法删除桌面端会话。'
+        );
+      }
+      if (!relay.ok) {
+        throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error || 'Delete failed');
+      }
+    }
+    this.summaries.delete(id);
+    this.tails.delete(id);
+    this.baseState.delete(id);
+    this.sessionSource.delete(id);
+    this.archivedIds.delete(id);
+    this.persistArchived();
+    this.emit('conversation.deleted', { conversationId: id });
+    return { ok: true, conversationId: id, deleted: true };
+  }
+  async archiveConversation(id) {
+    if (typeof id !== 'string' || !id.trim()) throw invalid('Invalid conversation ID');
+    if (id.startsWith('codex:')) {
+      if (!this.codex) throw unavailable();
+      const result = await this.codex.archiveConversation(id);
+      this.archivedIds.add(id);
+      this.persistArchived();
+      return result;
+    }
+    if (id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      const result = this.deepseek.archiveConversation(id);
+      this.archivedIds.add(id);
+      this.persistArchived();
+      return result;
+    }
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
+    const summary = this.summaries.get(id);
+    if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (summary.runState === 'running' || summary.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先等待或停止正在运行的任务再归档');
+    }
+    const source = this.sessionSource.get(id);
+    let archivedOnDesktop = false;
+    if (source !== 'cli') {
+      const relay = await this.callDesktopRelay('/archive-conversation', { conversationId: id });
+      if (relay.reachable && relay.ok) archivedOnDesktop = true;
+    }
+    this.archivedIds.add(id);
+    this.persistArchived();
+    this.summaries.delete(id);
+    this.tails.delete(id);
+    this.baseState.delete(id);
+    this.emit('conversation.deleted', { conversationId: id, archived: true });
+    return { ok: true, conversationId: id, archived: true, archivedOnDesktop };
+  }
+  async createConversation(prompt, title, options = {}) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw invalid('Expected a prompt');
-    const output = await this.agent(['new-conversation', prompt]);
+    const { provider = 'antigravity' } = options;
+    if (!['antigravity', 'codex', 'deepseek'].includes(provider)) throw invalid('Invalid provider');
+    validateOptions(options);
+    const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : undefined;
+    const target = typeof options.target === 'string' ? options.target : undefined;
+    if (target && !['desktop', 'cli'].includes(target)) throw invalid('Invalid target');
+    if (provider === 'codex') {
+      if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
+      if (!this.codex) throw unavailable();
+      return this.codex.createConversation(prompt, title, options);
+    }
+    if (provider === 'deepseek') {
+      if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      return this.deepseek.createConversation(prompt, title, options);
+    }
+    if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
+      if (target === 'desktop') {
+        const fullPrompt = options.cwd ? `[工作目录: ${options.cwd}]\n\n${prompt}` : prompt;
+        const relay = await this.callDesktopRelay('/new-conversation', {
+          prompt: fullPrompt,
+          ...(title ? { title } : {}),
+          ...(model ? { model } : {}),
+        });
+        if (relay.reachable) {
+          if (!relay.ok) throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error);
+          const output = String(relay.data?.stdout || '');
+          let id;
+          try {
+            const parsed = JSON.parse(output);
+            id = parsed.conversationId ?? parsed.conversation_id ?? parsed.id;
+          } catch {}
+          if (!id) id = output.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
+          if (id) {
+            this.sessionSource.set(id, 'desktop');
+            this.observe(
+              { conversationId: id, conversationTitle: title, lastUserInput: prompt, cwd: options.cwd },
+              'running'
+            );
+          }
+          return { ok: true, ...(id ? { conversationId: id } : {}), provider: 'antigravity', via: 'desktop-relay' };
+        }
+        if (!this.agyBin) {
+          throw new BridgeError(
+            503,
+            'AGENTAPI_UNAVAILABLE',
+            '桌面端 Sidecar 中继（LAN Remote Agent Relay）未运行，请在 Antigravity 的 Automations 页面开启它。'
+          );
+        }
+      }
+      if (this.agyBin) {
+        return this.launchAgy(
+          [
+            '-p',
+            prompt,
+            '--output-format',
+            'stream-json',
+            '--mode',
+            'auto',
+            ...(model ? ['--model', model] : []),
+          ],
+          options.cwd,
+          { title, prompt }
+        );
+      }
+    }
+    const output = await this.agent([
+      'new-conversation',
+      ...(model ? [`--model=${model}`] : []),
+      prompt,
+    ]);
     let id;
     try {
       const parsed = JSON.parse(output);

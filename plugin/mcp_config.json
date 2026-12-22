@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "antigravity-lan-remote": {
+    "lan-remote": {
       "command": "/bin/sh",
       "args": [
         "./mcp/run-mcp.sh"

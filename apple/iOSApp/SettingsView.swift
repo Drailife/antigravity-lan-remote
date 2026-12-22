@@ -7,8 +7,7 @@ struct SettingsView: View {
     var watchBridge: PhoneWatchBridge
 
     @State private var showPairingSheet = false
-    @State private var editingTailscaleProfile: HostProfile?
-    @State private var tailscaleHostDraft = ""
+    @State private var editingNetworkProfile: HostProfile?
 
     var body: some View {
         NavigationStack {
@@ -37,9 +36,25 @@ struct SettingsView: View {
                                                     .foregroundStyle(.green)
                                             }
                                         }
-                                        Text("LAN: \(profile.lanHost):\(profile.port)")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
+                                        HStack(spacing: 5) {
+                                            Text("LAN: \(profile.useTLS ? "https" : "http")://\(profile.lanHost):\(profile.port)")
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                            if profile.useTLS && profile.tlsFingerprint != nil {
+                                                Label("TLS 锁定", systemImage: "lock.shield.fill")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.green)
+                                            } else if !profile.useTLS {
+                                                Text("明文")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.orange)
+                                            }
+                                        }
+                                        if let remote = profile.remoteEndpoint, !remote.host.isEmpty {
+                                            Text("VPS: https://\(remote.host):\(remote.port) · \(preferenceLabel(profile.effectiveConnectionPreference))")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.purple)
+                                        }
                                         if let ts = profile.tailscaleHost, !ts.isEmpty {
                                             Text("Tailscale: \(ts):\(profile.port)")
                                                 .font(.caption2.monospaced())
@@ -49,8 +64,7 @@ struct SettingsView: View {
                                 }
                                 Spacer()
                                 Button {
-                                    editingTailscaleProfile = profile
-                                    tailscaleHostDraft = profile.tailscaleHost ?? ""
+                                    editingNetworkProfile = profile
                                 } label: {
                                     Image(systemName: "network")
                                 }
@@ -93,64 +107,310 @@ struct SettingsView: View {
                     .disabled(store.activeProfile == nil)
                 }
 
-                Section("Apple Watch 同步") {
-                    HStack {
-                        Text("配对状态")
-                        Spacer()
-                        Text(watchBridge.isPaired ? (watchBridge.isWatchAppInstalled ? "已安装 Watch App" : "未安装 Watch App") : "未配对 Apple Watch")
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Text("即时可达")
-                        Spacer()
-                        Text(watchBridge.isReachable ? "在线" : "后台/未直连")
-                            .foregroundStyle(.secondary)
-                    }
-                    if let lastSync = watchBridge.lastSyncAt {
+                if watchBridge.isPaired {
+                    Section("Apple Watch 同步") {
                         HStack {
-                            Text("最近同步")
+                            Text("配对状态")
                             Spacer()
-                            Text(lastSync, style: .relative)
+                            Text(watchBridge.isWatchAppInstalled ? "已安装 Watch App" : "未安装 Watch App")
                                 .foregroundStyle(.secondary)
                         }
-                    }
-                    Button("重新同步凭证到手表") {
-                        if let active = store.activeProfile {
-                            watchBridge.syncProfile(active)
+                        HStack {
+                            Text("即时可达")
+                            Spacer()
+                            Text(watchBridge.isReachable ? "在线" : "后台/未直连")
+                                .foregroundStyle(.secondary)
                         }
+                        if let lastSync = watchBridge.lastSyncAt {
+                            HStack {
+                                Text("最近同步")
+                                Spacer()
+                                Text(lastSync, style: .relative)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button("重新同步凭证到手表") {
+                            if let active = store.activeProfile {
+                                watchBridge.syncProfile(active)
+                            }
+                        }
+                        .disabled(store.activeProfile == nil || !watchBridge.isSupported)
                     }
-                    .disabled(store.activeProfile == nil || !watchBridge.isSupported)
                 }
 
-                Section("局域网与后台说明") {
-                    Text("纯局域网无 APNs 模式下，iPhone 退入后台约 30 秒后系统可能挂起 WebSocket；长时间锁屏后抬腕打开 Watch App 时，手表会直接连局域网拉取待审批列表。外出脱离 Wi-Fi 时可在 Mac 条目中配置 Tailscale IP 自动回退。")
+                Section("局域网与远程说明") {
+                    Text("纯局域网无 APNs 模式下，iPhone 退入后台约 30 秒后系统可能挂起 WebSocket。外出脱离 Wi-Fi 时可点击 Mac 右侧网络图标配置公网 VPS（HTTPS/WSS）或 Tailscale 私网备用地址；在公共 Wi-Fi 下建议选择「仅远程 VPS」防止明文探测局域网。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("设置")
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showPairingSheet) {
                 PairingSheetView(store: store, discovery: discovery)
             }
-            .alert("配置 Tailscale 备用地址", isPresented: Binding(
-                get: { editingTailscaleProfile != nil },
-                set: { if !$0 { editingTailscaleProfile = nil } }
-            )) {
-                TextField("例如 100.64.x.y", text: $tailscaleHostDraft)
-                    .autocorrectionDisabled()
-                Button("取消", role: .cancel) { editingTailscaleProfile = nil }
-                Button("保存") {
-                    if var profile = editingTailscaleProfile {
-                        let cleaned = tailscaleHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        profile.tailscaleHost = cleaned.isEmpty ? nil : cleaned
-                        store.updateProfile(profile)
-                    }
-                    editingTailscaleProfile = nil
+            .sheet(item: $editingNetworkProfile) { profile in
+                HostNetworkSettingsSheet(profile: profile) { updated in
+                    store.updateProfile(updated)
                 }
-            } message: {
-                Text("局域网不可达时将自动切换到此 Tailscale 私网地址。")
             }
         }
+    }
+
+    private func preferenceLabel(_ pref: ConnectionPreference) -> String {
+        switch pref {
+        case .auto: "自动"
+        case .remoteFirst: "远程优先"
+        case .remoteOnly: "仅远程"
+        }
+    }
+}
+
+struct HostNetworkSettingsSheet: View {
+    let profile: HostProfile
+    let onSave: (HostProfile) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var remoteHost: String
+    @State private var remotePortText: String
+    @State private var preference: ConnectionPreference
+    @State private var tailscaleHost: String
+    @State private var isTesting = false
+    @State private var testGeneration = 0
+    @State private var testStatusMessage: String?
+    @State private var testSucceeded = false
+    @State private var errorMessage: String?
+
+    init(profile: HostProfile, onSave: @escaping (HostProfile) -> Void) {
+        self.profile = profile
+        self.onSave = onSave
+        _remoteHost = State(initialValue: profile.remoteEndpoint?.host ?? "")
+        _remotePortText = State(initialValue: String(profile.remoteEndpoint?.port ?? 443))
+        _preference = State(initialValue: profile.effectiveConnectionPreference)
+        _tailscaleHost = State(initialValue: profile.tailscaleHost ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("公网 IP 或域名（例如 203.0.113.10）", text: $remoteHost)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                    TextField("HTTPS 端口（默认 443）", text: $remotePortText)
+                        .keyboardType(.numberPad)
+                    Picker("连接策略", selection: $preference) {
+                        Text("自动（局域网优先，断网切远程）").tag(ConnectionPreference.auto)
+                        Text("远程优先（不降级明文）").tag(ConnectionPreference.remoteFirst)
+                        Text("仅远程 VPS（外出最安全）").tag(ConnectionPreference.remoteOnly)
+                    }
+                    Button {
+                        testRemoteConnection()
+                    } label: {
+                        HStack {
+                            Label(isTesting ? "正在测试远程连接…" : "测试远程 HTTPS 连接", systemImage: "checkmark.shield")
+                            if isTesting {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isTesting || remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if let testStatusMessage {
+                        Text(testStatusMessage)
+                            .font(.caption)
+                            .foregroundStyle(testSucceeded ? .green : .red)
+                    }
+                } header: {
+                    Text("远程公网服务器（HTTPS / WSS）")
+                } footer: {
+                    Text("远程通道强制使用 HTTPS/WSS，并在 Mac 端运行于隔离远程端口，仅允许已配对设备凭证访问。留空公网地址可关闭远程通道。")
+                }
+
+                Section {
+                    HStack {
+                        Label(
+                            profile.useTLS ? "已启用 HTTPS（证书指纹已锁定）" : "未启用（明文 HTTP）",
+                            systemImage: profile.useTLS ? "lock.shield.fill" : "exclamationmark.shield"
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(profile.useTLS ? .green : .orange)
+                    }
+                    if let pin = profile.tlsFingerprint, pin.count >= 16 {
+                        Text("SHA-256: \(pin.prefix(12))…\(pin.suffix(8))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("局域网传输安全（LAN TLS）")
+                } footer: {
+                    Text(profile.useTLS
+                         ? "局域网通信已强制使用 HTTPS/WSS 并校验 Mac 专属证书指纹，公共 Wi-Fi 无法劫持或窃取凭证。"
+                         : "连接远程 HTTPS 后会自动同步 Mac 的局域网证书指纹并升级加密。")
+                }
+
+                Section {
+                    TextField("例如 100.64.x.y", text: $tailscaleHost)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    Text("Tailscale / 私网备用地址（可选）")
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("网络与远程设置")
+            .onChange(of: remoteHost) { _, _ in invalidateTestState() }
+            .onChange(of: remotePortText) { _, _ in invalidateTestState() }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        save()
+                    }
+                }
+            }
+        }
+    }
+
+    private func invalidateTestState() {
+        testGeneration += 1
+        testStatusMessage = nil
+        testSucceeded = false
+        errorMessage = nil
+    }
+
+    private func parseRemoteEndpoint() -> Result<RemoteEndpoint?, ValidationError> {
+        let raw = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return .success(nil) }
+
+        let parsedHost: String
+        var parsedPort: Int? = nil
+
+        if raw.contains("://") || raw.contains("/") {
+            let candidate = raw.contains("://") ? raw : "https://\(raw)"
+            guard let components = URLComponents(string: candidate),
+                  let host = components.host, !host.isEmpty else {
+                return .failure(.message("远程地址格式无效，请输入公网 IP 或域名（例如 203.0.113.10）。"))
+            }
+            parsedHost = host
+            parsedPort = components.port
+        } else if let colon = raw.lastIndex(of: ":"), !raw.contains("["), raw.firstIndex(of: ":") == colon {
+            let hostPart = String(raw[..<colon])
+            let portPart = String(raw[raw.index(after: colon)...])
+            guard !hostPart.isEmpty, let port = Int(portPart), (1...65535).contains(port) else {
+                return .failure(.message("远程地址或端口格式无效。"))
+            }
+            parsedHost = hostPart
+            parsedPort = port
+        } else {
+            parsedHost = raw
+        }
+
+        let cleanHost = parsedHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowedHost = !cleanHost.isEmpty && cleanHost.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 || $0 == 58
+        }
+        guard allowedHost else {
+            return .failure(.message("远程主机包含无效字符，请输入纯 IP 或域名。"))
+        }
+
+        let port: Int
+        if let embedded = parsedPort {
+            guard (1...65535).contains(embedded) else {
+                return .failure(.message("HTTPS 端口号无效（应为 1–65535）。"))
+            }
+            port = embedded
+        } else {
+            guard let manual = Int(remotePortText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (1...65535).contains(manual) else {
+                return .failure(.message("HTTPS 端口号无效（应为 1–65535）。"))
+            }
+            port = manual
+        }
+
+        let preservedPin: String? =
+            (profile.remoteEndpoint?.host == cleanHost && profile.remoteEndpoint?.port == port)
+            ? profile.remoteEndpoint?.tlsFingerprint
+            : nil
+        return .success(RemoteEndpoint(host: cleanHost, port: port, tlsFingerprint: preservedPin))
+    }
+
+    private enum ValidationError: Error {
+        case message(String)
+        var text: String {
+            switch self {
+            case let .message(value): value
+            }
+        }
+    }
+
+    private func testRemoteConnection() {
+        errorMessage = nil
+        let endpoint: RemoteEndpoint
+        switch parseRemoteEndpoint() {
+        case let .success(value?):
+            endpoint = value
+        case .success(nil):
+            testSucceeded = false
+            testStatusMessage = "请先填写公网 IP 或域名。"
+            return
+        case let .failure(err):
+            testSucceeded = false
+            testStatusMessage = err.text
+            return
+        }
+        testGeneration += 1
+        let currentGen = testGeneration
+        isTesting = true
+        testStatusMessage = nil
+        Task {
+            do {
+                let status = try await LanBridgeClient.testRemoteStatus(
+                    endpoint: endpoint,
+                    deviceToken: profile.deviceToken,
+                    platform: "ios"
+                )
+                guard currentGen == testGeneration else { return }
+                testSucceeded = true
+                testStatusMessage = "连接成功：\(status.hostName)（\(status.mode == .remote ? "离开模式" : "在桌模式")）"
+            } catch {
+                guard currentGen == testGeneration else { return }
+                testSucceeded = false
+                testStatusMessage = "连接失败：\(error.localizedDescription)"
+            }
+            if currentGen == testGeneration {
+                isTesting = false
+            }
+        }
+    }
+
+    private func save() {
+        errorMessage = nil
+        var updated = profile
+        switch parseRemoteEndpoint() {
+        case let .success(endpoint?):
+            updated.remoteEndpoint = endpoint
+            updated.connectionPreference = preference
+        case .success(nil):
+            updated.remoteEndpoint = nil
+            updated.connectionPreference = (preference == .remoteOnly || preference == .remoteFirst) ? .auto : preference
+        case let .failure(err):
+            errorMessage = err.text
+            return
+        }
+        let ts = tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.tailscaleHost = ts.isEmpty ? nil : ts
+        onSave(updated)
+        dismiss()
     }
 }
 
@@ -301,6 +561,7 @@ struct RulesEditorView: View {
     @Bindable var store: ApprovalStore
     @State private var respectHostTurboMode = true
     @State private var autoAllowReadOnly = true
+    @State private var autoApproveSafe = false
     @State private var allowText = ""
     @State private var denyText = ""
     @State private var highRiskText = ""
@@ -309,6 +570,7 @@ struct RulesEditorView: View {
     var body: some View {
         Form {
             Section("基础策略") {
+                Toggle("自动审批非高危操作（仅拦截高危命令与跨目录写入）", isOn: $autoApproveSafe)
                 Toggle("跟随 Antigravity Turbo 模式（不弹窗）", isOn: $respectHostTurboMode)
                 Toggle("自动放行只读工具", isOn: $autoAllowReadOnly)
             }
@@ -336,6 +598,8 @@ struct RulesEditorView: View {
             }
         }
         .navigationTitle("审批过滤规则")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") {
@@ -343,6 +607,7 @@ struct RulesEditorView: View {
                     let updated = ApprovalRules(
                         autoAllowReadOnly: autoAllowReadOnly,
                         respectHostTurboMode: respectHostTurboMode,
+                        autoApproveSafe: autoApproveSafe,
                         readOnlyTools: current?.readOnlyTools ?? [],
                         allowCommandPatterns: splitLines(allowText),
                         denyCommandPatterns: splitLines(denyText),
@@ -360,6 +625,7 @@ struct RulesEditorView: View {
             if let rules = store.rules {
                 respectHostTurboMode = rules.respectHostTurboMode
                 autoAllowReadOnly = rules.autoAllowReadOnly
+                autoApproveSafe = rules.autoApproveSafe
                 allowText = rules.allowCommandPatterns.joined(separator: "\n")
                 denyText = rules.denyCommandPatterns.joined(separator: "\n")
                 highRiskText = rules.highRiskPatterns.joined(separator: "\n")
@@ -458,6 +724,8 @@ struct BarkSettingsView: View {
             }
         }
         .navigationTitle("Bark 离线推送")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") {
