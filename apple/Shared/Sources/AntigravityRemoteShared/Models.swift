@@ -800,6 +800,10 @@ public struct QuotaUsage: Codable, Sendable, Equatable {
     public var fetchedAt: String?
     public var description: String?
     public var groups: [QuotaGroup]
+    public var agyError: String?
+
+    public var antigravityError: String? { agyError ?? error }
+
     public var error: String?
 
     public init(

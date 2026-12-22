@@ -52,3 +52,23 @@ private func row(_ id: String, _ time: TimeInterval, provider: AgentProvider = .
     #expect(migrated == ["__recent__", "antigravity-project:p", "antigravity-project:q", "/legacy", "__ungrouped__"])
     #expect(ConversationGroup.migratedCollapsedIDs(migrated, rows: rows) == migrated)
 }
+
+@Test func windowsFolderLabelsPreserveIdentity() {
+    let path = #"C:\Users\Drail\Documents\论文\"#
+    let a = row("a", 2, provider: .codex, path: path)
+    let b = row("b", 1, provider: .codex, path: #"D:\论文"#)
+    #expect(a.groupDisplayName == "论文")
+    #expect(a.projectPath == path)
+    #expect(ConversationGroup.grouped([a,b]).count == 2)
+    #expect(ConversationSummary.folderLabel(#"\\host\share\workspace"#) == "workspace")
+    #expect(ConversationSummary.folderLabel(#"/tmp/a\b"#) == #"a\b"#)
+    #expect(row("x",1,project:"p",name:"正式项目",path:path).groupDisplayName == "正式项目")
+}
+
+@Test func independentQuotaErrorAndLegacyCompatibility() throws {
+    let mixed = try JSONDecoder().decode(QuotaUsage.self, from: Data(#"{"available":true,"groups":[],"agyError":"未安装"}"#.utf8))
+    #expect(mixed.error == nil)
+    #expect(mixed.antigravityError == "未安装")
+    let old = try JSONDecoder().decode(QuotaUsage.self, from: Data(#"{"available":false,"groups":[],"error":"旧版错误"}"#.utf8))
+    #expect(old.antigravityError == "旧版错误")
+}

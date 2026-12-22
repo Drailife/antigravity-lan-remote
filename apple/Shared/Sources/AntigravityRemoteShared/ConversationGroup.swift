@@ -67,6 +67,13 @@ extension ConversationSummary {
         return directory.isEmpty ? ConversationGroup.otherID : directory
     }
 
+    /// 只转换展示名称，向主机发送请求时仍保留原始路径。
+    public static func folderLabel(_ path: String) -> String {
+        let windows = path.hasPrefix("\\\\") || path.dropFirst().hasPrefix(":\\")
+        let normalized = windows ? path.replacingOccurrences(of: "\\", with: "/") : path
+        return normalized.split(separator: "/").last.map(String.init) ?? path
+    }
+
     public var groupDisplayName: String {
         switch groupID {
         case ConversationGroup.recentID: return "最近"
@@ -75,7 +82,7 @@ extension ConversationSummary {
             if let name = desktopProjectName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
                 return name
             }
-            if !directory.isEmpty { return URL(fileURLWithPath: directory).lastPathComponent }
+            if !directory.isEmpty { return Self.folderLabel(directory) }
             return "项目 " + String((desktopProjectId ?? "").prefix(8))
         }
     }

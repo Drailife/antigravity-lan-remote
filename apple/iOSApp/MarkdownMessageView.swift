@@ -1025,7 +1025,6 @@ func quotaAlertFor(provider: AgentProvider, selectedModelId: String, usage: Quot
 struct CompactQuotaBar: View {
     let usage: QuotaUsage?
     let isLoading: Bool
-    var providerFilter: String = "all"
     let onTap: (QuotaProviderTab) -> Void
 
     private var agyGroups: [QuotaGroup] {
@@ -1066,30 +1065,17 @@ struct CompactQuotaBar: View {
     }
 
     var body: some View {
-        if providerFilter != "deepseek" {
-            VStack(spacing: 0) {
-                if providerFilter != "codex" {
-                    agyRow
-                }
-                if providerFilter == "all" {
-                    Divider()
-                        .padding(.leading, 32)
-                }
-                if providerFilter != "antigravity" {
-                    codexRow
-                }
-            }
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(
-                        (providerFilter == "codex" ? hasCodexLow : (providerFilter == "antigravity" ? hasAgyLow : (hasAgyLow || hasCodexLow)))
-                            ? Color.orange.opacity(0.35)
-                            : Color.primary.opacity(0.06),
-                        lineWidth: 0.75
-                    )
-            )
+        VStack(spacing: 0) {
+            agyRow
+            Divider().padding(.leading, 32)
+            codexRow
         }
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(hasAgyLow || hasCodexLow ? Color.orange.opacity(0.35) : Color.primary.opacity(0.06),
+                        lineWidth: 0.75)
+        )
     }
 
     private var agyRow: some View {
@@ -1112,7 +1098,7 @@ struct CompactQuotaBar: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else if geminiBuckets.fiveH == nil && geminiBuckets.weekly == nil && claudeAlertBucket == nil {
-                    Text(usage?.error != nil ? "暂不可用" : "点击查看")
+                    Text(usage?.antigravityError != nil ? "暂不可用 · 查看原因" : "点击查看")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else {
@@ -1283,7 +1269,7 @@ struct InChatQuotaPanel: View {
                         ProgressView()
                             .controlSize(.mini)
                     }
-                    Text(isLoading ? "正在从 Mac 获取最新额度…" : (usage?.error ?? "暂无当前引擎额度数据"))
+                    Text(isLoading ? "正在获取最新额度…" : ((provider == .antigravity ? usage?.antigravityError : usage?.error) ?? "暂无当前引擎额度数据"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1550,7 +1536,7 @@ struct QuotaDetailSheet: View {
                     ContentUnavailableView(
                         isLoading ? "正在刷新额度…" : "暂无 \(selectedTab.label) 额度数据",
                         systemImage: "gauge.with.dots.needle.33percent",
-                        description: Text(usage?.error ?? "点击右上角刷新按钮从 Mac 获取最新额度。")
+                        description: Text((selectedTab == .antigravity ? usage?.antigravityError : usage?.error) ?? "点击右上角刷新按钮获取最新额度。")
                     )
                 }
             }

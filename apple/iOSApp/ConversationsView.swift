@@ -539,7 +539,6 @@ private struct ConversationsTopControls: View {
                 CompactQuotaBar(
                     usage: store.quotaUsage,
                     isLoading: store.isLoadingQuota,
-                    providerFilter: filter.rawValue,
                     onTap: onOpenQuota
                 )
             }
@@ -685,7 +684,7 @@ private struct DeleteConversationSheet: View {
                     }
                     if let project = conversation.projectPath, !project.isEmpty {
                         LabeledContent("目录") {
-                            Text(URL(fileURLWithPath: project).lastPathComponent)
+                            Text(ConversationSummary.folderLabel(project))
                         }
                     }
                 }
@@ -802,7 +801,7 @@ private struct NewConversationSheet: View {
         for conv in store.conversations {
             guard let path = conv.projectPath?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !path.isEmpty, seen.insert(path).inserted else { continue }
-            out.append(WorkspaceFolder(path: path, name: URL(fileURLWithPath: path).lastPathComponent))
+            out.append(WorkspaceFolder(path: path, name: ConversationSummary.folderLabel(path)))
             if out.count >= 8 { break }
         }
         return out
@@ -1901,7 +1900,7 @@ struct ConversationDetailView: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "folder")
                                     .font(.system(size: 10))
-                                Text(URL(fileURLWithPath: project).lastPathComponent)
+                                Text(ConversationSummary.folderLabel(project))
                                     .font(.caption2.weight(.medium))
                                     .lineLimit(1)
                             }
