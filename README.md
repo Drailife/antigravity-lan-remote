@@ -9,7 +9,7 @@
 
 ## 核心特性
 
-- **三引擎统一管理**：同时接管 Mac 上的 **Antigravity**（Desktop + CLI）、**OpenAI Codex**（Desktop App + CLI）与 **DeepSeek Harness (`dsh`)**（原生增量解析多帧 Zstd 会话日志，支持新建/追问/停止/归档/删除），按项目文件夹分组展示、置顶与搜索，自动过滤内部子会话。
+- **三引擎统一管理**：同时接管 Mac 上的 **Antigravity**（Desktop + CLI）、**OpenAI Codex**（Desktop App + CLI）与 **DeepSeek Harness (`dsh`)**（原生增量解析多帧 Zstd 会话日志，支持新建/追问/停止/归档/删除），支持按桌面项目分组、置顶与搜索，自动过滤内部子会话。iPhone 的「最近」和「其他会话」始终排在置顶会话之后、普通项目之前。
 - **全链路加密通信**：
   - **局域网（LAN）**：支持 `AGY_REMOTE_TLS=1` 自动签发持久化 P-256 证书，iOS 端锁定 SHA-256 证书指纹（HTTPS/WSS），防公共 Wi-Fi 窃听与劫持；
   - **公网远程（可选）**：通过自有 VPS（Caddy 自动申请 HTTPS 证书 + 受限 SSH 反向隧道 + 隔离回环端口 `127.0.0.1:18766` + `X-Remote-Proxy-Secret` 校验）实现无域名、跨外网安全访问；通过 VPS HTTPS 认证后还可自动同步并锁定 Mac 的局域网证书指纹。

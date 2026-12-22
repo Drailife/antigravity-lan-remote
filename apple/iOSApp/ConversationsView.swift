@@ -144,16 +144,6 @@ private func formattedModelDisplayName(id: String, options: [ModelOption]) -> St
     return options.first(where: { $0.id == id })?.label ?? id
 }
 
-private struct FolderGroup: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let fullPath: String?
-    let conversations: [ConversationSummary]
-    let latestUpdatedAt: Date
-    let hasRunning: Bool
-    let pendingApprovalCount: Int
-}
-
 private func compactRelativeTime(_ date: Date) -> String {
     let seconds = max(0, Int(Date().timeIntervalSince(date)))
     if seconds < 60 { return "刚刚" }
@@ -193,7 +183,9 @@ struct ConversationsView: View {
     @State private var pendingDeleteConversation: ConversationSummary?
 
     private var pinnedIds: Set<String> { decodeIdSet(pinnedIdsRaw) }
-    private var collapsedFolders: Set<String> { decodeIdSet(collapsedFoldersRaw) }
+    private var collapsedFolders: Set<String> {
+        ConversationGroup.migratedCollapsedIDs(decodeIdSet(collapsedFoldersRaw), rows: store.conversations)
+    }
 
     private var pendingActionCount: Int {
         store.pendingApprovals.count + store.pendingQuestions.count
@@ -212,6 +204,7 @@ struct ConversationsView: View {
             guard !q.isEmpty else { return true }
             if conv.title.lowercased().contains(q) { return true }
             if (conv.lastMessagePreview ?? "").lowercased().contains(q) { return true }
+            if conv.groupDisplayName.lowercased().contains(q) { return true }
             if (conv.projectPath ?? "").lowercased().contains(q) { return true }
             let providerName: String = switch conv.effectiveProvider {
             case .codex: "codex"
@@ -230,32 +223,8 @@ struct ConversationsView: View {
         filteredConversations.filter { !pinnedIds.contains($0.id) }
     }
 
-    private var folderGroups: [FolderGroup] {
-        var buckets: [String: [ConversationSummary]] = [:]
-        for conv in unpinnedConversations {
-            let trimmed = conv.projectPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let key = conv.desktopProjectId.map { "codex-project:" + $0 }
-                ?? (trimmed.isEmpty ? "__ungrouped__" : trimmed)
-            buckets[key, default: []].append(conv)
-        }
-        return buckets.map { key, list in
-            let sorted = list.sorted {
-                $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id < $1.id
-            }
-            let name = sorted.first?.desktopProjectName ?? (key == "__ungrouped__" ? "其他会话" : URL(fileURLWithPath: key).lastPathComponent)
-            return FolderGroup(
-                id: key,
-                name: name.isEmpty ? key : name,
-                fullPath: key == "__ungrouped__" || key == "codex-project:" ? nil : sorted.first?.projectPath,
-                conversations: sorted,
-                latestUpdatedAt: sorted.first?.updatedAt ?? .distantPast,
-                hasRunning: sorted.contains { $0.runState == .running },
-                pendingApprovalCount: sorted.reduce(0) { $0 + $1.pendingApprovalCount }
-            )
-        }
-        .sorted {
-            $0.latestUpdatedAt != $1.latestUpdatedAt ? $0.latestUpdatedAt > $1.latestUpdatedAt : $0.id < $1.id
-        }
+    private var folderGroups: [ConversationGroup] {
+        ConversationGroup.grouped(unpinnedConversations)
     }
 
     var body: some View {
@@ -315,8 +284,9 @@ struct ConversationsView: View {
                     }
 
                     if groupByFolder {
+                        let collapsed = collapsedFolders
                         ForEach(folderGroups) { group in
-                            let rows = collapsedFolders.contains(group.id) ? [] : group.conversations
+                            let rows = collapsed.contains(group.id) ? [] : group.conversations
                             Section {
                                 ForEach(rows) { conv in
                                     conversationLinkRow(conv, showFolder: false, isPinned: false)
@@ -324,7 +294,7 @@ struct ConversationsView: View {
                             } header: {
                                 FolderSectionHeader(
                                     group: group,
-                                    isCollapsed: collapsedFolders.contains(group.id)
+                                    isCollapsed: collapsed.contains(group.id)
                                 ) {
                                     toggleFolder(group.id)
                                 }
@@ -355,7 +325,7 @@ struct ConversationsView: View {
                         Image(systemName: groupByFolder ? "folder.fill" : "clock")
                             .symbolRenderingMode(.hierarchical)
                     }
-                    .accessibilityLabel(groupByFolder ? "切换为按时间排序" : "切换为按文件夹分组")
+                    .accessibilityLabel(groupByFolder ? "切换为按时间排序" : "切换为按项目分组")
                 }
                 ToolbarItem(placement: .principal) {
                     GlobalConnectionStrip(store: store) {
@@ -1178,7 +1148,7 @@ private struct FolderPickerSheet: View {
 // MARK: - Folder Header & Conversation Row
 
 private struct FolderSectionHeader: View, @MainActor Equatable {
-    let group: FolderGroup
+    let group: ConversationGroup
     let isCollapsed: Bool
     let onToggle: () -> Void
 
@@ -1192,9 +1162,10 @@ private struct FolderSectionHeader: View, @MainActor Equatable {
                 Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                     .font(.caption2.bold())
                     .foregroundStyle(.secondary)
-                Image(systemName: group.fullPath == nil ? "tray.fill" : "folder.fill")
+                Image(systemName: group.id == ConversationGroup.recentID ? "clock.fill" :
+                        (group.id == ConversationGroup.otherID ? "tray.fill" : "folder.fill"))
                     .font(.caption)
-                    .foregroundStyle(group.fullPath == nil ? Color.secondary : Color.blue)
+                    .foregroundStyle(group.id == ConversationGroup.otherID ? Color.secondary : Color.blue)
                 Text(group.name)
                     .font(.caption.bold())
                     .foregroundStyle(.primary)
@@ -1304,8 +1275,8 @@ struct ConversationRowView: View, @MainActor Equatable {
                         .lineLimit(2)
                 }
 
-                if showFolder, let project = conversation.projectPath, !project.isEmpty {
-                    Label(URL(fileURLWithPath: project).lastPathComponent, systemImage: "folder")
+                if showFolder {
+                    Label(conversation.groupDisplayName, systemImage: "folder")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)

@@ -89,6 +89,8 @@ stateDiagram-v2
   "id": "14baeb07-f7f5-485a-a096-5726874f9d96",
   "title": "Fix remote control proxy",
   "projectPath": "/Users/troyng/Project/XbotGo-Android",
+  "desktopProjectId": "example-project",
+  "desktopProjectName": "Android 客户端",
   "runState": "running",
   "pendingApprovalCount": 1,
   "lastMessagePreview": "Running gradle build...",
@@ -97,6 +99,12 @@ stateDiagram-v2
 ```
 
 - `runState`：`"idle"` | `"running"` | `"cancelling"` | `"waiting_approval"`
+
+`desktopProjectId` 和 `desktopProjectName` 是可选的桌面项目标识和名称。`projectPath` 仍用于工作目录和文件浏览。
+
+- Antigravity 读取桌面中继的 `projectId` 或 ConversationService 的 `metadata.projectId`。项目名称优先取服务提供的名称，否则按 ID 从本机 `~/.gemini/config/projects/<id>.json` 读取 `name`。名称缺失时使用目录名或项目 ID 前缀，分组仍以 ID 为准。
+- iPhone 用引擎和项目 ID 区分项目。空字符串 ID 表示明确无项目，统一归入「最近」。没有 ID 字段时沿用工作目录分组，连目录也没有时归入「其他会话」。
+- 在分组模式下，已置顶会话单独展示，其后固定为「最近」「其他会话」，再按最新消息时间排列项目。空分组不显示。平台筛选和搜索先于分组执行，切换为时间模式不影响分组偏好。
 
 ### 2.4 `TranscriptItem`
 

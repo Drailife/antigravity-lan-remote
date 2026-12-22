@@ -428,3 +428,50 @@ test('ERROR_MESSAGE and failed PLANNER_RESPONSE records are surfaced as error it
   assert.equal(items[1].kind, 'error');
   assert.match(items[1].text, /quota exhausted/);
 });
+
+test('桌面项目按 ID 同步，项目改名、移动和取消归属不改变工作目录', async (t) => {
+  const { conversations: c, events } = setup(t, { lsAddress: '', csrfToken: '' });
+  c.projectsDir = c.brainDir;
+  const save = (name) => writeFileSync(join(c.projectsDir, 'p1.json'), JSON.stringify({ id: 'p1', name }));
+  save('项目甲');
+  const row = { id: 'conv', projectId: 'p1', projectPath: '/work' };
+  c.callDesktopRelayGet = async () => ({ reachable: true, ok: true, data: { conversations: [row] } });
+  const refresh = async () => {
+    c.lastRelaySyncAt = 0;
+    await c.refresh();
+    return c.list()[0];
+  };
+  assert.equal((await refresh()).desktopProjectName, '项目甲');
+  c.observe({ conversationId: 'conv', cwd: '/work/sub' }, 'running');
+  assert.equal(c.list()[0].desktopProjectId, 'p1');
+  save('改名后的项目');
+  assert.equal((await refresh()).desktopProjectName, '改名后的项目');
+  assert.equal(events.at(-1).payload.desktopProjectName, '改名后的项目');
+  row.projectId = 'p2';
+  writeFileSync(join(c.projectsDir, 'p2.json'), '{');
+  assert.equal((await refresh()).desktopProjectId, 'p2');
+  assert.equal(c.list()[0].desktopProjectName, undefined);
+  row.projectId = '';
+  assert.equal((await refresh()).desktopProjectName, '最近');
+  assert.equal(c.list()[0].projectPath, '/work');
+  assert.equal(c.list()[0].desktopProjectId, '');
+});
+
+test('ConversationService 读取嵌套项目元数据，缺字段时保留原归属', async (t) => {
+  const { conversations: c } = setup(t, {
+    lsAddress: 'localhost', csrfToken: 'test',
+    fetchImpl: async url => Response.json(url.endsWith('/GetConversation')
+      ? { conversation: { id: 'a', title: '更新' } }
+      : { conversations: [
+          { id: 'a', metadata: { projectId: 'p', projectName: '示例项目' } },
+          { id: 'b', projectId: '../invalid' },
+          { id: 'c', projectPath: '/legacy' },
+        ] }),
+  });
+  await c.refresh();
+  await c.refresh('a');
+  assert.equal(c.summaries.get('a').desktopProjectId, 'p');
+  assert.equal(c.summaries.get('a').desktopProjectName, '示例项目');
+  assert.equal(c.summaries.get('b').desktopProjectId, undefined);
+  assert.equal(c.summaries.get('c').desktopProjectId, undefined);
+});

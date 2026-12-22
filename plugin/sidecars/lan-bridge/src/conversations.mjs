@@ -249,6 +249,28 @@ function itemsFrom(line, conversationId, offset, mtime) {
   ];
 }
 
+// 同一次刷新内每个项目只读取一次名称，项目 ID 与执行目录分别保存。
+function projectMetadata(row, projectsDir, names) {
+  const raw = row.projectId ?? row.metadata?.projectId;
+  if (typeof raw !== 'string') return {};
+  const id = raw.trim();
+  if (!id) return { desktopProjectId: '', desktopProjectName: '最近' };
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) return {};
+  if (!names.has(id)) {
+    let name;
+    if (projectsDir) {
+      try {
+        const project = readJson(join(projectsDir, id + '.json'), null);
+        if (project?.id === id && typeof project.name === 'string') name = project.name.trim();
+      } catch { /* 配置可能正在写入，保留分组并在下次刷新重试。 */ }
+    }
+    names.set(id, name);
+  }
+  const supplied = row.projectName ?? row.metadata?.projectName;
+  const name = (typeof supplied === 'string' && supplied.trim()) || names.get(id);
+  return { desktopProjectId: id, desktopProjectName: name ? redact(name) : undefined };
+}
+
 export class Conversations {
   constructor(options) {
     const {
@@ -263,6 +285,8 @@ export class Conversations {
     const savedArchived = this.archivedPath ? readJson(this.archivedPath, []) : [];
     this.archivedIds = new Set(Array.isArray(savedArchived) ? savedArchived.filter((s) => typeof s === 'string') : []);
     this.hiddenDesktopIds = new Set();
+    this.projectsDir = options.projectsDir ?? (options.brainDir === undefined
+      ? join(homedir(), '.gemini/config/projects') : null);
     this.lastRelaySyncAt = 0;
     // Production monitors CODEX_HOME and DSH_HOME by default. An explicitly scoped brain
     // must opt in with codexDir/codex: true or dshDir/deepseek: true to avoid reading host sessions.
@@ -550,6 +574,7 @@ export class Conversations {
   }
   async refresh(id) {
     if (id?.startsWith('codex:') || id?.startsWith('dsh:')) return;
+    const projectNames = new Map();
     if (!this.lsAddress || !this.csrfToken) {
       // Sync official Desktop titles, workspace folders, run states, and hide subagents via Sidecar relay
       const now = Date.now();
@@ -570,7 +595,7 @@ export class Conversations {
         activeTopLevel.add(row.id);
         this.hiddenDesktopIds.delete(row.id);
         this.sessionSource.set(row.id, 'desktop');
-        const patch = {};
+        const patch = projectMetadata(row, this.projectsDir, projectNames);
         if (typeof row.title === 'string' && row.title.trim()) patch.title = redact(row.title.trim());
         if (typeof row.projectPath === 'string') patch.projectPath = row.projectPath;
         const mappedState = mapRunState(row.runState);
@@ -608,7 +633,7 @@ export class Conversations {
       const body = await response.json();
       for (const row of id ? [body.conversation ?? body] : (body.conversations ?? [])) {
         const key = row.id ?? row.conversationId ?? id;
-        const patch = {};
+        const patch = projectMetadata(row, this.projectsDir, projectNames);
         if (states.includes(row.runState)) patch.runState = row.runState;
         for (const field of ['title', 'updatedAt', 'projectPath', 'lastMessagePreview'])
           if (typeof row[field] === 'string') patch[field] = redact(row[field]);
