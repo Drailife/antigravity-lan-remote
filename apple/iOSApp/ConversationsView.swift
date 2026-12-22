@@ -771,6 +771,7 @@ private struct NewConversationSheet: View {
     @State private var selectedModel = ""
     @State private var sandbox = "workspace-write"
     @State private var showFolderPicker = false
+    @State private var showSkillPicker = false
     @State private var isCreating = false
     @State private var createError: String?
 
@@ -927,6 +928,21 @@ private struct NewConversationSheet: View {
 
                 Section("任务内容") {
                     TextField("标题（可选）", text: $title)
+                    Button {
+                        showSkillPicker = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "wand.and.stars")
+                                .foregroundStyle(.purple)
+                            Text("插入 Skill（如 /codex-swarm、/codex-collab）")
+                                .font(.subheadline)
+                                .foregroundStyle(.purple)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
                     ZStack(alignment: .topLeading) {
                         if prompt.isEmpty {
                             Text("输入你想让 AI 完成的任务…")
@@ -973,6 +989,23 @@ private struct NewConversationSheet: View {
             }
             .sheet(isPresented: $showFolderPicker) {
                 FolderPickerSheet(workspaces: store.workspaces, selectedPath: $cwd)
+            }
+            .sheet(isPresented: $showSkillPicker) {
+                SkillPickerSheet(store: store) { skillName in
+                    let prefix = "/\(skillName) "
+                    let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        prompt = prefix
+                    } else if trimmed.hasPrefix("/"), let idx = trimmed.firstIndex(where: { $0.isWhitespace }) {
+                        let rest = trimmed[idx...].trimmingCharacters(in: .whitespaces)
+                        prompt = rest.isEmpty ? prefix : "\(prefix)\(rest)"
+                    } else if trimmed.hasPrefix("/") {
+                        prompt = prefix
+                    } else {
+                        prompt = "\(prefix)\(prompt)"
+                    }
+                }
+                .presentationDetents([.medium, .large])
             }
         }
     }
@@ -1263,6 +1296,141 @@ struct ConversationRowView: View, @MainActor Equatable {
     }
 }
 
+// MARK: - Skill Picker Sheet
+
+private struct SkillPickerSheet: View {
+    @Bindable var store: ApprovalStore
+    let onSelect: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+
+    private var allSkills: [SkillOption] {
+        if !store.availableSkills.isEmpty {
+            return store.availableSkills
+        }
+        return [
+            SkillOption(name: "codex-swarm", description: "多智能体 GPT Swarm 并行开发与独立验收", source: "codex-collab", featured: true),
+            SkillOption(name: "codex-collab", description: "Antigravity 与 Codex 跨模型协作与代码审查", source: "codex-collab", featured: true),
+            SkillOption(name: "grill-me", description: "写代码前的需求/方案压力测试与边界排查", source: "antigravity", featured: true),
+            SkillOption(name: "subagent-project-manager", description: "日常需求与 Bug 分级执行与子代理调度", source: "antigravity", featured: true),
+        ]
+    }
+
+    private var filteredSkills: [SkillOption] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return allSkills }
+        return allSkills.filter {
+            $0.name.lowercased().contains(q) || $0.description.lowercased().contains(q)
+        }
+    }
+
+    private var featuredSkills: [SkillOption] {
+        filteredSkills.filter(\.isFeatured)
+    }
+
+    private var otherSkills: [SkillOption] {
+        filteredSkills.filter { !$0.isFeatured }
+    }
+
+    private func friendlySubtitle(_ skill: SkillOption) -> String {
+        switch skill.name {
+        case "codex-swarm": return "多智能体 GPT Swarm 并行开发 + 独立旗舰验收"
+        case "codex-collab": return "Antigravity 架构设计 + Codex 核心实现与严格审查"
+        case "grill-me": return "动手写代码前的方案/PRD 压力测试与决策锁定"
+        case "subagent-project-manager": return "日常需求与 Bug 分级推进与上下文节省"
+        case "unified-coding-principles": return "谨慎推理、TDD 与极简手术刀式改动原则"
+        default: return skill.description.isEmpty ? "发送 /\(skill.name) 触发该 Skill" : skill.description
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !featuredSkills.isEmpty {
+                    Section("常用协作与开发 Skill") {
+                        ForEach(featuredSkills) { skill in
+                            skillRow(skill, highlighted: true)
+                        }
+                    }
+                }
+
+                if !otherSkills.isEmpty {
+                    Section("全部已安装 Skill（\(otherSkills.count)）") {
+                        ForEach(otherSkills) { skill in
+                            skillRow(skill, highlighted: false)
+                        }
+                    }
+                }
+
+                if filteredSkills.isEmpty {
+                    ContentUnavailableView(
+                        "未找到匹配的 Skill",
+                        systemImage: "wand.and.stars",
+                        description: Text("换个关键词试试，或点右上角刷新本机 Skill 列表。")
+                    )
+                }
+            }
+            .navigationTitle("调用 Skill")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索 Skill（如 codex-swarm）…")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await store.refreshModelsAndWorkspaces(force: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .task {
+                if store.availableSkills.isEmpty {
+                    await store.refreshModelsAndWorkspaces()
+                }
+            }
+        }
+    }
+
+    private func skillRow(_ skill: SkillOption, highlighted: Bool) -> some View {
+        Button {
+            onSelect(skill.name)
+            dismiss()
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: highlighted ? "sparkles" : "wand.and.stars")
+                    .font(.subheadline)
+                    .foregroundStyle(highlighted ? .purple : .indigo)
+                    .frame(width: 22)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("/\(skill.name)")
+                            .font(.subheadline.weight(.semibold).monospaced())
+                            .foregroundStyle(.primary)
+                        if let src = skill.source, !src.isEmpty {
+                            Text(src)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(friendlySubtitle(skill))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 // MARK: - Conversation Detail View
 
 private struct QuickPromptChip: Identifiable {
@@ -1295,6 +1463,7 @@ struct ConversationDetailView: View {
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
     @State private var showProjectFiles = false
+    @State private var showSkillPicker = false
 
     private var activeQuotaAlert: ActiveModelQuotaAlert? {
         quotaAlertFor(
@@ -1352,6 +1521,29 @@ struct ConversationDetailView: View {
         return activeModelSelection?.family.name
             ?? modelOptions.first(where: { $0.id == selectedModel })?.label
             ?? selectedModel
+    }
+
+    private func insertSkillPrefix(_ skillName: String) {
+        let prefix = "/\(skillName) "
+        let current = currentDraft.text
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            draftStore.setText(prefix, hostId: hostId, conversationId: conversation.id)
+            return
+        }
+        // Replace existing leading /skill if present, preserving the rest of the user's message.
+        if trimmed.hasPrefix("/") {
+            if let spaceIdx = trimmed.firstIndex(where: { $0.isWhitespace }) {
+                let remainder = trimmed[spaceIdx...].trimmingCharacters(in: .whitespaces)
+                let updated = remainder.isEmpty ? prefix : "\(prefix)\(remainder)"
+                draftStore.setText(updated, hostId: hostId, conversationId: conversation.id)
+                return
+            } else {
+                draftStore.setText(prefix, hostId: hostId, conversationId: conversation.id)
+                return
+            }
+        }
+        draftStore.setText("\(prefix)\(current)", hostId: hostId, conversationId: conversation.id)
     }
 
     private func applyModelSelection(_ newModelId: String) {
@@ -1512,6 +1704,23 @@ struct ConversationDetailView: View {
                                 .foregroundStyle(showInlineQuota ? quotaAccent : .primary)
                             }
                             .buttonStyle(.plain)
+
+                            Button {
+                                showSkillPicker = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "wand.and.stars")
+                                        .font(.system(size: 10))
+                                    Text("/ Skill")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.purple.opacity(0.11), in: Capsule())
+                                .overlay(Capsule().stroke(Color.purple.opacity(0.28), lineWidth: 0.6))
+                                .foregroundStyle(.purple)
+                            }
+                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 12)
                         .padding(.top, showInlineQuota ? 2 : 7)
@@ -1608,6 +1817,24 @@ struct ConversationDetailView: View {
                             .padding(.vertical, 3.5)
                             .background(Color.secondary.opacity(0.1), in: Capsule())
                             .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !currentDraft.text.isEmpty || !pendingImages.isEmpty {
+                        Button {
+                            showSkillPicker = true
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "wand.and.stars")
+                                    .font(.system(size: 9.5))
+                                Text("/")
+                                    .font(.caption2.bold())
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Color.purple.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.purple)
                         }
                         .buttonStyle(.plain)
                     }
@@ -1794,6 +2021,12 @@ struct ConversationDetailView: View {
         }
         .sheet(isPresented: $showProjectFiles) {
             ProjectFilesSheet(store: store, initialPath: conversation.projectPath)
+        }
+        .sheet(isPresented: $showSkillPicker) {
+            SkillPickerSheet(store: store) { skillName in
+                insertSkillPrefix(skillName)
+            }
+            .presentationDetents([.medium, .large])
         }
         .fullScreenCover(item: $previewingPendingImage) { target in
             LocalFullScreenImageViewer(

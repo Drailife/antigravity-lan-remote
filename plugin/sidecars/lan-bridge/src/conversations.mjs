@@ -853,6 +853,84 @@ export class Conversations {
       .slice(0, 30);
     return { workspaces };
   }
+  listSkills(refresh = false) {
+    const now = Date.now();
+    if (!refresh && this.skillsCache && now - this.skillsCache.at < 60_000) {
+      return this.skillsCache.value;
+    }
+    const home = homedir();
+    const featuredOrder = [
+      'codex-swarm',
+      'codex-collab',
+      'grill-me',
+      'subagent-project-manager',
+      'unified-coding-principles',
+      'understand',
+    ];
+    const featuredSet = new Set(featuredOrder);
+    const byName = new Map();
+
+    const parseSkillFile = (skillFile, fallbackName, source) => {
+      try {
+        if (!statSync(skillFile).isFile()) return;
+        const head = readFileSync(skillFile, 'utf8').slice(0, 1800);
+        let name = fallbackName;
+        let description = '';
+        const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(head);
+        if (fm) {
+          const body = fm[1];
+          const nMatch = /^name:\s*["']?([^"'\r\n]+)["']?/m.exec(body);
+          if (nMatch?.[1]?.trim()) name = nMatch[1].trim();
+          const dMatch = /^description:\s*["']?([^\r\n]+)["']?/m.exec(body);
+          if (dMatch?.[1]?.trim()) {
+            description = dMatch[1].trim().replace(/^["']|["']$/g, '').slice(0, 140);
+          }
+        }
+        if (!name || byName.has(name)) return;
+        byName.set(name, {
+          name,
+          description,
+          source,
+          featured: featuredSet.has(name),
+        });
+      } catch {}
+    };
+
+    const scanSkillsDir = (dir, source) => {
+      try {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+          parseSkillFile(join(dir, entry.name, 'SKILL.md'), entry.name, source);
+        }
+      } catch {}
+    };
+
+    // 1. Antigravity plugin skills (e.g. codex-collab, codex-swarm)
+    const pluginsDir = join(home, '.gemini', 'config', 'plugins');
+    try {
+      for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (!plugin.isDirectory() || plugin.name.startsWith('.')) continue;
+        scanSkillsDir(join(pluginsDir, plugin.name, 'skills'), plugin.name);
+      }
+    } catch {}
+    // 2. Antigravity user skills
+    scanSkillsDir(join(home, '.gemini', 'config', 'skills'), 'antigravity');
+    // 3. Codex skills
+    scanSkillsDir(join(home, '.codex', 'skills'), 'codex');
+
+    const skills = [...byName.values()].sort((a, b) => {
+      const ai = featuredOrder.indexOf(a.name);
+      const bi = featuredOrder.indexOf(b.name);
+      if (ai !== -1 && bi !== -1) return ai - bi;
+      if (ai !== -1) return -1;
+      if (bi !== -1) return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    const value = { fetchedAt: new Date().toISOString(), skills };
+    this.skillsCache = { at: now, value };
+    return value;
+  }
   async sendMessage(id, text, options = {}) {
     const rawText = typeof text === 'string' ? text.trim() : '';
     const rawImages = Array.isArray(options?.images) ? options.images : [];

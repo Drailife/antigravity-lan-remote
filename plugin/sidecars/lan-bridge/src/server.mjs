@@ -641,6 +641,8 @@ export class Bridge {
         return this.conversations.fetchModels(url.searchParams.get('refresh') === '1');
       case 'GET workspaces':
         return this.conversations.listWorkspaces();
+      case 'GET skills':
+        return this.conversations.listSkills(url.searchParams.get('refresh') === '1');
       case 'GET files/list': {
         const extraRoots = (this.conversations.listWorkspaces().workspaces ?? []).map((w) => w.path);
         return listProjectDirectory(url.searchParams.get('path'), { extraRoots });

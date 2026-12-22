@@ -864,3 +864,20 @@ public struct ProjectTextFile: Codable, Sendable, Equatable {
     public var modifiedAt: String?
     public var content: String
 }
+
+public struct SkillOption: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public var id: String { name }
+    public var name: String
+    public var description: String
+    public var source: String?
+    public var featured: Bool?
+
+    public var isFeatured: Bool { featured ?? false }
+
+    public init(name: String, description: String = "", source: String? = nil, featured: Bool? = nil) {
+        self.name = name
+        self.description = description
+        self.source = source
+        self.featured = featured
+    }
+}

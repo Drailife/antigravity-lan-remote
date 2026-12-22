@@ -276,9 +276,16 @@ public actor LanBridgeClient {
         try await get(["models"], query: refresh ? [.init(name: "refresh", value: "1")] : [])
     }
 
+    private struct SkillsResponse: Decodable { let skills: [SkillOption] }
+
     public func fetchWorkspaces() async throws -> [WorkspaceFolder] {
         let result: WorkspacesResponse = try await get(["workspaces"])
         return result.workspaces
+    }
+
+    public func fetchSkills(refresh: Bool = false) async throws -> [SkillOption] {
+        let result: SkillsResponse = try await get(["skills"], query: refresh ? [.init(name: "refresh", value: "1")] : [])
+        return result.skills
     }
 
     public struct UploadedMedia: Codable, Sendable, Equatable {
