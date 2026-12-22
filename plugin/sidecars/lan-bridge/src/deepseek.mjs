@@ -378,6 +378,7 @@ export class DeepSeekHarness {
     };
     const changed =
       !prev ||
+      prev.queuedCount !== next.queuedCount || prev.queueFailed !== next.queueFailed ||
       prev.title !== next.title ||
       prev.projectPath !== next.projectPath ||
       prev.runState !== next.runState ||

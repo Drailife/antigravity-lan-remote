@@ -1489,6 +1489,12 @@ struct ConversationDetailView: View {
     @State private var showCameraPicker = false
     @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
+    @State private var selectedDelivery: FollowupMode?
+    private var delivery: FollowupMode? {
+        let modes = liveConversation.followupModes
+        if let selectedDelivery, modes.contains(selectedDelivery) { return selectedDelivery }
+        return modes.first
+    }
     @State private var scrollToBottomTrigger = 0
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
@@ -1568,9 +1574,116 @@ struct ConversationDetailView: View {
         scrollToBottomTrigger += 1
     }
 
+    private func sendDraft(mode: FollowupMode?) {
+        let snapshotHost = hostId
+        let snapshotConv = conversation.id
+        let text = currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imagesToSend = pendingImages
+        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending else { return }
+        draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
+        actionError = nil
+        let modelToUse = selectedModel.isEmpty ? nil : selectedModel
+        Task {
+            var uploaded: [TranscriptImage] = []
+            for img in imagesToSend {
+                guard store.activeProfile?.id == snapshotHost else {
+                    draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
+                    return
+                }
+                if let item = await store.uploadMedia(
+                    data: img.jpegData,
+                    mimeType: "image/jpeg",
+                    conversationId: snapshotConv
+                ) {
+                    uploaded.append(item)
+                } else {
+                    actionError = store.lastError ?? "图片上传失败"
+                    draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
+                    return
+                }
+            }
+            guard store.activeProfile?.id == snapshotHost else {
+                draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
+                return
+            }
+            let ok = await store.sendMessage(
+                conversationId: snapshotConv,
+                text: text,
+                model: modelToUse,
+                images: uploaded, delivery: mode
+            )
+            if ok {
+                draftStore.clearSentSnapshot(
+                    sentText: text,
+                    sentImageIds: Set(imagesToSend.map(\.id)),
+                    hostId: snapshotHost,
+                    conversationId: snapshotConv
+                )
+                selectedDelivery = nil
+                scrollToBottomTrigger += 1
+            } else {
+                actionError = store.lastError ?? "发送失败"
+                draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
+            }
+        }
+    }
+
+    private func label(_ mode: FollowupMode) -> String {
+        switch mode {
+        case .steer: conversation.effectiveProvider == .codex ? "立即引导" : "追加到桌面"
+        case .queue: "排队发送"
+        case .restart: "停止后继续"
+        case .clear: "清空队列"
+        }
+    }
+
+    @ViewBuilder private var deliveryBar: some View {
+        if let delivery {
+            HStack {
+                Menu {
+                    ForEach(liveConversation.followupModes, id: \.self) { mode in
+                        Button {
+                            selectedDelivery = mode
+                        } label: {
+                            if mode == delivery { Label(label(mode), systemImage: "checkmark") }
+                            else { Text(label(mode)) }
+                        }
+                    }
+                } label: {
+                    Label(label(delivery), systemImage: "chevron.up.chevron.down")
+                        .fontWeight(.semibold)
+                }
+                Spacer()
+                if (liveConversation.queuedCount ?? 0) > 0 {
+                    Text(liveConversation.queueFailed == true ? "投递失败" : "排队中 \(liveConversation.queuedCount ?? 0)")
+                    Button("清空", role: .destructive) {
+                        Task {
+                            if !(await store.sendMessage(conversationId: conversation.id, text: "", delivery: .clear)) {
+                                actionError = store.lastError
+                            }
+                        }
+                    }
+                } else {
+                    Text(delivery == .queue ? "当前任务结束后发送" :
+                         delivery == .restart ? "将中断当前任务" :
+                         conversation.effectiveProvider == .codex ? "沿用当前模型和强度" : "桌面端可能排队")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 5)
+            .disabled(isSending)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ConversationRunningBanner(store: store, conversation: conversation, actionError: $actionError)
+            deliveryBar
+                .onChange(of: liveConversation.runState) { _, state in
+                    if state == .idle { selectedDelivery = nil }
+                }
 
             if let actionError, !actionError.isEmpty {
                 HStack(spacing: 6) {
@@ -1959,58 +2072,9 @@ struct ConversationDetailView: View {
                             .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
                     )
 
-                    let canSend = currentDraft.hasContent
+                    let canSend = currentDraft.hasContent && liveConversation.runState != .cancelling
                     Button {
-                        let snapshotHost = hostId
-                        let snapshotConv = conversation.id
-                        let text = currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let imagesToSend = pendingImages
-                        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending else { return }
-                        draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
-                        actionError = nil
-                        let modelToUse = selectedModel.isEmpty ? nil : selectedModel
-                        Task {
-                            var uploaded: [TranscriptImage] = []
-                            for img in imagesToSend {
-                                guard store.activeProfile?.id == snapshotHost else {
-                                    draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
-                                    return
-                                }
-                                if let item = await store.uploadMedia(
-                                    data: img.jpegData,
-                                    mimeType: "image/jpeg",
-                                    conversationId: snapshotConv
-                                ) {
-                                    uploaded.append(item)
-                                } else {
-                                    actionError = store.lastError ?? "图片上传失败"
-                                    draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
-                                    return
-                                }
-                            }
-                            guard store.activeProfile?.id == snapshotHost else {
-                                draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
-                                return
-                            }
-                            let ok = await store.sendMessage(
-                                conversationId: snapshotConv,
-                                text: text,
-                                model: modelToUse,
-                                images: uploaded
-                            )
-                            if ok {
-                                draftStore.clearSentSnapshot(
-                                    sentText: text,
-                                    sentImageIds: Set(imagesToSend.map(\.id)),
-                                    hostId: snapshotHost,
-                                    conversationId: snapshotConv
-                                )
-                                scrollToBottomTrigger += 1
-                            } else {
-                                actionError = store.lastError ?? "发送失败"
-                                draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
-                            }
-                        }
+                        sendDraft(mode: delivery)
                     } label: {
                         if isSending {
                             ProgressView()

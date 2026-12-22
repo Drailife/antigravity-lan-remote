@@ -529,19 +529,24 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         )
     }
 
-    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = []) async -> Bool {
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = [], delivery: FollowupMode? = nil) async -> Bool {
         guard let bridge = client else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !images.isEmpty else { return false }
+        guard !trimmed.isEmpty || !images.isEmpty || delivery == .clear else { return false }
         let imagePaths = images.map(\.path)
         let ok = await perform(bridge, {
             try await bridge.sendMessage(
                 conversationId: conversationId,
                 text: trimmed,
                 model: model,
-                images: imagePaths.isEmpty ? nil : imagePaths
+                images: imagePaths.isEmpty ? nil : imagePaths, delivery: delivery
             )
         }) { _ in
+            if delivery == .clear { return }
+            if delivery == .queue || delivery == .restart {
+                appendLocalNotice(conversationId: conversationId, text: "已加入队列 · " + String(trimmed.prefix(80)))
+                return
+            }
             let optimistic = TranscriptItem(
                 id: optimisticPrefix + UUID().uuidString,
                 conversationId: conversationId,

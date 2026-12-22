@@ -245,11 +245,12 @@ public actor LanBridgeClient {
         return result.items
     }
 
-    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [String]? = nil) async throws {
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [String]? = nil, delivery: FollowupMode? = nil) async throws {
         var body: [String: JSONValue] = ["text": .string(text)]
         if let model, !model.isEmpty { body["model"] = .string(model) }
         if let images, !images.isEmpty { body["images"] = .array(images.map(JSONValue.string)) }
-        _ = try await data("POST", ["conversations", conversationId, "messages"], body: BridgeCoding.encoder().encode(body))
+        if let delivery { body["delivery"] = .string(delivery.rawValue) }
+        _ = try await data("POST", ["conversations", conversationId, delivery == nil ? "messages" : "followup"], body: BridgeCoding.encoder().encode(body))
     }
 
     @discardableResult

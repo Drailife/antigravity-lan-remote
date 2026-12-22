@@ -139,3 +139,30 @@ private let thread = "codex:thread_1234"
     item.runState = .running
     #expect(item.canStopTask)
 }
+
+@Test func followupModeSelectionAndTransport() async throws {
+    var item = try BridgeCoding.decoder().decode(ConversationSummary.self, from: Data(conversationJSON.utf8))
+    item.runState = .running
+    item.provider = .codex
+    item.codexDesktop = true
+    #expect(item.followupModes == [.steer, .queue])
+    item.codexDesktop = false
+    #expect(item.followupModes == [.queue, .restart])
+    item.provider = .deepseek
+    #expect(item.followupModes == [.queue, .restart])
+    item.provider = .antigravity
+    item.agyStopMode = "request"
+    #expect(item.followupModes == [.steer, .queue])
+    item.runState = .idle
+    #expect(item.followupModes.isEmpty)
+    item.queuedCount = 1
+    #expect(item.followupModes == [.queue])
+    let mock = MockHTTP { req in
+        #expect(req.url?.path == "/api/v1/conversations/c/followup")
+        let body = try JSONDecoder().decode([String:String].self, from: req.httpBody!)
+        #expect(body["delivery"] == "steer")
+        return (200, #"{"ok":true}"#)
+    }
+    try await LanBridgeClient(profile: testProfile, platform: "ios", httpTransport: mock)
+        .sendMessage(conversationId: "c", text: "调整", delivery: .steer)
+}

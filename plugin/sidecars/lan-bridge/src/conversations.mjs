@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
 import { Codex, modelCatalog, unavailable, validateOptions } from './codex.mjs';
+import { Followups } from './followups.mjs';
 import { DeepSeekHarness } from './deepseek.mjs';
 
 const agentExec = promisify(execFile);
@@ -303,6 +304,7 @@ export class Conversations {
     this.agyBin = this.findAgyBin(options);
     this.agyChildren = new Set();
     this.agyRuns = new Map();
+    this.followups = new Followups(this);
     this.stopRequests = new Map();
     this.sessionSource = new Map();
     this.cliBrainDir =
@@ -466,10 +468,11 @@ export class Conversations {
         this.cliWatcher.on('error', () => this.cliWatcher.close());
       } catch {}
     }
-    this.poll = setInterval(changed, 1000);
+    this.poll = setInterval(() => { changed(); this.followups.tick(); }, 1000);
     this.poll.unref();
   }
   close() {
+    this.followups.queues.clear();
     this.codex?.close();
     this.deepseek?.close();
     for (const id of this.stopRequests.keys()) this.clearStop(id);
@@ -1074,6 +1077,7 @@ export class Conversations {
     return value;
   }
   async sendMessage(id, text, options = {}) {
+    if (options.delivery === 'clear') return this.followups.submit(id, null, 'clear');
     if (this.isStopping(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', '正在等待任务停止');
     const rawText = typeof text === 'string' ? text.trim() : '';
     const rawImages = Array.isArray(options?.images) ? options.images : [];
@@ -1093,6 +1097,8 @@ export class Conversations {
     if (model && (!/^[a-zA-Z0-9._:/-]{1,80}$/.test(model) || model.startsWith('-'))) {
       throw invalid('Invalid model');
     }
+    if (options.delivery !== undefined)
+      return this.followups.submit(id, {text:finalText, model}, options.delivery);
     if (id.startsWith('codex:')) {
       if (!this.codex) throw unavailable();
       return this.codex.sendMessage(id, finalText, model);

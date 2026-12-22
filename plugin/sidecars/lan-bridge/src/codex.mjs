@@ -220,10 +220,12 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
     }
     switch (p.type) {
       case 'task_started':
+        tail.turnId = p.turn_id;
         tail.state = 'running';
         break;
       case 'task_complete':
       case 'turn_aborted': {
+        tail.turnId = undefined;
         tail.state = 'idle';
         const aborted = p.type === 'turn_aborted';
         stops.push({

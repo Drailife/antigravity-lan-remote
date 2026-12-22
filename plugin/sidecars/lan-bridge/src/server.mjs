@@ -593,6 +593,7 @@ export class Bridge {
       if (parts[0] === 'POST conversations' && parts[2] === 'cancel') {
         // 立即释放被审批挂起的调用，避免桌面端等审批结束后才接收停止消息。
         const result = this.conversations.cancelConversation(id);
+        this.conversations.followups.clear(id);
         if (this.conversations.isStopping(id)) {
           for (const pending of this.approvals.list()) {
             if (pending.conversationId === id)
@@ -603,6 +604,10 @@ export class Bridge {
       }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'archive')
         return this.conversations.archiveConversation(id);
+      if (!admin && parts[0] === 'POST conversations' && parts[2] === 'followup') {
+        if (!body.delivery) throw invalid('Missing delivery mode');
+        return this.conversations.sendMessage(id, body.text, { model: body.model, images: body.images, delivery: body.delivery });
+      }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'messages')
         return this.conversations.sendMessage(id, body.text, { model: body.model, images: body.images });
       if (!admin && parts[0] === 'GET conversations' && parts[2] === 'transcript') {

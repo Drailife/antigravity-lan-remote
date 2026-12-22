@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { invalid } from './auth.mjs';
 
@@ -32,14 +32,19 @@ export function upgrade(req, socket) {
   if (protocols(req).includes('agyremote.v1')) lines.push('Sec-WebSocket-Protocol: agyremote.v1');
   socket.write(lines.join('\r\n') + '\r\n\r\n');
 }
-function frame(op, data) {
+function frame(op, data, client) {
   const n = data.length;
   const head = Buffer.alloc(n < 126 ? 2 : n <= 65535 ? 4 : 10);
   head[0] = 0x80 | op;
   head[1] = n < 126 ? n : n <= 65535 ? 126 : 127;
   if (head.length === 4) head.writeUInt16BE(n, 2);
   if (head.length === 10) head.writeBigUInt64BE(BigInt(n), 2);
-  return Buffer.concat([head, data]);
+  if (!client) return Buffer.concat([head, data]);
+  const mask = randomBytes(4);
+  head[1] |= 128;
+  const masked = Buffer.from(data);
+  for (let i = 0; i < n; i++) masked[i] ^= mask[i % 4];
+  return Buffer.concat([head, mask, masked]);
 }
 function validClose(code) {
   return (
@@ -48,7 +53,8 @@ function validClose(code) {
   );
 }
 export class Peer {
-  constructor(socket, onText, onClose) {
+  constructor(socket, onText, onClose, client = false) {
+    this.client = client;
     Object.assign(this, { socket, onText, onClose, alive: true, closed: false });
     this.buffer = Buffer.alloc(0);
     this.parts = null;
@@ -64,13 +70,13 @@ export class Peer {
   send(text) {
     if (this.closed) return;
     if (this.socket.writableLength > LIMIT * 4) return this.close(1013);
-    this.socket.write(frame(1, Buffer.from(text)));
+    this.socket.write(frame(1, Buffer.from(text), this.client));
   }
   heartbeat() {
     if (this.closed) return;
     if (!this.alive) return this.socket.destroy();
     this.alive = false;
-    this.socket.write(frame(9, Buffer.alloc(0)));
+    this.socket.write(frame(9, Buffer.alloc(0), this.client));
   }
   close(code = 1000) {
     const data = Buffer.alloc(2);
@@ -80,7 +86,7 @@ export class Peer {
   end(data) {
     if (this.closed) return;
     this.closed = true;
-    this.socket.end(frame(8, data));
+    this.socket.end(frame(8, data, this.client));
     this.socket.setTimeout?.(1000, () => this.socket.destroy());
   }
   receive(chunk) {
@@ -93,7 +99,7 @@ export class Peer {
         short = bytes[1] & 127;
       if (
         bytes[0] & 112 ||
-        !(bytes[1] & 128) ||
+        Boolean(bytes[1] & 128) === this.client ||
         ![0, 1, 2, 8, 9, 10].includes(op) ||
         (op >= 8 && (!fin || short > 125))
       )
@@ -110,16 +116,17 @@ export class Peer {
       }
       if ((short === 126 && n < 126) || (short === 127 && n <= 65535)) return this.close(1002);
       if (op < 8 && n + this.size > LIMIT) return this.close(1009);
-      if (bytes.length < offset + 4 + n) return;
-      const data = Buffer.from(bytes.subarray(offset + 4, offset + 4 + n));
-      for (let i = 0; i < n; i++) data[i] ^= bytes[offset + (i % 4)];
-      this.buffer = bytes.subarray(offset + 4 + n);
+      const start = offset + (this.client ? 0 : 4);
+      if (bytes.length < start + n) return;
+      const data = Buffer.from(bytes.subarray(start, start + n));
+      if (!this.client) for (let i = 0; i < n; i++) data[i] ^= bytes[offset + (i % 4)];
+      this.buffer = bytes.subarray(start + n);
       this.dispatch(op, fin, data);
     }
   }
   dispatch(op, fin, data) {
     if (op === 9) {
-      this.socket.write(frame(10, data));
+      this.socket.write(frame(10, data, this.client));
       return;
     }
     if (op === 10) {
