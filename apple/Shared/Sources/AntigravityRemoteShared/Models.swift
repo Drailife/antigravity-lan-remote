@@ -143,6 +143,13 @@ public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Ident
     public var title: String
     public var projectPath: String?
     public var codexDesktop: Bool?
+    public var agyStopMode: String?
+
+    public var canStopTask: Bool {
+        if effectiveProvider != .antigravity { return runState == .running }
+        return (runState == .running || runState == .waitingApproval)
+            && (agyStopMode == "request" || agyStopMode == "process")
+    }
     public var desktopProjectId: String?
     public var desktopProjectName: String?
     public var runState: ConversationRunState

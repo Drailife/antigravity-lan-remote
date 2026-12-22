@@ -554,3 +554,32 @@ test('native bearer and browser ticket upgrades, loopback isolation, parallel HT
   assert.equal(bridge.online().size, 0);
   assert.match(connect('/ws', headers).writes[0].toString(), /401 Unauthorized/);
 });
+
+test('Antigravity 请求停止仅拒绝当前会话工具，收到 Stop 才回到空闲', async t => {
+  const { bridge, postIPC, request } = harness(t);
+  const c = bridge.conversations;
+  c.callDesktopRelayGet = async () => ({ ok:true, data:{ conversations:[{id:'a',runState:'RUN_STATE_RUNNING'}] } });
+  c.callDesktopRelay = async (route, body) => {
+    assert.equal(route, '/send-message');
+    assert.equal(body.conversationId, 'a');
+    assert.match(body.message, /停止/);
+    return { ok:true };
+  };
+  const hook = conversationId => postIPC('hooks/pre-tool-use', { conversationId, toolCall:{ name:'read_file' } });
+  bridge.approvals.setMode('remote');
+  bridge.approvals.requireOnlineClient = false;
+  bridge.approvals.hostTurboState = () => ({});
+  const pending = postIPC('hooks/pre-tool-use', { conversationId: 'a', toolCall: { name: 'write_file' } });
+  await nextTurn();
+  assert.equal(c.summaries.get('a').runState, 'waiting_approval');
+  const cancel = () => request('/api/v1/local/conversations/a/cancel', { method:'POST',body:'{}' });
+  assert.equal((await cancel()).data.requested, true);
+  assert.equal((await pending).data.decision, 'deny');
+  assert.equal((await cancel()).status, 409);
+  assert.equal((await hook('a')).data.decision, 'deny');
+  assert.equal((await hook('b')).data.decision, 'allow');
+  assert.equal(c.summaries.get('a').runState, 'cancelling');
+  await postIPC('hooks/stop', {conversationId:'a',fullyIdle:true});
+  assert.equal(c.summaries.get('a').runState, 'idle');
+  assert.equal((await hook('a')).data.decision, 'allow');
+});

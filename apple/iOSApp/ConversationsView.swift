@@ -2111,28 +2111,42 @@ private struct ConversationRunningBanner: View {
     let conversation: ConversationSummary
     @Binding var actionError: String?
     @State private var isCancelling = false
+    @State private var confirmStop = false
+
+    private func stop() {
+        let id = live.id
+        guard live.canStopTask, !isCancelling else { return }
+        isCancelling = true
+        actionError = nil
+        Task {
+            let ok = await store.cancelConversation(id: id)
+            isCancelling = false
+            if !ok { actionError = store.lastError ?? "未能停止任务，请刷新后重试" }
+        }
+    }
 
     private var live: ConversationSummary {
         store.conversations.first(where: { $0.id == conversation.id }) ?? conversation
     }
 
     var body: some View {
-        if live.runState == .running || live.runState == .cancelling {
+        if live.runState == .running || live.runState == .cancelling || live.canStopTask {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
                 Text(bannerText)
                     .font(.caption.bold())
                 Spacer()
-                if live.effectiveProvider == .codex || live.effectiveProvider == .deepseek {
-                    Button(isCancelling ? "停止中…" : "停止", role: .destructive) {
-                        isCancelling = true
-                        actionError = nil
-                        Task {
-                            let ok = await store.cancelConversation(id: live.id)
-                            isCancelling = false
-                            if !ok { actionError = store.lastError }
-                        }
+                if live.canStopTask {
+                    let cooperative = live.effectiveProvider == .antigravity && live.agyStopMode == "request"
+                    Button(isCancelling ? "停止中…" : (cooperative ? "请求停止" : "停止"), role: .destructive) {
+                        if cooperative { confirmStop = true } else { stop() }
+                    }
+                    .confirmationDialog("请求 Antigravity 停止？", isPresented: $confirmStop, titleVisibility: .visible) {
+                        Button("发送停止请求", role: .destructive) { stop() }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("将向当前会话发送停止指令并拒绝待执行的工具。已经开始的操作可能继续，最长等待确认 60 秒。")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
@@ -2155,7 +2169,10 @@ private struct ConversationRunningBanner: View {
     }
 
     private var bannerText: String {
-        if live.runState == .cancelling { return "正在停止任务…" }
+        if live.runState == .cancelling {
+            return live.agyStopMode == "request" ? "等待桌面端确认停止…" : "正在停止任务…"
+        }
+        if live.runState == .waitingApproval { return "Antigravity 正在等待审批…" }
         switch live.effectiveProvider {
         case .codex: return "Codex 正在 Mac 上执行…"
         case .deepseek: return "DeepSeek 正在 Mac 上执行…"

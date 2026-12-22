@@ -119,3 +119,23 @@ private let thread = "codex:thread_1234"
     #expect(!store.codexAvailable)
     #expect(store.lastError == nil)
 }
+
+@Test func antigravityStopRequiresSupportedModeAndActiveTask() throws {
+    var item = try BridgeCoding.decoder().decode(ConversationSummary.self, from: Data(conversationJSON.utf8))
+    item.provider = .antigravity
+    item.runState = .running
+    #expect(!item.canStopTask)
+    item.agyStopMode = "request"
+    #expect(item.canStopTask)
+    item.runState = .waitingApproval
+    #expect(item.canStopTask)
+    item.agyStopMode = "process"
+    #expect(item.canStopTask)
+    item.runState = .cancelling
+    #expect(!item.canStopTask)
+    item.runState = .idle
+    #expect(!item.canStopTask)
+    item.provider = .codex
+    item.runState = .running
+    #expect(item.canStopTask)
+}

@@ -231,3 +231,11 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 响应包含 `fetchedAt` 和 `skills`。每项返回 `provider`、`name`、`description`、`source`、`featured`。同名项在各引擎内去重。Antigravity 扫描本机未明确禁用的插件和用户技能目录，Codex 扫描 Codex 主目录下的 skills 和 ~/.agents/skills，DeepSeek 扫描 DSH 主目录下的 skills。发现技能只表示存在安装文件，执行仍依赖引擎及其运行环境。
 
 手机仅展示与当前引擎明确匹配的项。未连接、请求失败、空列表或旧服务缺少引擎信息时不填充预设技能。技能选择只插入草稿，不自动提交或启动任务。
+
+### 停止 Antigravity 任务
+
+`ConversationSummary.agyStopMode` 为可选字段。当前桥接启动并持有的 agy CLI 子进程使用 `process`，桌面端使用 `request`。不受当前桥接管理的 CLI 和旧服务不显示停止按钮。
+
+运行或等待审批时，已配对设备可调用 `POST /api/v1/conversations/{id}/cancel`。进程模式向对应子进程发送 SIGTERM，返回 `cancelled: true`，等待子进程退出。桌面模式需在手机确认，向该会话发送用户停止指令，返回 `requested: true` 只表示已请求。若检查时已空闲，则不发送指令。停止期间拒绝同一会话的待审批和后续 PreToolUse 调用，不改变其他会话的权限。
+
+桌面端收到 Stop 空闲事件或同步到空闲状态后解除拦截。60 秒未确认则恢复常规审批和实际状态，可重新请求。已在执行的操作可能继续，桌面消息可能排队。无法送达时返回错误并解除拦截，已拒绝的审批不恢复。

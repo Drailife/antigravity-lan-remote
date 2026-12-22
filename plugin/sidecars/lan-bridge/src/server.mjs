@@ -266,6 +266,8 @@ export class Bridge {
     switch (path) {
       case '/internal/hooks/pre-tool-use':
         this.conversations.observe(input, 'running');
+        if (this.conversations.isStopping(input.conversationId))
+          return json(res, 200, { decision: 'deny', reason: '用户已请求停止任务，请结束本轮，不再执行工具。' });
         return json(res, 200, await this.approvals.request(input, abort.signal));
       case '/internal/hooks/post-tool-use': {
         const error = typeof input.error === 'string' ? input.error : input.error?.message;
@@ -588,8 +590,17 @@ export class Bridge {
         return { approval: this.approvals.decide(id, body, actor.deviceId ?? 'mac') };
       if (parts[0] === 'POST questions' && parts[2] === 'answer')
         return { question: this.questions.answer(id, body) };
-      if (parts[0] === 'POST conversations' && parts[2] === 'cancel')
-        return this.conversations.cancelConversation(id);
+      if (parts[0] === 'POST conversations' && parts[2] === 'cancel') {
+        // 立即释放被审批挂起的调用，避免桌面端等审批结束后才接收停止消息。
+        const result = this.conversations.cancelConversation(id);
+        if (this.conversations.isStopping(id)) {
+          for (const pending of this.approvals.list()) {
+            if (pending.conversationId === id)
+              this.approvals.resolve(pending.id, 'deny', '用户已请求停止任务', actor.deviceId ?? 'mac', 'denied');
+          }
+        }
+        return result;
+      }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'archive')
         return this.conversations.archiveConversation(id);
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'messages')

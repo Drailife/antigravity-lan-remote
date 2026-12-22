@@ -302,6 +302,8 @@ export class Conversations {
     this.baseState = new Map();
     this.agyBin = this.findAgyBin(options);
     this.agyChildren = new Set();
+    this.agyRuns = new Map();
+    this.stopRequests = new Map();
     this.sessionSource = new Map();
     this.cliBrainDir =
       options.brainDir === undefined ? join(homedir(), '.gemini/antigravity-cli/brain') : null;
@@ -374,6 +376,10 @@ export class Conversations {
     };
     if (patch.runState) this.baseState.set(id, patch.runState);
     next.runState = next.pendingApprovalCount ? 'waiting_approval' : (this.baseState.get(id) ?? 'idle');
+    if (patch.runState === 'idle') this.clearStop(id);
+    const run = this.agyRuns.get(id);
+    if (this.isStopping(id)) next.runState = 'cancelling';
+    next.agyStopMode = run ? 'process' : this.sessionSource.get(id) === 'cli' ? undefined : 'request';
     const tail = this.tails.get(id);
     next.title = redact(cleanUserText(next.title)) || id;
     if (next.title === id) {
@@ -466,6 +472,7 @@ export class Conversations {
   close() {
     this.codex?.close();
     this.deepseek?.close();
+    for (const id of this.stopRequests.keys()) this.clearStop(id);
     for (const child of this.agyChildren) child.kill('SIGTERM');
     clearInterval(this.poll);
     clearTimeout(this.debounce);
@@ -675,6 +682,7 @@ export class Conversations {
   }
   launchAgy(args, cwd, { id, title, prompt }) {
     if (!this.agyBin) return null;
+    if (id && this.agyRuns.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', '当前会话正在执行');
     let work = homedir();
     try {
       if (cwd && statSync(cwd).isDirectory()) work = cwd;
@@ -685,6 +693,11 @@ export class Conversations {
       env: process.env,
     });
     this.agyChildren.add(child);
+    const run = { child, cancelled: false };
+    const register = () => {
+      this.agyRuns.set(id, run);
+      this.sessionSource.set(id, 'cli');
+    };
     let stderr = '';
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
@@ -693,6 +706,7 @@ export class Conversations {
     const rl = createInterface({ input: child.stdout });
     const isResume = Boolean(id);
     if (isResume) {
+      register();
       this.observe({ conversationId: id, lastUserInput: prompt }, 'running');
     }
     return new Promise((resolveStart, rejectStart) => {
@@ -718,7 +732,13 @@ export class Conversations {
           const obj = JSON.parse(line);
           const found = obj?.conversation_id ?? obj?.conversationId ?? obj?.session_id;
           if (typeof found === 'string' && found) {
+            if (this.agyRuns.has(found)) {
+              child.kill('SIGTERM');
+              doneReject(new BridgeError(409, 'CONVERSATION_BUSY', '当前会话正在执行'));
+              return;
+            }
             id = found;
+            register();
             clearTimeout(timer);
             this.observe({ conversationId: id, conversationTitle: title, lastUserInput: prompt, cwd: work }, 'running');
             doneResolve({ ok: true, conversationId: id, provider: 'antigravity' });
@@ -735,7 +755,13 @@ export class Conversations {
       child.once('close', (code) => {
         clearTimeout(timer);
         this.agyChildren.delete(child);
+        if (this.agyRuns.get(id) === run) this.agyRuns.delete(id);
         this.scanBrain();
+        if (run.cancelled) {
+          this.update(id, { runState: 'idle' });
+          doneResolve({ ok: true, conversationId: id, provider: 'antigravity' });
+          return;
+        }
         if (code !== 0) {
           const rawErr = redact(stderr.trim() || `agy exited with code ${code}`).slice(0, 400);
           const msg = /trajectory not found/i.test(rawErr)
@@ -1048,6 +1074,7 @@ export class Conversations {
     return value;
   }
   async sendMessage(id, text, options = {}) {
+    if (this.isStopping(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', '正在等待任务停止');
     const rawText = typeof text === 'string' ? text.trim() : '';
     const rawImages = Array.isArray(options?.images) ? options.images : [];
     const validImages = rawImages
@@ -1122,13 +1149,70 @@ export class Conversations {
     await this.agent(args);
     return { ok: true, conversationId: id };
   }
+  isStopping(id) {
+    return this.stopRequests.has(id) || this.agyRuns.get(id)?.cancelled === true;
+  }
+  clearStop(id) {
+    const request = this.stopRequests.get(id);
+    if (!request) return;
+    clearInterval(request.poll);
+    clearTimeout(request.timeout);
+    this.stopRequests.delete(id);
+  }
   cancelConversation(id) {
-    if (typeof id === 'string' && id.startsWith('dsh:')) {
-      if (!this.deepseek) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started DeepSeek tasks can be cancelled');
-      return this.deepseek.cancel(id);
+    if (typeof id !== 'string' || !id.trim()) throw invalid('Invalid conversation ID');
+    if (id.startsWith('dsh:') && this.deepseek) return this.deepseek.cancel(id);
+    if (id.startsWith('codex:') && this.codex) return this.codex.cancel(id);
+    const summary = this.summaries.get(id);
+    if (!summary || !['running', 'waiting_approval'].includes(summary.runState) || this.isStopping(id))
+      throw new BridgeError(409, 'NOT_CANCELLABLE', '当前没有可停止的任务');
+    const run = this.agyRuns.get(id);
+    if (run) {
+      const child = run.child;
+      if (child.exitCode !== null || child.signalCode !== null || !child.kill('SIGTERM'))
+        throw new BridgeError(409, 'NOT_CANCELLABLE', '进程已经结束');
+      run.cancelled = true;
+      this.update(id, {});
+      return { ok: true, conversationId: id, cancelled: true };
     }
-    if (!this.codex) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started Codex tasks can be cancelled');
-    return this.codex.cancel(id);
+    if (this.sessionSource.get(id) === 'cli')
+      throw new BridgeError(409, 'NOT_CANCELLABLE', '此 CLI 任务不由当前桥接进程管理');
+    return this.requestDesktopStop(id);
+  }
+  async requestDesktopStop(id) {
+    // 桌面端只能请求停止。等待 Stop 钩子或桌面状态确认，不能把消息送达当作已停止。
+    const message = '用户已请求停止当前任务。请立即结束本轮，不再执行工具、不再继续工作，简短确认即可。';
+    const request = {};
+    request.timeout = setTimeout(() => {
+      this.clearStop(id);
+      this.update(id, {});
+    }, 60000).unref();
+    this.stopRequests.set(id, request);
+    this.update(id, {});
+    try {
+      if (this.lsAddress && this.csrfToken) {
+        await this.agent(['send-message', '--as-user', id, message]);
+      } else {
+        const list = await this.callDesktopRelayGet('/list-conversations');
+        if (this.stopRequests.get(id) !== request) return { ok: true, conversationId: id, cancelled: false };
+        const row = list.data?.conversations?.find(item => item.id === id);
+        if (!list.ok || !row) throw new BridgeError(503, 'AGENTAPI_UNAVAILABLE', '无法确认桌面会话，请刷新后重试');
+        if (row.runState === 'RUN_STATE_IDLE') this.update(id, { runState: 'idle' });
+        if (this.stopRequests.get(id) !== request) return { ok: true, conversationId: id, cancelled: false };
+        const result = await this.callDesktopRelay('/send-message', { conversationId: id, message, asUser: true });
+        if (!result.ok) throw new BridgeError(503, 'AGENTAPI_UNAVAILABLE', result.error || '桌面端未收到停止请求');
+      }
+      if (this.stopRequests.get(id) === request) {
+        request.poll = setInterval(() => { void this.refresh(id); }, 4000).unref();
+      }
+      return { ok: true, conversationId: id, requested: true };
+    } catch (err) {
+      if (this.stopRequests.get(id) === request) {
+        this.clearStop(id);
+        this.update(id, {});
+      }
+      throw err;
+    }
   }
   async deleteConversation(id) {
     if (typeof id !== 'string' || !id.trim()) throw invalid('Invalid conversation ID');

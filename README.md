@@ -212,3 +212,7 @@ antigravity-lan-remote/
     ├── iOSApp/                      # iPhone 客户端与自定义 App Icon
     └── WatchApp/                    # Apple Watch 客户端与 WidgetKit 组件
 ```
+
+### 在手机上停止 Antigravity
+
+运行中或等待审批时，在聊天顶部点「停止」终止当前桥接启动的 CLI 进程。桌面任务点「请求停止」并确认，会向对应会话发送停止指令，同时拒绝该会话的待审批工具并暂时阻止新工具调用。已启动的操作可能继续运行。若 60 秒内未收到空闲确认，界面恢复当前任务状态。

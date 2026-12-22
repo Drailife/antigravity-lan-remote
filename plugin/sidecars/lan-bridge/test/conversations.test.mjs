@@ -475,3 +475,41 @@ test('ConversationService 读取嵌套项目元数据，缺字段时保留原归
   assert.equal(c.summaries.get('b').desktopProjectId, undefined);
   assert.equal(c.summaries.get('c').desktopProjectId, undefined);
 });
+
+test('只终止匹配的 Antigravity 子进程，停止不会产生异常消息', async t => {
+  const { conversations: c, events } = setup(t, { agyBin: process.execPath });
+  const args = ['-e', 'console.log(JSON.stringify({conversation_id:"agy-new"}));setInterval(()=>{},500)'];
+  const result = await c.launchAgy(args, null, { prompt: 'test' });
+  const id = result.conversationId;
+  assert.equal(id, 'agy-new');
+  assert.equal(c.summaries.get(id).agyStopMode, 'process');
+  const first = c.agyRuns.get(id).child;
+  await c.launchAgy(['-e', 'setInterval(()=>{},500)'], null, { id: 'other', prompt: 'resume' });
+  const closed = new Promise(resolve => first.once('close', resolve));
+  assert.equal(c.cancelConversation(id).cancelled, true);
+  assert.equal(c.summaries.get(id).runState, 'cancelling');
+  assert.throws(() => c.cancelConversation(id), { status: 409 });
+  await closed;
+  assert.equal(c.summaries.get(id).runState, 'idle');
+  assert.equal(c.agyRuns.has(id), false);
+  assert.equal(c.agyRuns.get('other').child.killed, false);
+  assert.equal(events.some(e => e.type === 'transcript.delta'), false);
+  const other = new Promise(resolve => c.agyRuns.get('other').child.once('close', resolve));
+  c.cancelConversation('other');
+  await other;
+});
+
+test('桌面端拒绝或已结束时不误报成功，不向空闲会话发送消息', async t => {
+  const { conversations: c } = setup(t, { lsAddress: '', csrfToken: '' });
+  c.observe({ conversationId: 'a' }, 'running');
+  let state = 'RUN_STATE_RUNNING';
+  c.callDesktopRelayGet = async () => ({ ok: true, data: { conversations: [{ id: 'a', runState: state }] } });
+  let sends = 0;
+  c.callDesktopRelay = async () => { sends++; return { ok:false }; };
+  await assert.rejects(c.cancelConversation('a'), { status: 503 });
+  assert.equal(c.summaries.get('a').runState, 'running');
+  state = 'RUN_STATE_IDLE';
+  await c.cancelConversation('a');
+  assert.equal(c.summaries.get('a').runState, 'idle');
+  assert.equal(sends, 1);
+});
