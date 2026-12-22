@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
-import { BridgeError, invalid } from './auth.mjs';
+import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
 import { Codex, unavailable, validateOptions } from './codex.mjs';
 
@@ -263,8 +263,17 @@ export class Conversations {
     this.relayTokenPath =
       options.relayTokenPath ??
       join(homedir(), '.gemini/antigravity/sidecar_data/lan-bridge-agent/relay-token');
+    this.archivedPath = options.dataDir ? join(options.dataDir, 'archived-conversations.json') : null;
+    const savedArchived = this.archivedPath ? readJson(this.archivedPath, []) : [];
+    this.archivedIds = new Set(Array.isArray(savedArchived) ? savedArchived.filter((s) => typeof s === 'string') : []);
     this.usageCache = null;
     this.modelsCache = null;
+  }
+  persistArchived() {
+    if (!this.archivedPath) return;
+    try {
+      saveJson(this.archivedPath, [...this.archivedIds]);
+    } catch { /* Ignore persistence errors in read-only test dirs */ }
   }
   findAgyBin(options) {
     if (options.agyBin === false) return null;
@@ -337,6 +346,7 @@ export class Conversations {
   }
   list(limit = 20) {
     return [...this.summaries.values(), ...(this.codex?.summaries.values() ?? [])]
+      .filter((c) => !this.archivedIds.has(c.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
   }
@@ -896,8 +906,39 @@ export class Conversations {
     this.tails.delete(id);
     this.baseState.delete(id);
     this.sessionSource.delete(id);
+    this.archivedIds.delete(id);
+    this.persistArchived();
     this.emit('conversation.deleted', { conversationId: id });
     return { ok: true, conversationId: id, deleted: true };
+  }
+  async archiveConversation(id) {
+    if (typeof id !== 'string' || !id.trim()) throw invalid('Invalid conversation ID');
+    if (id.startsWith('codex:')) {
+      if (!this.codex) throw unavailable();
+      const result = await this.codex.archiveConversation(id);
+      this.archivedIds.add(id);
+      this.persistArchived();
+      return result;
+    }
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
+    const summary = this.summaries.get(id);
+    if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (summary.runState === 'running' || summary.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先等待或停止正在运行的任务再归档');
+    }
+    const source = this.sessionSource.get(id);
+    let archivedOnDesktop = false;
+    if (source !== 'cli') {
+      const relay = await this.callDesktopRelay('/archive-conversation', { conversationId: id });
+      if (relay.reachable && relay.ok) archivedOnDesktop = true;
+    }
+    this.archivedIds.add(id);
+    this.persistArchived();
+    this.summaries.delete(id);
+    this.tails.delete(id);
+    this.baseState.delete(id);
+    this.emit('conversation.deleted', { conversationId: id, archived: true });
+    return { ok: true, conversationId: id, archived: true, archivedOnDesktop };
   }
   async createConversation(prompt, title, options = {}) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw invalid('Expected a prompt');

@@ -423,20 +423,25 @@ struct ConversationsView: View {
             }
             .sheet(item: $pendingDeleteConversation) { conv in
                 DeleteConversationSheet(store: store, conversation: conv) {
-                    var pins = pinnedIds
-                    if pins.remove(conv.id) != nil {
-                        pinnedIdsRaw = encodeIdSet(pins)
-                    }
-                    draftStore.clearSentSnapshot(
-                        sentText: draftStore.draft(hostId: store.activeProfile?.id, conversationId: conv.id).text.trimmingCharacters(in: .whitespacesAndNewlines),
-                        sentImageIds: Set(draftStore.draft(hostId: store.activeProfile?.id, conversationId: conv.id).images.map(\.id)),
-                        hostId: store.activeProfile?.id,
-                        conversationId: conv.id
-                    )
+                    cleanupLocalConversationState(conv.id)
                 }
-                .presentationDetents([.medium])
+                .presentationDetents([.fraction(0.68), .large])
             }
         }
+    }
+
+    private func cleanupLocalConversationState(_ convId: String) {
+        var pins = pinnedIds
+        if pins.remove(convId) != nil {
+            pinnedIdsRaw = encodeIdSet(pins)
+        }
+        let d = draftStore.draft(hostId: store.activeProfile?.id, conversationId: convId)
+        draftStore.clearSentSnapshot(
+            sentText: d.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            sentImageIds: Set(d.images.map(\.id)),
+            hostId: store.activeProfile?.id,
+            conversationId: convId
+        )
     }
 
     @ViewBuilder
@@ -465,12 +470,31 @@ struct ConversationsView: View {
                 Label("删除", systemImage: "trash")
             }
             .tint(.red)
+            Button {
+                Task {
+                    if await store.archiveConversation(id: conv.id) {
+                        cleanupLocalConversationState(conv.id)
+                    }
+                }
+            } label: {
+                Label("归档", systemImage: "archivebox.fill")
+            }
+            .tint(.orange)
         }
         .contextMenu {
             Button {
                 togglePin(conv.id)
             } label: {
                 Label(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin")
+            }
+            Button {
+                Task {
+                    if await store.archiveConversation(id: conv.id) {
+                        cleanupLocalConversationState(conv.id)
+                    }
+                }
+            } label: {
+                Label("归档会话", systemImage: "archivebox")
             }
             Divider()
             Button(role: .destructive) {
@@ -551,6 +575,7 @@ private struct DeleteConversationSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmed = false
     @State private var isDeleting = false
+    @State private var isArchiving = false
     @State private var errorMessage: String?
 
     private var isBusy: Bool {
@@ -613,6 +638,25 @@ private struct DeleteConversationSheet: View {
                         Label(errorMessage, systemImage: "xmark.octagon.fill")
                             .font(.caption)
                             .foregroundStyle(.red)
+                        Button {
+                            isArchiving = true
+                            self.errorMessage = nil
+                            Task {
+                                let ok = await store.archiveConversation(id: conversation.id)
+                                isArchiving = false
+                                if ok {
+                                    onDeleted()
+                                    dismiss()
+                                } else {
+                                    self.errorMessage = store.lastError ?? "归档失败，请检查 Mac 连接状态。"
+                                }
+                            }
+                        } label: {
+                            Label(isArchiving ? "归档中…" : "改为归档隐藏", systemImage: "archivebox")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.orange)
+                        }
+                        .disabled(isDeleting || isArchiving)
                     }
                 }
             }
@@ -621,7 +665,7 @@ private struct DeleteConversationSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
-                        .disabled(isDeleting)
+                        .disabled(isDeleting || isArchiving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isDeleting ? "删除中…" : "确认删除", role: .destructive) {
@@ -640,7 +684,7 @@ private struct DeleteConversationSheet: View {
                     }
                     .tint(.red)
                     .fontWeight(.semibold)
-                    .disabled(!confirmed || isBusy || isDeleting)
+                    .disabled(!confirmed || isBusy || isDeleting || isArchiving)
                 }
             }
         }

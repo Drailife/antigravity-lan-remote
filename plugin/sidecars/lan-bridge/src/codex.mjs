@@ -600,7 +600,11 @@ export class Codex {
       try {
         await execFileAsync(this.bin, ['delete', '--force', raw], { env, timeout: 15000 });
       } catch (err) {
-        throw new BridgeError(502, 'CODEX_DELETE_FAILED', redact(err.stderr || err.message || 'Delete failed').slice(0, 300));
+        const rawErr = redact(err.stderr || err.message || 'Delete failed').slice(0, 300);
+        const friendly = /failed to delete session|active writer|busy|locked/i.test(rawErr)
+          ? '删除失败：该会话当前正被 Mac 上的 Codex 桌面端窗口打开占用，请先在 Mac 端切换或关闭该会话，或改为「归档」隐藏。'
+          : rawErr;
+        throw new BridgeError(502, 'CODEX_DELETE_FAILED', friendly);
       }
     }
     for (const [p, t] of this.tails) {
@@ -611,6 +615,47 @@ export class Codex {
     this.transcripts.delete(id);
     this.emit('conversation.deleted', { conversationId: id });
     return { ok: true, conversationId: id, deleted: true };
+  }
+
+  async archiveConversation(id) {
+    const raw = id.slice(6);
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
+    const session = this.summaries.get(id);
+    if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (this.activeRuns.has(id) || session.runState === 'running' || session.runState === 'cancelling') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再归档');
+    }
+    let archivedViaCli = false;
+    if (this.bin && !this.closed) {
+      const env = { ...process.env, CODEX_HOME: this.dir };
+      if (this.desktopIds.has(id) && this.hasDaemonSocket()) {
+        try {
+          await execFileAsync(this.bin, ['archive', '--remote', 'unix://', raw], { env, timeout: 15000 });
+          archivedViaCli = true;
+        } catch {
+          /* Try local archive or bridge-level hide below */
+        }
+      }
+      if (!archivedViaCli) {
+        try {
+          await execFileAsync(this.bin, ['archive', raw], { env, timeout: 15000 });
+          archivedViaCli = true;
+        } catch {
+          /* Bridge-level archive hide still succeeds cleanly */
+        }
+      }
+    }
+    for (const [p, t] of this.tails) {
+      if (t.id === id) {
+        t.filtered = true;
+        this.tails.delete(p);
+      }
+    }
+    this.desktopIds.delete(id);
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+    this.emit('conversation.deleted', { conversationId: id, archived: true });
+    return { ok: true, conversationId: id, archived: true, archivedViaCli };
   }
 
   launch(args, cwd, prompt, { id, title, markDesktop = false }) {

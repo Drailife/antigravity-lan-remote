@@ -156,6 +156,7 @@ export class Bridge {
     const emit = (type, payload) => this.emit(type, payload);
     this.conversations = new Conversations({
       ...options,
+      dataDir: this.dataDir,
       ...(options.maxSessions === undefined && options.codexDir === undefined ? { maxSessions: 120 } : {}),
       emit,
     });
@@ -544,6 +545,8 @@ export class Bridge {
         return { question: this.questions.answer(id, body) };
       if (parts[0] === 'POST conversations' && parts[2] === 'cancel')
         return this.conversations.cancelConversation(id);
+      if (!admin && parts[0] === 'POST conversations' && parts[2] === 'archive')
+        return this.conversations.archiveConversation(id);
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'messages')
         return this.conversations.sendMessage(id, body.text, { model: body.model, images: body.images });
       if (!admin && parts[0] === 'GET conversations' && parts[2] === 'transcript') {

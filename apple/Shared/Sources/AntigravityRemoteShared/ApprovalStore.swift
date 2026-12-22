@@ -586,6 +586,13 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         }
     }
 
+    public func archiveConversation(id: String) async -> Bool {
+        guard let bridge = client else { return false }
+        return await perform(bridge, { try await bridge.archiveConversation(id: id) }) { _ in
+            apply(event: .conversationDeleted(id))
+        }
+    }
+
     public func answerQuestion(id: String, selectedOption: String?, freeText: String? = nil) async -> Bool {
         guard let bridge = client else { return false }
         return await perform(bridge, { try await bridge.answerQuestion(id: id, selectedOption: selectedOption, freeText: freeText) }) { _ in

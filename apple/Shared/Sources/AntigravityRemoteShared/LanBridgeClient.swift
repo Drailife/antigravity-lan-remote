@@ -311,6 +311,10 @@ public actor LanBridgeClient {
         _ = try await data("DELETE", ["conversations", id], query: [.init(name: "confirm", value: "true")])
     }
 
+    public func archiveConversation(id: String) async throws {
+        _ = try await data("POST", ["conversations", id, "archive"], body: Data("{}".utf8))
+    }
+
     public func answerQuestion(id: String, selectedOption: String?, freeText: String? = nil) async throws {
         var body: [String: String] = [:]
         body["selectedOption"] = selectedOption
