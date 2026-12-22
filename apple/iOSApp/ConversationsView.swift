@@ -279,10 +279,11 @@ struct ConversationsView: View {
                             .buttonStyle(.plain)
                         }
 
-                        if store.activeProfile != nil && filter != .codex {
+                        if store.activeProfile != nil {
                             CompactQuotaBar(
                                 usage: store.quotaUsage,
                                 isLoading: store.isLoadingQuota,
+                                providerFilter: filter.rawValue,
                                 onTap: {
                                     showQuotaSheet = true
                                     if store.quotaUsage == nil {

@@ -147,7 +147,7 @@ function transcriptItem(item, conversationId, offset, timestamp) {
   }
 }
 
-function ingest(tail, row, offset, mtime, stops) {
+function ingest(tail, row, offset, mtime, stops, onRateLimits) {
   const p = row?.payload;
   if (!p) return;
   if (row.type === 'session_meta') {
@@ -161,6 +161,11 @@ function ingest(tail, row, offset, mtime, stops) {
   } else if (row.type === 'turn_context') {
     if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
   } else if (row.type === 'event_msg' && tail.id) {
+    if (p.type === 'token_count' && p.rate_limits && typeof p.rate_limits === 'object') {
+      const date = new Date(string(row.timestamp) || mtime);
+      const ts = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+      onRateLimits?.(ts, p.rate_limits);
+    }
     switch (p.type) {
       case 'task_started':
         tail.state = 'running';
@@ -208,8 +213,63 @@ export class Codex {
     this.summaries = new Map();
     this.transcripts = new Map();
     this.desktopIds = new Set();
+    this.rateLimits = new Map();
     this.activeRuns = new Map();
     this.children = new Set();
+  }
+
+  recordRateLimits(timestamp, rl) {
+    const limitId = string(rl.limit_id) || 'codex';
+    const prev = this.rateLimits.get(limitId);
+    if (!prev || timestamp >= prev.timestamp) {
+      this.rateLimits.set(limitId, { timestamp, rateLimits: rl });
+    }
+  }
+
+  getQuotaGroups() {
+    const groups = [];
+    for (const [limitId, entry] of this.rateLimits.entries()) {
+      const rl = entry.rateLimits;
+      const plan = string(rl.plan_type);
+      const baseName = string(rl.limit_name) || (limitId === 'codex' ? 'Codex' : `Codex (${limitId})`);
+      const name = plan ? `${baseName} (${plan.charAt(0).toUpperCase() + plan.slice(1)})` : baseName;
+      const buckets = [];
+      const addWindow = (slot, key) => {
+        if (!slot || typeof slot !== 'object' || typeof slot.used_percent !== 'number') return;
+        const used = Math.max(0, Math.min(100, slot.used_percent));
+        const remFrac = Math.max(0, Math.min(1, (100 - used) / 100));
+        const remPct = Math.round(remFrac * 100);
+        const mins = typeof slot.window_minutes === 'number' ? slot.window_minutes : 0;
+        const win = mins === 300 ? '5h' : mins === 10080 ? 'weekly' : (mins >= 60 ? `${Math.round(mins / 60)}h` : key);
+        const resetIso = typeof slot.resets_at === 'number' ? new Date(slot.resets_at * 1000).toISOString() : null;
+        const winLabel = win === '5h' ? 'Five Hour Limit Remaining' : win === 'weekly' ? 'Weekly Limit Remaining' : `${win} Limit Remaining`;
+        let desc = `已使用 ${Math.round(used)}%`;
+        if (resetIso) {
+          const d = new Date(resetIso);
+          const pad = (n) => String(n).padStart(2, '0');
+          desc += `，将于 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} 刷新`;
+        }
+        buckets.push({
+          id: `codex-${limitId}-${key}`,
+          name: winLabel,
+          window: win,
+          remainingFraction: remFrac,
+          remainingPercent: remPct,
+          resetTime: resetIso,
+          description: desc,
+        });
+      };
+      addWindow(rl.primary, 'primary');
+      addWindow(rl.secondary, 'secondary');
+      if (!buckets.length) continue;
+      const d = new Date(entry.timestamp);
+      const pad = (n) => String(n).padStart(2, '0');
+      const updatedLabel = Number.isFinite(d.getTime())
+        ? `最近一次 Codex 会话上报于 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+        : null;
+      groups.push({ name, description: updatedLabel, buckets });
+    }
+    return groups;
   }
 
   start() {
@@ -308,7 +368,9 @@ export class Codex {
     }
     const before = tail.items.length;
     const stops = [];
-    readLines(path, st.size, tail, (row, offset) => ingest(tail, row, offset, st.mtime, stops));
+    readLines(path, st.size, tail, (row, offset) =>
+      ingest(tail, row, offset, st.mtime, stops, (ts, rl) => this.recordRateLimits(ts, rl))
+    );
     const { id, sessionId, source, originator, firstUser, lastText } = tail;
     if (!id) return;
     const raw = id.slice(6);

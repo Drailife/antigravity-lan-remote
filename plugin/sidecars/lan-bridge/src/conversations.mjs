@@ -643,54 +643,58 @@ export class Conversations {
     if (!refresh && this.usageCache && now - this.usageCache.at < 60_000) {
       return this.usageCache.value;
     }
-    if (!this.agyBin) {
-      return { available: false, fetchedAt: new Date().toISOString(), groups: [], error: 'agy CLI unavailable' };
+    if (refresh) this.codex?.scan();
+    const codexGroups = this.codex?.getQuotaGroups() ?? [];
+    let agyGroups = [];
+    let description = null;
+    let agyError = null;
+    if (this.agyBin) {
+      try {
+        const { stdout } = await agentExec(this.agyBin, ['usage', '--json'], {
+          timeout: 20_000,
+          maxBuffer: 512 * 1024,
+        });
+        const cleaned = String(stdout || '').trim();
+        const jsonStart = cleaned.indexOf('{');
+        const parsed = JSON.parse(jsonStart >= 0 ? cleaned.slice(jsonStart) : cleaned);
+        const data = parsed?.command?.data ?? {};
+        description = data.description ? String(data.description) : null;
+        agyGroups = Array.isArray(data.groups)
+          ? data.groups.map((g) => ({
+              name: String(g.name || ''),
+              description: g.description ? String(g.description) : null,
+              buckets: Array.isArray(g.buckets)
+                ? g.buckets.map((b) => {
+                    const frac = typeof b.remaining_fraction === 'number' ? Math.max(0, Math.min(1, b.remaining_fraction)) : 0;
+                    return {
+                      id: String(b.id || ''),
+                      name: String(b.name || ''),
+                      window: String(b.window || ''),
+                      remainingFraction: frac,
+                      remainingPercent: Math.round(frac * 100),
+                      resetTime: b.reset_time ? String(b.reset_time) : null,
+                      description: b.description ? String(b.description) : null,
+                    };
+                  })
+                : [],
+            }))
+          : [];
+      } catch (err) {
+        agyError = redact(err.stderr || err.message || 'Failed to fetch usage').slice(0, 240);
+      }
+    } else {
+      agyError = 'agy CLI unavailable';
     }
-    try {
-      const { stdout } = await agentExec(this.agyBin, ['usage', '--json'], {
-        timeout: 20_000,
-        maxBuffer: 512 * 1024,
-      });
-      const cleaned = String(stdout || '').trim();
-      const jsonStart = cleaned.indexOf('{');
-      const parsed = JSON.parse(jsonStart >= 0 ? cleaned.slice(jsonStart) : cleaned);
-      const data = parsed?.command?.data ?? {};
-      const groups = Array.isArray(data.groups)
-        ? data.groups.map((g) => ({
-            name: String(g.name || ''),
-            description: g.description ? String(g.description) : null,
-            buckets: Array.isArray(g.buckets)
-              ? g.buckets.map((b) => {
-                  const frac = typeof b.remaining_fraction === 'number' ? Math.max(0, Math.min(1, b.remaining_fraction)) : 0;
-                  return {
-                    id: String(b.id || ''),
-                    name: String(b.name || ''),
-                    window: String(b.window || ''),
-                    remainingFraction: frac,
-                    remainingPercent: Math.round(frac * 100),
-                    resetTime: b.reset_time ? String(b.reset_time) : null,
-                    description: b.description ? String(b.description) : null,
-                  };
-                })
-              : [],
-          }))
-        : [];
-      const value = {
-        available: true,
-        fetchedAt: new Date().toISOString(),
-        description: data.description ? String(data.description) : null,
-        groups,
-      };
-      this.usageCache = { at: now, value };
-      return value;
-    } catch (err) {
-      return {
-        available: false,
-        fetchedAt: new Date().toISOString(),
-        groups: [],
-        error: redact(err.stderr || err.message || 'Failed to fetch usage').slice(0, 240),
-      };
-    }
+    const groups = [...agyGroups, ...codexGroups];
+    const value = {
+      available: groups.length > 0,
+      fetchedAt: new Date().toISOString(),
+      description,
+      groups,
+      ...(groups.length === 0 && agyError ? { error: agyError } : {}),
+    };
+    if (groups.length > 0) this.usageCache = { at: now, value };
+    return value;
   }
   async fetchModels(refresh = false) {
     const now = Date.now();

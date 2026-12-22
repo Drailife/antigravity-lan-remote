@@ -866,10 +866,11 @@ func cleanMessageForCopy(_ source: String) -> String {
 struct CompactQuotaBar: View {
     let usage: QuotaUsage?
     let isLoading: Bool
+    var providerFilter: String = "all"
     let onTap: () -> Void
 
     private var geminiBuckets: (fiveH: QuotaBucket?, weekly: QuotaBucket?) {
-        guard let group = usage?.groups.first(where: { $0.name.lowercased().contains("gemini") }) ?? usage?.groups.first else {
+        guard let group = usage?.groups.first(where: { $0.name.lowercased().contains("gemini") }) else {
             return (nil, nil)
         }
         return (
@@ -878,22 +879,53 @@ struct CompactQuotaBar: View {
         )
     }
 
+    private var codexBuckets: [QuotaBucket] {
+        guard let group = usage?.groups.first(where: { $0.name.lowercased().contains("codex") }) else {
+            return []
+        }
+        return group.buckets
+    }
+
+    private var relevantBuckets: [QuotaBucket] {
+        switch providerFilter {
+        case "codex":
+            return codexBuckets
+        case "antigravity":
+            return [geminiBuckets.fiveH, geminiBuckets.weekly].compactMap { $0 }
+        default:
+            return [geminiBuckets.fiveH, geminiBuckets.weekly].compactMap { $0 } + codexBuckets
+        }
+    }
+
     private var lowestPercent: Int? {
-        usage?.groups.flatMap(\.buckets).map(\.remainingPercent).min()
+        relevantBuckets.map(\.remainingPercent).min()
     }
 
     private var isLow: Bool {
         (lowestPercent ?? 100) < 20
     }
 
+    private var barTitle: String {
+        switch providerFilter {
+        case "codex": "Codex 额度"
+        case "antigravity": "AGY 额度"
+        default: "额度"
+        }
+    }
+
+    private var barAccent: Color {
+        if isLow { return .orange }
+        return providerFilter == "codex" ? .mint : .indigo
+    }
+
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Image(systemName: isLow ? "exclamationmark.triangle.fill" : "gauge.with.dots.needle.67percent")
                     .font(.caption.bold())
-                    .foregroundStyle(isLow ? .orange : .indigo)
+                    .foregroundStyle(barAccent)
 
-                Text("AGY 额度")
+                Text(barTitle)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
 
@@ -903,28 +935,37 @@ struct CompactQuotaBar: View {
                     Text("同步中…")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                } else if let fiveH = geminiBuckets.fiveH, let weekly = geminiBuckets.weekly {
-                    HStack(spacing: 6) {
-                        quotaChip(label: "5h", percent: fiveH.remainingPercent)
-                        quotaChip(label: "周", percent: weekly.remainingPercent)
-                    }
-                } else if let err = usage?.error, !err.isEmpty {
-                    Text("暂不可用")
+                } else if relevantBuckets.isEmpty {
+                    Text(usage?.error != nil ? "暂不可用" : "点击查看")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("点击查看")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        if providerFilter != "codex" {
+                            if let fiveH = geminiBuckets.fiveH {
+                                quotaChip(label: providerFilter == "all" ? "AGY 5h" : "5h", percent: fiveH.remainingPercent)
+                            }
+                            if let weekly = geminiBuckets.weekly {
+                                quotaChip(label: "周", percent: weekly.remainingPercent)
+                            }
+                        }
+                        if providerFilter != "antigravity" {
+                            ForEach(codexBuckets.prefix(2)) { bucket in
+                                let win = bucket.window == "weekly" ? "周" : bucket.window
+                                let prefix = providerFilter == "all" ? "CDX \(win)" : win
+                                quotaChip(label: prefix, percent: bucket.remainingPercent)
+                            }
+                        }
+                    }
                 }
 
-                Spacer()
+                Spacer(minLength: 2)
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
             .padding(.vertical, 9)
             .background(
                 (isLow ? Color.orange.opacity(0.1) : Color(.secondarySystemGroupedBackground)),
@@ -948,7 +989,7 @@ struct CompactQuotaBar: View {
                 .monospacedDigit()
                 .foregroundStyle(tint)
         }
-        .font(.caption2)
+        .font(.system(size: 10.5))
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(tint.opacity(0.12), in: Capsule())

@@ -104,6 +104,7 @@ struct ApprovalsView: View {
                 }
             }
             .navigationTitle("待处理")
+            .navigationBarTitleDisplayMode(.inline)
             .refreshable {
                 await store.refreshAll()
             }

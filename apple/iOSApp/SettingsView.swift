@@ -134,6 +134,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showPairingSheet) {
                 PairingSheetView(store: store, discovery: discovery)
             }
