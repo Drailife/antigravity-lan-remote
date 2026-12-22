@@ -238,8 +238,49 @@ export class Codex {
     this.transcripts = new Map();
     this.desktopIds = new Set();
     this.rateLimits = new Map();
+    this.collabLogDir =
+      options.collabLogDir !== undefined
+        ? options.collabLogDir
+        : (options.codexDir === undefined
+            ? join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'codex-collab', 'logs')
+            : null);
+    this.collabLogSeen = new Set();
+    this.collabIds = new Set();
     this.activeRuns = new Map();
     this.children = new Set();
+  }
+
+  readCollabIds() {
+    if (!this.collabLogDir) return;
+    let entries;
+    try {
+      entries = readdirSync(this.collabLogDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const buf = Buffer.allocUnsafe(8192);
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.log') || this.collabLogSeen.has(entry.name)) continue;
+      const fullPath = join(this.collabLogDir, entry.name);
+      try {
+        const fd = openSync(fullPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+        let head = '';
+        try {
+          const n = readSync(fd, buf, 0, buf.length, 0);
+          head = buf.toString('utf8', 0, n);
+        } finally {
+          closeSync(fd);
+        }
+        const m = head.match(/"thread_id"\s*:\s*"([a-zA-Z0-9_-]{8,80})"/);
+        if (m) {
+          this.collabIds.add(m[1]);
+          this.collabLogSeen.add(entry.name);
+        } else if (head.length >= 2048) {
+          // Only mark seen once enough bytes have been written; active logs may emit thread.started after a couple seconds.
+          this.collabLogSeen.add(entry.name);
+        }
+      } catch { /* Ignore rotated or unreadable logs. */ }
+    }
   }
 
   recordRateLimits(timestamp, rl) {
@@ -382,6 +423,7 @@ export class Codex {
 
   scan() {
     this.readIndex();
+    this.readCollabIds();
     const files = discover(this.sessions).sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
       .slice(0, this.maxSessions);
     const paths = new Set(files.map((f) => f.path));
@@ -429,9 +471,10 @@ export class Codex {
     if (this.initialScan && tail.state === 'running' && !this.activeRuns.has(id)
         && Date.now() - st.mtimeMs > this.staleRunningMs) tail.state = 'idle';
     const isInternalCollab =
-      originator === 'codex_exec' &&
-      !this.activeRuns.has(id) &&
-      internalCollabPromptRe.test(effectiveFirstUser);
+      this.collabIds.has(raw) ||
+      (originator === 'codex_exec' &&
+        !this.activeRuns.has(id) &&
+        internalCollabPromptRe.test(effectiveFirstUser));
     if (source === 'subagent' || title === 'Guardian review' || isInternalCollab ||
         (sessionId && raw !== sessionId && firstUser === undefined) ||
         (lastText === undefined && !prev)) {
