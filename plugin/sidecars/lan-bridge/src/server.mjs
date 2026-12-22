@@ -361,7 +361,10 @@ export class Bridge {
     }
   }
   async serveMedia(res, rawPath, variant) {
-    if (!rawPath || typeof rawPath !== 'string' || !rawPath.startsWith('/')) {
+    const isLocalAbs =
+      typeof rawPath === 'string' &&
+      ((rawPath.startsWith('/') && !rawPath.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(rawPath));
+    if (!isLocalAbs) {
       throw invalid('Invalid media path');
     }
     const extMatch = rawPath.toLowerCase().match(/\.(png|jpe?g|webp|gif|heic)$/);
@@ -383,6 +386,7 @@ export class Bridge {
       join(home, 'Downloads'),
       join(home, 'Projects'),
       join(home, 'Code'),
+      tmpdir(),
       '/tmp',
     ];
     const inAllowedRoot = allowedRoots.some((root) => {

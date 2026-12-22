@@ -12,6 +12,9 @@ export function addresses(interfaces = networkInterfaces()) {
   return { lanAddresses, tailscaleAddresses };
 }
 export function advertise({ hostName, lanPort, bridgeId }, start = spawn) {
+  if (start === spawn && process.platform !== 'darwin') {
+    return () => {};
+  }
   const child = start(
     '/usr/bin/dns-sd',
     [

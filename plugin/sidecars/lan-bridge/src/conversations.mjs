@@ -1,5 +1,5 @@
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, watch } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -114,6 +114,9 @@ function hasToolPayload(value) {
     ([key, arg]) => /^(?:content|target|replacement|diff)$/i.test(key) || hasToolPayload(arg)
   );
 }
+const isLocalAbsPath = (p) =>
+  typeof p === 'string' &&
+  ((p.startsWith('/') && !p.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(p));
 const imageExtRe = /\.(png|jpe?g|webp|gif|heic)$/i;
 function mimeForImagePath(p) {
   const lower = p.toLowerCase();
@@ -133,7 +136,7 @@ function extractImages(raw, text) {
     if (p.startsWith('file://')) {
       try { p = decodeURIComponent(new URL(p).pathname); } catch { return; }
     }
-    if (!p.startsWith('/') || !imageExtRe.test(p) || seen.has(p)) return;
+    if (!isLocalAbsPath(p) || !imageExtRe.test(p) || seen.has(p)) return;
     seen.add(p);
     images.push({ path: p, mimeType: mimeType || mimeForImagePath(p) });
   };
@@ -295,15 +298,26 @@ export class Conversations {
   findAgyBin(options) {
     if (options.agyBin === false) return null;
     if (typeof options.agyBin === 'string') return options.agyBin;
+    const paths = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+    const names = process.platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy'];
     const candidates = [
       process.env.AGY_REMOTE_AGY_BIN,
-      join(homedir(), '.local/bin/agy'),
-      '/opt/homebrew/bin/agy',
-      '/usr/local/bin/agy',
+      ...paths.flatMap((d) => names.map((n) => join(d, n))),
+      ...(process.platform === 'win32'
+        ? [
+            join(homedir(), '.local', 'bin', 'agy.exe'),
+            join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+          ]
+        : [
+            join(homedir(), '.local/bin/agy'),
+            '/opt/homebrew/bin/agy',
+            '/usr/local/bin/agy',
+          ]),
     ].filter(Boolean);
     for (const candidate of candidates) {
       try {
-        accessSync(candidate, constants.X_OK);
+        if (!statSync(candidate).isFile()) continue;
+        if (process.platform !== 'win32') accessSync(candidate, constants.X_OK);
         return candidate;
       } catch {}
     }
@@ -843,7 +857,7 @@ export class Conversations {
     const rawText = typeof text === 'string' ? text.trim() : '';
     const rawImages = Array.isArray(options?.images) ? options.images : [];
     const validImages = rawImages
-      .filter((p) => typeof p === 'string' && p.startsWith('/') && imageExtRe.test(p))
+      .filter((p) => isLocalAbsPath(p) && imageExtRe.test(p))
       .slice(0, 6);
     if (!rawText && !validImages.length) throw invalid('Expected message text or images');
     const finalText = validImages.length

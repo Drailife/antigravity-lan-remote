@@ -13,15 +13,27 @@ import { redact } from './approvals.mjs';
 
 export function findCodexBin({ codexBin } = {}) {
   const paths = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
-  for (const file of [
-    codexBin, process.env.AGY_REMOTE_CODEX_BIN, ...paths.map((dir) => join(dir, 'codex')),
-    '/opt/homebrew/bin/codex', '/usr/local/bin/codex',
-    join(homedir(), '.codex/packages/app-server-daemon/current/bin/codex'),
-  ]) {
+  const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd', 'codex'] : ['codex'];
+  const candidates = [
+    codexBin,
+    process.env.AGY_REMOTE_CODEX_BIN,
+    ...paths.flatMap((dir) => names.map((n) => join(dir, n))),
+    ...(process.platform === 'win32'
+      ? [
+          join(process.env.APPDATA ?? '', 'npm', 'codex.cmd'),
+          join(homedir(), '.codex', 'packages', 'app-server-daemon', 'current', 'bin', 'codex.exe'),
+        ]
+      : [
+          '/opt/homebrew/bin/codex',
+          '/usr/local/bin/codex',
+          join(homedir(), '.codex/packages/app-server-daemon/current/bin/codex'),
+        ]),
+  ];
+  for (const file of candidates) {
     if (!file) continue;
     try {
       if (!statSync(file).isFile()) continue;
-      accessSync(file, constants.X_OK);
+      if (process.platform !== 'win32') accessSync(file, constants.X_OK);
       return resolve(file);
     } catch { /* Try the next installation. */ }
   }
@@ -94,7 +106,7 @@ const execFileAsync = promisify(execFile);
 const string = (value) => typeof value === 'string' ? value : '';
 const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEnd();
 const internalCollabPromptRe = /^(?:READ-ONLY\s+(?:TECHNICAL|ARCHITECTURE)\s+DISCUSSION|Perform a strict read-only code review|You are collaborating with Antigravity|Read docs\/[A-Z0-9_]+\.md\b)/i;
-const workDirPrefixRe = /^\[工作目录:\s*(\/[^\]\r\n]+)\]\s*/;
+const workDirPrefixRe = /^\[工作目录:\s*((?:\/|[A-Za-z]:[\\/])[^\]\r\n]+)\]\s*/;
 function extractWorkDirOverride(text) {
   if (typeof text !== 'string') return null;
   const m = workDirPrefixRe.exec(text.trimStart());
@@ -115,7 +127,8 @@ function extractImages(text) {
     if (path.startsWith('file://')) {
       try { path = fileURLToPath(path); } catch { continue; }
     }
-    if (!path.startsWith('/') || path.startsWith('//') || seen.has(path)) continue;
+    const isLocalAbs = (path.startsWith('/') && !path.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(path);
+    if (!isLocalAbs || seen.has(path)) continue;
     const ext = /\.(png|jpe?g|webp|gif|heic)$/i.exec(path)?.[1].toLowerCase();
     if (!ext || path.includes('[REDACTED]') || redact(path) !== path) continue;
     seen.add(path);

@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 import { redact } from './approvals.mjs';
@@ -23,6 +23,9 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const SESSION_ID_RE = /^session-[a-zA-Z0-9_-]{8,80}$/;
 const BUNDLED_DSH_MAC =
   '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh';
+const isLocalAbsPath = (p) =>
+  typeof p === 'string' &&
+  ((p.startsWith('/') && !p.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(p));
 
 const unavailable = () =>
   new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness CLI (dsh) is not available on this host');
@@ -31,7 +34,9 @@ const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEn
 
 function executable(path) {
   try {
-    return statSync(path).isFile() && (accessSync(path, constants.X_OK), true);
+    if (!statSync(path).isFile()) return false;
+    if (process.platform !== 'win32') accessSync(path, constants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -51,12 +56,25 @@ export function findDshBin(options = {}) {
   }
   const env = process.env.DSH_BIN;
   if (env) return executable(env) ? env : null;
-  const dirs = (process.env.PATH ?? '').split(':').filter(Boolean);
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const names = process.platform === 'win32' ? ['dsh.cmd', 'dsh.exe', 'dsh'] : ['dsh'];
   for (const dir of dirs) {
-    const candidate = join(dir, 'dsh');
-    if (executable(candidate)) return candidate;
+    for (const name of names) {
+      const candidate = join(dir, name);
+      if (executable(candidate)) return candidate;
+    }
   }
-  if (executable(BUNDLED_DSH_MAC)) return BUNDLED_DSH_MAC;
+  if (process.platform === 'win32') {
+    const winCandidates = [
+      join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd'),
+      join(process.env.ProgramFiles ?? 'C:\\Program Files', 'DeepSeek Harness', 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd'),
+    ];
+    for (const c of winCandidates) {
+      if (executable(c)) return c;
+    }
+  } else if (executable(BUNDLED_DSH_MAC)) {
+    return BUNDLED_DSH_MAC;
+  }
   return null;
 }
 
@@ -74,7 +92,7 @@ function extractImages(text) {
         continue;
       }
     }
-    if (!p.startsWith('/') || p.startsWith('//') || seen.has(p)) continue;
+    if (!isLocalAbsPath(p) || seen.has(p)) continue;
     const ext = /\.(png|jpe?g|webp|gif|heic)$/i.exec(p)?.[1].toLowerCase();
     if (!ext || p.includes('[REDACTED]') || redact(p) !== p) continue;
     seen.add(p);
@@ -613,7 +631,8 @@ export class DeepSeekHarness {
     };
     const env = { ...process.env, DSH_HOME: this.dir };
     const existingIds = knownId ? null : new Set(this.summaries.keys());
-    const child = spawn(this.bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const needsShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.bin);
+    const child = spawn(this.bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], ...(needsShell ? { shell: true } : {}) });
     const run = { child, cancelled: false, stderr: '', jsonError: '' };
     let id = knownId;
     let settled = false;

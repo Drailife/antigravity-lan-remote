@@ -140,6 +140,27 @@ cd apple/Shared && swift test
 2. 复制 Bark 首页显示的专属地址（如 `https://api.day.app/<your-key>/`）；
 3. 在 **Antigravity Remote → 设置 → Bark 离线推送** 中启用并粘贴链接，点击「测试推送」验证即可。
 
+### 3. Windows 部署与 Mac + Windows 双机同时在线
+
+桥接层（`lan-bridge`）与三引擎适配（Antigravity / Codex / DeepSeek Harness）均已兼容 Windows（Node.js 22/24+）：
+
+1. **在 Windows 上启动桥接服务（默认开启局域网 HTTPS/TLS）**：
+
+   ```powershell
+   # 前台测试运行
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\start-bridge.ps1
+
+   # 注册 Windows 任务计划程序，开机静默后台常驻
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\install-tasks.ps1
+   ```
+
+2. **在 iPhone 上同时绑定两台电脑**：
+   - 打开 Windows 浏览器访问 `https://127.0.0.1:18765` → 点击 **添加设备**；
+   - 在 iPhone App 的 **设置 → 添加 / 配对 Mac（或 PC）** 扫码绑定；之后可在设置页一键切换控制 Mac 或 Windows。
+3. **Mac + Windows 共用同一台公网 VPS（零冲突）**：
+   - 在 VPS 上为第二台电脑单独开一个 HTTPS 端口（例如 `8443`）并反代至独立回环端口（例如 `127.0.0.1:18767`）+ 独立 SSH 隧道密钥与 `X-Remote-Proxy-Secret`；
+   - 在 Windows 上使用 `install-tasks.ps1 -VpsHost 203.0.113.10 -SshKeyPath "$env:USERPROFILE\.ssh\agy_remote_win_ed25519" -VpsTunnelPort 18767` 注册常驻隧道，iPhone 端对应主机填写端口 `8443` 即可与 Mac 同时在线互不干扰。
+
 ---
 
 ## 安全说明
