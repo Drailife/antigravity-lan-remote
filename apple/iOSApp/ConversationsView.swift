@@ -2520,6 +2520,99 @@ private struct ToolActivityGroupRow: View {
     }
 }
 
+// 仅在用户选择文本时创建原生视图，避免为聊天列表中的每一段文字创建 UITextView。
+private struct MessageSelection: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+private struct SelectableMessageText: UIViewRepresentable {
+    let text: String
+    @Binding var selection: String
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        let selection: Binding<String>
+
+        init(_ selection: Binding<String>) {
+            self.selection = selection
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard let range = textView.selectedTextRange, !range.isEmpty else {
+                selection.wrappedValue = ""
+                return
+            }
+            selection.wrappedValue = textView.text(in: range) ?? ""
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($selection) }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 15, bottom: 20, right: 15)
+        view.text = text
+        view.delegate = context.coordinator
+        return view
+    }
+
+    // 选区变化时不能重新设置 text，否则会重置系统选区和滚动位置。
+    func updateUIView(_ view: UITextView, context: Context) {}
+}
+
+private struct MessageSelectionSheet: View {
+    let text: String
+    let onQuote: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text("长按或双击文字，拖动两端选择范围")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+                Divider()
+                SelectableMessageText(text: text, selection: $selection)
+                Divider()
+                HStack(spacing: 12) {
+                    Button {
+                        onQuote(selection)
+                        dismiss()
+                    } label: {
+                        Label("引用选中内容", systemImage: "quote.bubble")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    Button {
+                        UIPasteboard.general.string = selection
+                        dismiss()
+                    } label: {
+                        Label("复制选中内容", systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .font(.subheadline)
+                .disabled(selection.isEmpty)
+                .padding()
+            }
+            .navigationTitle("选择文本")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
 struct TranscriptItemRow: View, @MainActor Equatable {
     let item: TranscriptItem
     let store: ApprovalStore
@@ -2530,7 +2623,17 @@ struct TranscriptItemRow: View, @MainActor Equatable {
         lhs.item == rhs.item
     }
 
+    @State private var selectionTarget: MessageSelection?
+
     var body: some View {
+        rowContent
+            .sheet(item: $selectionTarget) { target in
+                MessageSelectionSheet(text: target.text, onQuote: onQuote)
+            }
+    }
+
+    @ViewBuilder
+    private var rowContent: some View {
         switch item.kind {
         case .toolCall, .toolResult, .status:
             if item.role == .system && item.toolName == "model_switch" {
@@ -2592,6 +2695,7 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                         .stroke(Color.red.opacity(0.25), lineWidth: 0.75)
                 )
                 .contextMenu {
+                    selectTextButton(item.text)
                     Button {
                         UIPasteboard.general.string = item.text
                     } label: {
@@ -2697,10 +2801,19 @@ struct TranscriptItemRow: View, @MainActor Equatable {
         }
     }
 
+    private func selectTextButton(_ text: String) -> some View {
+        Button {
+            selectionTarget = MessageSelection(text: text)
+        } label: {
+            Label("选择文本", systemImage: "text.cursor")
+        }
+    }
+
     @ViewBuilder
     private var messageContextMenu: some View {
         let cleanFull = cleanMessageForCopy(item.text)
         if !cleanFull.isEmpty {
+            selectTextButton(cleanFull)
             Button {
                 UIPasteboard.general.string = cleanFull
             } label: {
