@@ -449,7 +449,8 @@ export class Conversations {
     this.scan();
     this.codex?.start();
     this.deepseek?.start();
-    void this.refresh();
+    void this.syncDesktopState();
+    this.desktopPoll = setInterval(() => { void this.syncDesktopState(); }, 3000).unref();
     const changed = () => {
       if (this.debounce) return;
       this.debounce = setTimeout(() => {
@@ -478,6 +479,7 @@ export class Conversations {
     for (const id of this.stopRequests.keys()) this.clearStop(id);
     for (const child of this.agyChildren) child.kill('SIGTERM');
     clearInterval(this.poll);
+    clearInterval(this.desktopPoll);
     clearTimeout(this.debounce);
     this.watcher?.close();
     this.cliWatcher?.close();
@@ -583,6 +585,14 @@ export class Conversations {
     } catch (err) {
       return { reachable: false, ok: false, error: err?.message || 'Relay unreachable' };
     }
+  }
+  // 消息文件更新不代表桌面轮次结束，持续以官方状态纠正运行状态。
+  async syncDesktopState() {
+    if (this.desktopSyncPending) return;
+    this.desktopSyncPending = true;
+    try { await this.refresh(); }
+    catch { /* 暂时离线时保留状态，下次轮询重试。 */ }
+    finally { this.desktopSyncPending = false; }
   }
   async refresh(id) {
     if (id?.startsWith('codex:') || id?.startsWith('dsh:')) return;

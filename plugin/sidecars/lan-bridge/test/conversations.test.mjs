@@ -513,3 +513,27 @@ test('桌面端拒绝或已结束时不误报成功，不向空闲会话发送�
   assert.equal(c.summaries.get('a').runState, 'idle');
   assert.equal(sends, 1);
 });
+
+test('桌面状态同步纠正漏失的结束事件，慢请求不叠加且失败可重试', async t => {
+  const { conversations: c } = setup(t);
+  c.update('desktop-test', { runState: 'running' });
+  let release;
+  let calls = 0;
+  c.refresh = async () => {
+    calls++;
+    await new Promise(resolve => { release = resolve; });
+    c.update('desktop-test', { runState: 'idle' });
+  };
+  const pending = c.syncDesktopState();
+  await c.syncDesktopState();
+  assert.equal(calls, 1);
+  assert.equal(c.summaries.get('desktop-test').runState, 'running');
+  release();
+  await pending;
+  assert.equal(c.summaries.get('desktop-test').runState, 'idle');
+  c.refresh = async () => { throw Error('offline'); };
+  await c.syncDesktopState();
+  c.refresh = async () => { calls++; };
+  await c.syncDesktopState();
+  assert.equal(calls, 2);
+});
