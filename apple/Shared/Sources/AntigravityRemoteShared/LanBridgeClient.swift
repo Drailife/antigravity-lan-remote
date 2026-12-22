@@ -142,6 +142,7 @@ public actor LanBridgeClient {
         var req = try Self.request(host: endpoint.host, port: endpoint.port, scheme: scheme, path: path, query: query)
         req.setValue("Bearer " + profile.deviceToken, forHTTPHeaderField: "Authorization")
         req.setValue(platform, forHTTPHeaderField: "X-Client-Platform")
+        req.setValue("deepseek", forHTTPHeaderField: "X-Client-Capabilities")
         if webSocket { req.setValue("agyremote.v1", forHTTPHeaderField: "Sec-WebSocket-Protocol") }
         return req
     }

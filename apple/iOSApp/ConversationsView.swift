@@ -7,13 +7,15 @@ private enum ProviderFilter: String, CaseIterable, Identifiable {
     case all
     case antigravity
     case codex
+    case deepseek
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .all: "全部"
-        case .antigravity: "Antigravity"
+        case .antigravity: "AGY"
         case .codex: "Codex"
+        case .deepseek: "DeepSeek"
         }
     }
 }
@@ -202,13 +204,18 @@ struct ConversationsView: View {
             case .all: true
             case .antigravity: conv.effectiveProvider == .antigravity
             case .codex: conv.effectiveProvider == .codex
+            case .deepseek: conv.effectiveProvider == .deepseek
             }
             guard matchesProvider else { return false }
             guard !q.isEmpty else { return true }
             if conv.title.lowercased().contains(q) { return true }
             if (conv.lastMessagePreview ?? "").lowercased().contains(q) { return true }
             if (conv.projectPath ?? "").lowercased().contains(q) { return true }
-            let providerName = conv.effectiveProvider == .codex ? "codex" : "antigravity"
+            let providerName: String = switch conv.effectiveProvider {
+            case .codex: "codex"
+            case .deepseek: "deepseek dsh"
+            case .antigravity: "antigravity"
+            }
             return providerName.contains(q)
         }
     }
@@ -269,11 +276,20 @@ struct ConversationsView: View {
                 }
 
                 if filteredConversations.isEmpty {
+                    let emptyTitle: String = if !searchText.isEmpty {
+                        "没有匹配的会话"
+                    } else {
+                        switch filter {
+                        case .codex: "暂无 Codex 会话"
+                        case .deepseek: "暂无 DeepSeek 会话"
+                        default: "暂无活跃会话"
+                        }
+                    }
                     ContentUnavailableView(
-                        searchText.isEmpty ? (filter == .codex ? "暂无 Codex 会话" : "暂无活跃会话") : "没有匹配的会话",
+                        emptyTitle,
                         systemImage: searchText.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass",
                         description: Text(searchText.isEmpty
-                                          ? "连接 Mac 后会自动同步 Antigravity 与 Codex 会话，或点击右上角 + 发起新任务。"
+                                          ? "连接 Mac 后会自动同步 Antigravity、Codex 与 DeepSeek 会话，或点击右上角 + 发起新任务。"
                                           : "换个关键词试试，或清空搜索条件。")
                     )
                 } else {
@@ -370,7 +386,13 @@ struct ConversationsView: View {
             .sheet(isPresented: $showNewConversationSheet) {
                 NewConversationSheet(
                     store: store,
-                    defaultProvider: filter == .codex ? .codex : .antigravity
+                    defaultProvider: {
+                        switch filter {
+                        case .codex: .codex
+                        case .deepseek: .deepseek
+                        default: .antigravity
+                        }
+                    }()
                 ) { created in
                     navigatedConversation = created
                 }
@@ -635,7 +657,9 @@ private struct DeleteConversationSheet: View {
                             .multilineTextAlignment(.trailing)
                     }
                     LabeledContent("引擎") {
-                        Text(conversation.effectiveProvider == .codex ? "Codex" : "Antigravity")
+                        Text(conversation.effectiveProvider == .codex
+                             ? "Codex"
+                             : (conversation.effectiveProvider == .deepseek ? "DeepSeek Harness" : "Antigravity"))
                     }
                     if let project = conversation.projectPath, !project.isEmpty {
                         LabeledContent("目录") {
@@ -738,7 +762,11 @@ private struct NewConversationSheet: View {
     @State private var createError: String?
 
     private var modelOptions: [ModelOption] {
-        provider == .codex ? store.availableModels.codex : store.availableModels.antigravity
+        switch provider {
+        case .codex: store.availableModels.codex
+        case .antigravity: store.availableModels.antigravity
+        case .deepseek: []
+        }
     }
 
     private var quickFolders: [WorkspaceFolder] {
@@ -763,18 +791,21 @@ private struct NewConversationSheet: View {
                     Picker("AI 引擎", selection: $provider) {
                         Text("Antigravity").tag(AgentProvider.antigravity)
                         Text("Codex").tag(AgentProvider.codex)
+                        Text("DeepSeek").tag(AgentProvider.deepseek)
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: provider) { _, newProvider in
                         selectedModel = ModelPreferenceStore.lastModel(forProvider: newProvider)
                     }
 
-                    Picker("运行方式", selection: $target) {
-                        ForEach(SessionTarget.allCases) { item in
-                            Text(item.label).tag(item)
+                    if provider != .deepseek {
+                        Picker("运行方式", selection: $target) {
+                            ForEach(SessionTarget.allCases) { item in
+                                Text(item.label).tag(item)
+                            }
                         }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
 
                     Text(modeHint)
                         .font(.caption)
@@ -839,44 +870,46 @@ private struct NewConversationSheet: View {
                     }
                 }
 
-                Section("模型设置") {
-                    let families = groupModelFamilies(modelOptions)
-                    let resolved = resolveModelSelection(id: selectedModel, in: families)
-                    Picker("模型", selection: Binding(
-                        get: { resolved?.family.name ?? "" },
-                        set: { newFamilyName in
-                            if newFamilyName.isEmpty {
-                                selectedModel = ""
-                            } else if let family = families.first(where: { $0.name == newFamilyName }) {
-                                selectedModel = family.preferredOption(matchingEffort: resolved?.variant.effort).id
+                if provider != .deepseek {
+                    Section("模型设置") {
+                        let families = groupModelFamilies(modelOptions)
+                        let resolved = resolveModelSelection(id: selectedModel, in: families)
+                        Picker("模型", selection: Binding(
+                            get: { resolved?.family.name ?? "" },
+                            set: { newFamilyName in
+                                if newFamilyName.isEmpty {
+                                    selectedModel = ""
+                                } else if let family = families.first(where: { $0.name == newFamilyName }) {
+                                    selectedModel = family.preferredOption(matchingEffort: resolved?.variant.effort).id
+                                }
+                            }
+                        )) {
+                            Text("默认模型").tag("")
+                            ForEach(families) { family in
+                                let exhausted = isModelFamilyExhausted(
+                                    familyName: family.name,
+                                    provider: provider,
+                                    usage: store.quotaUsage
+                                )
+                                Text(exhausted ? "\(family.name)（额度已用完）" : family.name).tag(family.name)
                             }
                         }
-                    )) {
-                        Text("默认模型").tag("")
-                        ForEach(families) { family in
-                            let exhausted = isModelFamilyExhausted(
-                                familyName: family.name,
-                                provider: provider,
-                                usage: store.quotaUsage
-                            )
-                            Text(exhausted ? "\(family.name)（额度已用完）" : family.name).tag(family.name)
-                        }
-                    }
 
-                    if let activeFamily = resolved?.family, activeFamily.hasMultipleEfforts {
-                        Picker("思考强度", selection: $selectedModel) {
-                            ForEach(activeFamily.variants) { variant in
-                                Text(variant.effort.isEmpty ? variant.option.label : variant.effort)
-                                    .tag(variant.option.id)
+                        if let activeFamily = resolved?.family, activeFamily.hasMultipleEfforts {
+                            Picker("思考强度", selection: $selectedModel) {
+                                ForEach(activeFamily.variants) { variant in
+                                    Text(variant.effort.isEmpty ? variant.option.label : variant.effort)
+                                        .tag(variant.option.id)
+                                }
                             }
+                            .pickerStyle(.segmented)
                         }
-                        .pickerStyle(.segmented)
-                    }
 
-                    if provider == .codex && target == .cli {
-                        Picker("沙箱权限", selection: $sandbox) {
-                            Text("读写工作区 (workspace-write)").tag("workspace-write")
-                            Text("仅只读分析 (read-only)").tag("read-only")
+                        if provider == .codex && target == .cli {
+                            Picker("沙箱权限", selection: $sandbox) {
+                                Text("读写工作区 (workspace-write)").tag("workspace-write")
+                                Text("仅只读分析 (read-only)").tag("read-only")
+                            }
                         }
                     }
                 }
@@ -943,6 +976,8 @@ private struct NewConversationSheet: View {
             "通过本机 Codex 桌面端守护服务（app-server）新建线程，与桌面端共享会话记录。"
         case (.codex, .cli):
             "通过本机 codex exec 在指定文件夹与沙箱内后台执行，结果实时流式同步。"
+        case (.deepseek, _):
+            "通过本机 DeepSeek Harness（dsh headless）在所选文件夹直接运行，会话实时同步到桌面端。"
         }
     }
 
@@ -1124,7 +1159,7 @@ struct ConversationRowView: View, @MainActor Equatable {
                 Circle()
                     .fill(providerTint.opacity(0.14))
                     .frame(width: 34, height: 34)
-                Image(systemName: conversation.effectiveProvider == .codex ? "terminal.fill" : "sparkles")
+                Image(systemName: providerIcon)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(providerTint)
                 Circle()
@@ -1191,8 +1226,20 @@ struct ConversationRowView: View, @MainActor Equatable {
         .padding(.vertical, 3)
     }
 
+    private var providerIcon: String {
+        switch conversation.effectiveProvider {
+        case .codex: "terminal.fill"
+        case .deepseek: "cpu.fill"
+        case .antigravity: "sparkles"
+        }
+    }
+
     private var providerTint: Color {
-        conversation.effectiveProvider == .codex ? .mint : .indigo
+        switch conversation.effectiveProvider {
+        case .codex: .mint
+        case .deepseek: .cyan
+        case .antigravity: .indigo
+        }
     }
 
     private var stateColor: Color {
@@ -1273,9 +1320,11 @@ struct ConversationDetailView: View {
     }
 
     private var modelOptions: [ModelOption] {
-        conversation.effectiveProvider == .codex
-            ? store.availableModels.codex
-            : store.availableModels.antigravity
+        switch conversation.effectiveProvider {
+        case .codex: store.availableModels.codex
+        case .antigravity: store.availableModels.antigravity
+        case .deepseek: []
+        }
     }
 
     private var modelFamilies: [ModelFamilyGroup] {
@@ -1458,47 +1507,61 @@ struct ConversationDetailView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Menu {
-                        Button {
-                            applyModelSelection("")
-                        } label: {
-                            HStack {
-                                Text("默认模型")
-                                if selectedModel.isEmpty { Image(systemName: "checkmark") }
-                            }
-                        }
-                        ForEach(modelFamilies) { family in
-                            let exhausted = isModelFamilyExhausted(
-                                familyName: family.name,
-                                provider: conversation.effectiveProvider,
-                                usage: store.quotaUsage
-                            )
-                            Button {
-                                let picked = family.preferredOption(matchingEffort: activeModelSelection?.variant.effort)
-                                applyModelSelection(picked.id)
-                            } label: {
-                                HStack {
-                                    Text(exhausted ? "\(family.name)（额度已用完）" : family.name)
-                                    if activeModelSelection?.family.name == family.name {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
+                    if conversation.effectiveProvider == .deepseek {
                         HStack(spacing: 4) {
-                            Image(systemName: "cpu")
+                            Image(systemName: "cpu.fill")
                                 .font(.caption2)
-                            Text(selectedFamilyLabel)
+                            Text("DeepSeek Harness")
                                 .font(.caption2.weight(.medium))
                                 .lineLimit(1)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 9))
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .background(Color.indigo.opacity(0.12), in: Capsule())
-                        .foregroundStyle(.indigo)
+                        .background(Color.cyan.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.cyan)
+                    } else {
+                        Menu {
+                            Button {
+                                applyModelSelection("")
+                            } label: {
+                                HStack {
+                                    Text("默认模型")
+                                    if selectedModel.isEmpty { Image(systemName: "checkmark") }
+                                }
+                            }
+                            ForEach(modelFamilies) { family in
+                                let exhausted = isModelFamilyExhausted(
+                                    familyName: family.name,
+                                    provider: conversation.effectiveProvider,
+                                    usage: store.quotaUsage
+                                )
+                                Button {
+                                    let picked = family.preferredOption(matchingEffort: activeModelSelection?.variant.effort)
+                                    applyModelSelection(picked.id)
+                                } label: {
+                                    HStack {
+                                        Text(exhausted ? "\(family.name)（额度已用完）" : family.name)
+                                        if activeModelSelection?.family.name == family.name {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "cpu")
+                                    .font(.caption2)
+                                Text(selectedFamilyLabel)
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.indigo.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.indigo)
+                        }
                     }
 
                     if let active = activeModelSelection, active.family.hasMultipleEfforts {
@@ -1623,7 +1686,9 @@ struct ConversationDetailView: View {
                     }
 
                     TextField(
-                        conversation.effectiveProvider == .codex ? "向 Codex 发送追问…" : "向 Antigravity 发送追问…",
+                        conversation.effectiveProvider == .codex
+                            ? "向 Codex 发送追问…"
+                            : (conversation.effectiveProvider == .deepseek ? "向 DeepSeek 发送追问…" : "向 Antigravity 发送追问…"),
                         text: draftTextBinding,
                         axis: .vertical
                     )
@@ -1769,7 +1834,7 @@ private struct ConversationRunningBanner: View {
                 Text(bannerText)
                     .font(.caption.bold())
                 Spacer()
-                if live.effectiveProvider == .codex {
+                if live.effectiveProvider == .codex || live.effectiveProvider == .deepseek {
                     Button(isCancelling ? "停止中…" : "停止", role: .destructive) {
                         isCancelling = true
                         actionError = nil
@@ -1787,13 +1852,25 @@ private struct ConversationRunningBanner: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background((live.effectiveProvider == .codex ? Color.mint : Color.indigo).opacity(0.14))
+            .background(bannerTint.opacity(0.14))
+        }
+    }
+
+    private var bannerTint: Color {
+        switch live.effectiveProvider {
+        case .codex: .mint
+        case .deepseek: .cyan
+        case .antigravity: .indigo
         }
     }
 
     private var bannerText: String {
         if live.runState == .cancelling { return "正在停止任务…" }
-        return live.effectiveProvider == .codex ? "Codex 正在 Mac 上执行…" : "Antigravity 正在思考与执行…"
+        switch live.effectiveProvider {
+        case .codex: return "Codex 正在 Mac 上执行…"
+        case .deepseek: return "DeepSeek 正在 Mac 上执行…"
+        case .antigravity: return "Antigravity 正在思考与执行…"
+        }
     }
 }
 
@@ -1948,7 +2025,9 @@ private struct ConversationTranscriptListView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.mini)
-                                Text(provider == .codex ? "Codex 正在执行中…" : "Antigravity 正在思考中…")
+                                Text(provider == .codex
+                                     ? "Codex 正在执行中…"
+                                     : (provider == .deepseek ? "DeepSeek 正在执行中…" : "Antigravity 正在思考中…"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

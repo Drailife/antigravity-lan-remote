@@ -1,0 +1,725 @@
+import { spawn } from 'node:child_process';
+import {
+  accessSync,
+  constants,
+  openSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  closeSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { zstdDecompressSync } from 'node:zlib';
+import { redact } from './approvals.mjs';
+import { BridgeError, invalid } from './auth.mjs';
+
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+const SESSION_ID_RE = /^session-[a-zA-Z0-9_-]{8,80}$/;
+const BUNDLED_DSH_MAC =
+  '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh';
+
+const unavailable = () =>
+  new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness CLI (dsh) is not available on this host');
+const string = (v) => (typeof v === 'string' ? v : '');
+const firstLine = (text) => text.trim().split(/[\r\n\u2028\u2029]/, 1)[0].trimEnd();
+
+function executable(path) {
+  try {
+    return statSync(path).isFile() && (accessSync(path, constants.X_OK), true);
+  } catch {
+    return false;
+  }
+}
+
+function directory(path) {
+  try {
+    return Boolean(path) && statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function findDshBin(options = {}) {
+  if ('dshBin' in options) {
+    return options.dshBin && executable(options.dshBin) ? options.dshBin : null;
+  }
+  const env = process.env.DSH_BIN;
+  if (env) return executable(env) ? env : null;
+  const dirs = (process.env.PATH ?? '').split(':').filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = join(dir, 'dsh');
+    if (executable(candidate)) return candidate;
+  }
+  if (executable(BUNDLED_DSH_MAC)) return BUNDLED_DSH_MAC;
+  return null;
+}
+
+function extractImages(text) {
+  if (!text || !text.includes('](')) return [];
+  const images = [];
+  const seen = new Set();
+  for (const [, uri] of text.matchAll(/!?\[[^\[\]\r\n]*\]\(([^)\r\n]+)\)/g)) {
+    let p = uri.trim();
+    if (p.startsWith('<') && p.endsWith('>')) p = p.slice(1, -1).trim();
+    if (p.startsWith('file://')) {
+      try {
+        p = fileURLToPath(p);
+      } catch {
+        continue;
+      }
+    }
+    if (!p.startsWith('/') || p.startsWith('//') || seen.has(p)) continue;
+    const ext = /\.(png|jpe?g|webp|gif|heic)$/i.exec(p)?.[1].toLowerCase();
+    if (!ext || p.includes('[REDACTED]') || redact(p) !== p) continue;
+    seen.add(p);
+    images.push({
+      path: p,
+      mimeType: ext === 'jpg' ? 'image/jpeg' : `image/${ext}`,
+    });
+  }
+  return images;
+}
+
+/**
+ * Incrementally decompresses concatenated Zstandard frames (or plain UTF-8 JSONL)
+ * starting at `fromOffset`. Returns `{ lines, nextOffset }`.
+ */
+export function readSessionFrames(filePath, fromOffset = 0, isZstd = filePath.endsWith('.zstd')) {
+  const st = statSync(filePath);
+  if (st.size <= fromOffset) return { lines: [], nextOffset: fromOffset };
+  const len = st.size - fromOffset;
+  const buf = Buffer.allocUnsafe(len);
+  const fd = openSync(filePath, 'r');
+  let bytesRead = 0;
+  try {
+    while (bytesRead < len) {
+      const n = readSync(fd, buf, bytesRead, len - bytesRead, fromOffset + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const chunk = buf.subarray(0, bytesRead);
+  if (!isZstd) {
+    const lastNl = chunk.lastIndexOf(0x0a);
+    if (lastNl === -1) return { lines: [], nextOffset: fromOffset };
+    const text = chunk.subarray(0, lastNl).toString('utf8');
+    return {
+      lines: text.split('\n').filter((l) => l.trim()),
+      nextOffset: fromOffset + lastNl + 1,
+    };
+  }
+
+  // Locate candidate Zstd frame boundaries via magic bytes (28 B5 2F FD).
+  const starts = [];
+  let searchPos = 0;
+  while (searchPos <= chunk.length - 4) {
+    const found = chunk.indexOf(ZSTD_MAGIC, searchPos);
+    if (found === -1) break;
+    starts.push(found);
+    searchPos = found + 4;
+  }
+  if (!starts.length) return { lines: [], nextOffset: fromOffset };
+
+  const lines = [];
+  let consumed = 0;
+  let i = 0;
+  while (i < starts.length) {
+    const frameStart = starts[i];
+    let decoded = false;
+    // Try ending at each subsequent magic candidate (handles rare magic-byte collisions inside compressed data).
+    for (let j = i + 1; j <= starts.length; j++) {
+      const frameEnd = j < starts.length ? starts[j] : chunk.length;
+      try {
+        const text = zstdDecompressSync(chunk.subarray(frameStart, frameEnd)).toString('utf8');
+        for (const l of text.split('\n')) {
+          if (l.trim()) lines.push(l);
+        }
+        consumed = frameEnd;
+        i = j;
+        decoded = true;
+        break;
+      } catch {
+        // Keep expanding slice in case magic appeared inside payload or frame is still flushing.
+      }
+    }
+    if (!decoded) {
+      // Trailing incomplete frame still being written; retry on next poll.
+      break;
+    }
+  }
+  return { lines, nextOffset: fromOffset + consumed };
+}
+
+function summarizeToolCall(name, rawArgs) {
+  let args = {};
+  if (typeof rawArgs === 'string') {
+    try {
+      args = JSON.parse(rawArgs);
+    } catch {
+      args = {};
+    }
+  } else if (rawArgs && typeof rawArgs === 'object') {
+    args = rawArgs;
+  }
+  const lower = String(name || 'tool').toLowerCase();
+  if (lower === 'bash' || lower === 'shell' || lower.includes('command')) {
+    const desc = string(args.description) || firstLine(string(args.command || args.cmd));
+    return '执行命令: ' + redact(desc || lower).slice(0, 120);
+  }
+  const targetPath = string(args.path || args.file_path || args.filePath || args.target);
+  if (targetPath) {
+    const label = lower.includes('read') || lower.includes('view')
+      ? '读取文件'
+      : lower.includes('edit') || lower.includes('write') || lower.includes('replace')
+        ? '编辑文件'
+        : name;
+    return `${label}: ${redact(basename(targetPath))}`;
+  }
+  return redact(String(name || 'tool')).slice(0, 100);
+}
+
+function extractTextFromContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+function parseDshRow(row, tail, mtime, stops) {
+  if (!row || typeof row !== 'object') return;
+  const tsMs = typeof row.time === 'number' ? row.time : typeof row.createdAt === 'number' ? row.createdAt : null;
+  const date = tsMs ? new Date(tsMs) : mtime;
+  const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+  const seq = typeof row.seq === 'number' ? row.seq : tail.items.length;
+
+  switch (row.type) {
+    case 'session': {
+      if (typeof row.id === 'string' && row.id) tail.rawId = row.id;
+      if (typeof row.cwd === 'string' && row.cwd.trim()) tail.cwd = row.cwd.trim();
+      if (typeof row.delegationDepth === 'number') tail.delegationDepth = row.delegationDepth;
+      break;
+    }
+    case 'session/title': {
+      const t = string(row.data?.title).trim();
+      if (t) tail.title = redact(firstLine(t)).slice(0, 120);
+      break;
+    }
+    case 'turn/start': {
+      tail.state = 'running';
+      break;
+    }
+    case 'turn/end': {
+      tail.state = 'idle';
+      const kind = row.data?.reason?.kind;
+      const aborted = kind === 'aborted' || kind === 'error';
+      stops.push({
+        terminationReason: aborted ? 'aborted' : 'completed',
+        error: kind === 'error' ? redact(string(row.data?.reason?.message || 'Turn failed')) : null,
+        summary: redact(tail.lastText || '').slice(0, 240),
+        seq,
+      });
+      break;
+    }
+    case 'user/message': {
+      const rawText = extractTextFromContent(row.data?.content);
+      const text = redact(rawText).trim();
+      if (!text) break;
+      const images = extractImages(text);
+      tail.items.push({
+        id: 'dsh_u_' + seq,
+        conversationId: tail.id,
+        role: 'user',
+        kind: 'text',
+        text,
+        toolName: null,
+        toolStatus: null,
+        timestamp,
+        ...(images.length ? { images } : {}),
+      });
+      tail.firstUser ??= firstLine(text);
+      tail.lastText = text;
+      break;
+    }
+    case 'assistant/message': {
+      const rawText = extractTextFromContent(row.data?.message?.content);
+      const text = redact(rawText).trim();
+      if (!text) break;
+      const images = extractImages(text);
+      tail.items.push({
+        id: 'dsh_a_' + seq,
+        conversationId: tail.id,
+        role: 'assistant',
+        kind: 'text',
+        text,
+        toolName: null,
+        toolStatus: null,
+        timestamp,
+        ...(images.length ? { images } : {}),
+      });
+      tail.lastText = text;
+      break;
+    }
+    case 'tool/call': {
+      const name = string(row.data?.name) || 'tool';
+      tail.items.push({
+        id: 'dsh_tc_' + seq,
+        conversationId: tail.id,
+        role: 'tool',
+        kind: 'tool_call',
+        toolName: name,
+        toolStatus: null,
+        text: summarizeToolCall(name, row.data?.arguments),
+        timestamp,
+      });
+      break;
+    }
+    case 'error': {
+      const msg = string(row.data?.message || row.message).trim();
+      if (!msg) break;
+      tail.items.push({
+        id: 'dsh_err_' + seq,
+        conversationId: tail.id,
+        role: 'system',
+        kind: 'error',
+        toolName: null,
+        toolStatus: null,
+        text: redact(msg).slice(0, 600),
+        timestamp,
+      });
+      break;
+    }
+  }
+}
+
+export class DeepSeekHarness {
+  constructor(options = {}) {
+    this.dir = resolve(options.dshDir ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'));
+    this.sessions = join(this.dir, 'sessions');
+    this.bin = findDshBin(options);
+    this.defaultCwd = options.defaultCwd;
+    this.maxSessions = options.maxSessions ?? 80;
+    this.staleRunningMs = options.staleRunningMs ?? 300000;
+    this.startTimeoutMs = options.startTimeoutMs ?? 15000;
+    this.emit = options.emit ?? (() => {});
+    this.archivedIds = options.archivedIds ?? new Set();
+    this.tails = new Map();
+    this.summaries = new Map();
+    this.transcripts = new Map();
+    this.activeRuns = new Map();
+    this.sessionDirs = new Map(); // id -> absolute session dir path
+    this.initialScan = true;
+    this.closed = false;
+    this.timer = null;
+  }
+
+  start() {
+    this.scan();
+    this.initialScan = false;
+    this.timer = setInterval(() => this.scan(), 1500);
+    this.timer.unref();
+  }
+
+  close() {
+    this.closed = true;
+    clearInterval(this.timer);
+    for (const run of this.activeRuns.values()) {
+      try {
+        run.child.kill('SIGTERM');
+      } catch {}
+    }
+    this.activeRuns.clear();
+  }
+
+  update(id, fields) {
+    const prev = this.summaries.get(id);
+    const next = {
+      id,
+      provider: 'deepseek',
+      title: id,
+      projectPath: '',
+      runState: 'idle',
+      pendingApprovalCount: 0,
+      lastMessagePreview: '',
+      updatedAt: new Date().toISOString(),
+      ...prev,
+      ...fields,
+    };
+    const changed =
+      !prev ||
+      prev.title !== next.title ||
+      prev.projectPath !== next.projectPath ||
+      prev.runState !== next.runState ||
+      prev.lastMessagePreview !== next.lastMessagePreview ||
+      prev.updatedAt !== next.updatedAt;
+    this.summaries.set(id, next);
+    if (changed && !this.initialScan) this.emit('conversation.updated', next);
+    return next;
+  }
+
+  scan() {
+    if (this.closed || !directory(this.sessions)) return;
+    const found = [];
+    let projectDirs;
+    try {
+      projectDirs = readdirSync(this.sessions, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const proj of projectDirs) {
+      if (!proj.isDirectory()) continue;
+      const projPath = join(this.sessions, proj.name);
+      let sessionEntries;
+      try {
+        sessionEntries = readdirSync(projPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of sessionEntries) {
+        if (!entry.isDirectory() || !entry.name.startsWith('session-')) continue;
+        const sdir = join(projPath, entry.name);
+        let file = join(sdir, 'session.v4.jsonl.zstd');
+        let st;
+        try {
+          st = statSync(file);
+        } catch {
+          file = join(sdir, 'session.jsonl');
+          try {
+            st = statSync(file);
+          } catch {
+            continue;
+          }
+        }
+        if (!st.isFile() || st.size === 0) continue;
+        found.push({ file, sdir, rawId: entry.name, st });
+      }
+    }
+
+    found.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+    const top = found.slice(0, this.maxSessions);
+    for (const item of top) {
+      this.ingest(item.file, item.sdir, item.rawId, item.st);
+    }
+  }
+
+  ingest(filePath, sdir, rawId, st) {
+    const id = 'dsh:' + rawId;
+    if (this.archivedIds.has(id)) return;
+    this.sessionDirs.set(id, sdir);
+    let tail = this.tails.get(filePath);
+    if (!tail || st.size < tail.offset || st.ino !== tail.ino) {
+      tail = {
+        id,
+        rawId,
+        ino: st.ino,
+        offset: 0,
+        items: [],
+        cwd: '',
+        title: '',
+        firstUser: undefined,
+        lastText: undefined,
+        delegationDepth: 0,
+        state: undefined,
+      };
+      this.tails.set(filePath, tail);
+    }
+    const before = tail.items.length;
+    const stops = [];
+    if (st.size > tail.offset) {
+      try {
+        const { lines, nextOffset } = readSessionFrames(filePath, tail.offset);
+        tail.offset = nextOffset;
+        for (const line of lines) {
+          try {
+            parseDshRow(JSON.parse(line), tail, st.mtime, stops);
+          } catch {
+            /* skip malformed line */
+          }
+        }
+      } catch {
+        return;
+      }
+    }
+
+    // Filter subagent sessions and empty sessions
+    if (tail.delegationDepth > 0 || (tail.items.length === 0 && !this.activeRuns.has(id))) {
+      return;
+    }
+
+    const prev = this.summaries.get(id);
+    const hadTranscript = this.transcripts.has(id);
+    const added = tail.items.slice(hadTranscript ? before : 0);
+    this.transcripts.set(id, [...tail.items]);
+
+    const lifecycleChanged = tail.state !== undefined;
+    let state;
+    if (this.activeRuns.has(id)) {
+      state = prev?.runState === 'cancelling' ? 'cancelling' : 'running';
+    } else if (tail.state === 'running' && Date.now() - st.mtimeMs > this.staleRunningMs) {
+      state = 'idle';
+    } else {
+      state = tail.state ?? prev?.runState ?? 'idle';
+    }
+    tail.state = undefined;
+
+    const mtimeIso = st.mtime.toISOString();
+    const nextUpdatedAt = !prev
+      ? mtimeIso
+      : added.length || lifecycleChanged
+        ? mtimeIso > prev.updatedAt
+          ? mtimeIso
+          : prev.updatedAt
+        : prev.updatedAt;
+
+    const latestText = tail.items.findLast((i) => i.kind === 'text')?.text ?? tail.lastText ?? '';
+    const summary = this.update(id, {
+      title: tail.title || prev?.title || tail.firstUser || firstLine(latestText) || rawId,
+      projectPath: tail.cwd || prev?.projectPath || '',
+      lastMessagePreview: latestText.slice(0, 240) || prev?.lastMessagePreview || '',
+      runState: state,
+      updatedAt: nextUpdatedAt,
+    });
+    if (added.length && !this.initialScan) {
+      this.emit('transcript.delta', { conversationId: id, items: added });
+    }
+    if (!this.initialScan) {
+      for (const stop of stops) {
+        this.emit('task.stopped', {
+          conversationId: id,
+          title: summary.title,
+          terminationReason: stop.terminationReason,
+          error: stop.error,
+          summary: stop.summary,
+        });
+      }
+    }
+  }
+
+  createConversation(prompt, title, { cwd } = {}) {
+    const work = resolve(cwd ?? (directory(this.defaultCwd) ? this.defaultCwd : homedir()));
+    const args = ['--profile', 'headless', '--json', '-'];
+    return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
+  }
+
+  sendMessage(id, text) {
+    const raw = id.slice(4);
+    if (!SESSION_ID_RE.test(raw)) throw invalid('Invalid DeepSeek session ID');
+    const session = this.summaries.get(id);
+    if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    if (this.activeRuns.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy');
+    const cwd = directory(session.projectPath) ? session.projectPath : homedir();
+    const args = ['--profile', 'headless', '--json', '--session-id', raw, '-'];
+    return this.launch(args, cwd, text, { id });
+  }
+
+  cancel(id) {
+    const run = this.activeRuns.get(id);
+    if (!run || run.child.exitCode !== null || run.child.signalCode !== null || !run.child.kill('SIGTERM')) {
+      throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started DeepSeek tasks can be cancelled');
+    }
+    run.cancelled = true;
+    this.update(id, { runState: 'cancelling' });
+    return { ok: true, conversationId: id, cancelled: true };
+  }
+
+  archiveConversation(id) {
+    if (!this.summaries.has(id)) {
+      throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    }
+    if (this.activeRuns.has(id)) {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再归档');
+    }
+    this.archivedIds.add(id);
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+    this.emit('conversation.deleted', { conversationId: id });
+    return { ok: true, conversationId: id, archived: true };
+  }
+
+  deleteConversation(id) {
+    const raw = id.slice(4);
+    if (!SESSION_ID_RE.test(raw)) throw invalid('Invalid DeepSeek session ID');
+    if (!this.summaries.has(id)) {
+      throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    }
+    if (this.activeRuns.has(id)) {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再删除');
+    }
+    const sdir = this.sessionDirs.get(id);
+    if (sdir && directory(sdir)) {
+      const realRoot = realpathSync(this.sessions);
+      const realDir = realpathSync(sdir);
+      const rel = relative(realRoot, realDir);
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+        rmSync(realDir, { recursive: true, force: true });
+      }
+    }
+    for (const [filePath, tail] of this.tails.entries()) {
+      if (tail.id === id) this.tails.delete(filePath);
+    }
+    this.sessionDirs.delete(id);
+    this.summaries.delete(id);
+    this.transcripts.delete(id);
+    this.emit('conversation.deleted', { conversationId: id });
+    return { ok: true, conversationId: id };
+  }
+
+  launch(args, cwd, prompt, { id: knownId, title } = {}) {
+    if (!this.bin || this.closed) throw unavailable();
+    const env = { ...process.env, DSH_HOME: this.dir };
+    const existingIds = knownId ? null : new Set(this.summaries.keys());
+    const child = spawn(this.bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const run = { child, cancelled: false, stderr: '' };
+    let id = knownId;
+    let settled = false;
+    let buffer = '';
+
+    const register = (nextId, resolveStart) => {
+      if (id && id !== nextId) return;
+      id = nextId;
+      if (!this.activeRuns.has(id)) this.activeRuns.set(id, run);
+      const summary = this.update(id, {
+        ...(title ? { title } : {}),
+        projectPath: this.summaries.get(id)?.projectPath || cwd,
+        runState: 'running',
+        updatedAt: new Date().toISOString(),
+      });
+      if (!settled) {
+        settled = true;
+        clearTimeout(startTimer);
+        clearInterval(discoverTimer);
+        resolveStart({ ok: true, conversationId: id, conversation: summary });
+      }
+    };
+
+    let resolveStart;
+    let rejectStart;
+    const promise = new Promise((res, rej) => {
+      resolveStart = res;
+      rejectStart = rej;
+    });
+
+    const startTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        clearInterval(discoverTimer);
+        resolveStart({ ok: true, conversationId: id || null, pending: true });
+      }
+    }, this.startTimeoutMs);
+    startTimer.unref();
+
+    // Poll session directory while starting a brand-new conversation to pick up session-<uuid> ASAP.
+    const discoverTimer = !knownId
+      ? setInterval(() => {
+          if (settled || this.closed) return;
+          this.scan();
+          for (const key of this.summaries.keys()) {
+            if (!existingIds.has(key)) {
+              register(key, resolveStart);
+              return;
+            }
+          }
+        }, 400)
+      : null;
+    discoverTimer?.unref();
+
+    if (knownId) {
+      register(knownId, resolveStart);
+    }
+
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const msg = JSON.parse(line);
+          const foundId =
+            msg.sessionId ||
+            msg.session_id ||
+            msg.data?.sessionId ||
+            msg.data?.session_id ||
+            (typeof msg.id === 'string' && SESSION_ID_RE.test(msg.id) ? msg.id : null) ||
+            (typeof msg.data?.id === 'string' && SESSION_ID_RE.test(msg.data.id) ? msg.data.id : null);
+          if (typeof foundId === 'string' && SESSION_ID_RE.test(foundId)) {
+            register('dsh:' + foundId, resolveStart);
+          }
+        } catch {
+          const match = /session-[a-zA-Z0-9_-]{8,80}/.exec(line);
+          if (match) register('dsh:' + match[0], resolveStart);
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      if (run.stderr.length < 2000) run.stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(startTimer);
+      clearInterval(discoverTimer);
+      if (id && this.activeRuns.get(id) === run) {
+        this.activeRuns.delete(id);
+        this.update(id, { runState: 'idle' });
+      }
+      if (!settled) {
+        settled = true;
+        rejectStart(new BridgeError(502, 'DEEPSEEK_LAUNCH_FAILED', redact(err.message)));
+      }
+    });
+
+    child.on('close', (code, signal) => {
+      clearTimeout(startTimer);
+      clearInterval(discoverTimer);
+      if (id && this.activeRuns.get(id) === run) {
+        this.activeRuns.delete(id);
+      }
+      this.scan();
+      if (!id && existingIds) {
+        for (const key of this.summaries.keys()) {
+          if (!existingIds.has(key)) {
+            id = key;
+            break;
+          }
+        }
+      }
+      if (id) {
+        this.update(id, { runState: 'idle' });
+      }
+      if (!settled) {
+        settled = true;
+        if (code === 0 || id) {
+          resolveStart({
+            ok: true,
+            conversationId: id || null,
+            conversation: id ? this.summaries.get(id) : undefined,
+          });
+        } else {
+          const detail = redact(run.stderr.trim() || `dsh exited with code ${code ?? signal}`);
+          rejectStart(new BridgeError(502, 'DEEPSEEK_EXIT_ERROR', detail.slice(0, 400)));
+        }
+      } else if (code !== 0 && !run.cancelled && id) {
+        const detail = redact(run.stderr.trim() || `dsh exited with code ${code ?? signal}`).slice(0, 400);
+        this.emit('task.stopped', {
+          conversationId: id,
+          title: this.summaries.get(id)?.title || id,
+          terminationReason: 'error',
+          error: detail,
+          summary: detail,
+        });
+      }
+    });
+
+    child.stdin.on('error', () => {});
+    child.stdin.end(prompt);
+    return promise;
+  }
+}

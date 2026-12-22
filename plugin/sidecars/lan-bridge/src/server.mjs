@@ -184,12 +184,18 @@ export class Bridge {
       tlsFingerprint: this.tls?.fingerprint ?? null,
     };
   }
-  snapshot() {
+  supportsDeepSeek(req, isLocalAdmin = false) {
+    if (isLocalAdmin) return true;
+    const raw = String(req?.headers?.['x-client-capabilities'] || '').toLowerCase();
+    return raw.split(',').map((s) => s.trim()).includes('deepseek');
+  }
+  snapshot({ includeDeepSeek = true } = {}) {
+    const convs = this.conversations.list(80);
     return {
       mode: this.approvals.mode,
       hostName: this.hostName,
       pendingApprovals: this.approvals.list(),
-      conversations: this.conversations.list(80),
+      conversations: includeDeepSeek ? convs : convs.filter((c) => c.provider !== 'deepseek'),
       pendingQuestions: this.questions.list(),
       connectedDevices: this.auth.list(this.online()).filter((d) => d.online),
     };
@@ -204,8 +210,14 @@ export class Bridge {
       const { id, status, decision, resolvedBy, resolvedAt } = payload;
       wire = { id, status, decision, resolvedBy, resolvedAt };
     }
+    const isDeepSeekEvent =
+      (type === 'conversation.updated' && payload?.provider === 'deepseek') ||
+      ((type === 'transcript.delta' || type === 'task.stopped' || type === 'conversation.deleted') &&
+        typeof payload?.conversationId === 'string' &&
+        payload.conversationId.startsWith('dsh:'));
     const message = this.envelope(type, wire);
     for (const peer of this.peers) {
+      if (isDeepSeekEvent && !peer.supportsDeepSeek) continue;
       if (type !== 'transcript.delta' || peer.subscriptions.has(payload.conversationId))
         peer.send(message);
     }
@@ -335,6 +347,7 @@ export class Bridge {
       if (pair) return json(res, 200, this.auth.pair(body));
       // A device can be revoked while its request body is arriving.
       const actor = auth();
+      actor.supportsDeepSeek = this.supportsDeepSeek(req, actor.isLocalAdmin);
       if (!local && route === 'GET media') {
         return await this.serveMedia(res, url.searchParams.get('path'), url.searchParams.get('variant'));
       }
@@ -364,6 +377,7 @@ export class Bridge {
       join(home, '.gemini', 'antigravity', 'brain'),
       join(home, '.gemini', 'antigravity-cli', 'brain'),
       join(home, '.codex'),
+      join(home, '.dsh'),
       join(home, 'Documents'),
       join(home, 'Desktop'),
       join(home, 'Projects'),
@@ -455,7 +469,7 @@ export class Bridge {
       throw invalid('Image must be between 1 byte and 8 MB');
     }
     const convId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
-    const validConv = /^[A-Za-z0-9_-]{8,80}$/.test(convId) && !convId.startsWith('codex:');
+    const validConv = /^[A-Za-z0-9_-]{8,80}$/.test(convId) && !convId.startsWith('codex:') && !convId.startsWith('dsh:');
     const brainRoot = join(homedir(), '.gemini', 'antigravity', 'brain');
     const dir = validConv
       ? join(brainRoot, convId, '.user_uploaded')
@@ -476,6 +490,7 @@ export class Bridge {
             ...this.health(),
             ...this.snapshot(),
             codexAvailable: this.conversations.codexAvailable,
+            deepseekAvailable: this.conversations.deepseekAvailable,
             port: this.lanPort,
             remoteProxyPort: this.remoteProxyPort,
             webUiPort: this.webUiPort ?? this.lanPort,
@@ -568,6 +583,7 @@ export class Bridge {
       case 'GET status':
         return {
           codexAvailable: this.conversations.codexAvailable,
+          deepseekAvailable: this.conversations.deepseekAvailable,
           mode: this.approvals.mode,
           hostName: this.hostName,
           bridgeId: this.auth.bridgeId,
@@ -582,9 +598,13 @@ export class Bridge {
         return { approvals: this.approvals.list(url.searchParams.get('status') ?? 'pending') };
       case 'GET rules':
         return this.approvals.rules;
-      case 'GET conversations':
+      case 'GET conversations': {
         await this.conversations.refresh();
-        return { conversations: this.conversations.list(limit(url, 80)) };
+        const list = this.conversations.list(limit(url, 80));
+        return {
+          conversations: actor.supportsDeepSeek ? list : list.filter((c) => c.provider !== 'deepseek'),
+        };
+      }
       case 'GET usage':
         return this.conversations.fetchUsage(url.searchParams.get('refresh') === '1');
       case 'GET models':
@@ -653,9 +673,10 @@ export class Bridge {
         () => this.peers.delete(peer)
       );
       peer.identity = actor;
+      peer.supportsDeepSeek = this.supportsDeepSeek(req, actor.isLocalAdmin);
       peer.subscriptions = new Set();
       this.peers.add(peer);
-      peer.send(this.envelope('snapshot', this.snapshot()));
+      peer.send(this.envelope('snapshot', this.snapshot({ includeDeepSeek: peer.supportsDeepSeek })));
       if (head.length) peer.receive(head);
     } catch (err) {
       const status = err instanceof BridgeError ? err.status : 500;

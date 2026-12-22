@@ -1,15 +1,15 @@
 # Antigravity Remote (`antigravity-lan-remote`)
 
-一款让你在 **iPhone** 上随时查看、控制并审批 Mac 上 **Antigravity** 与 **OpenAI Codex**（桌面端 & CLI）任务的远程客户端与桥接系统，支持 **局域网 HTTPS/WSS 证书指纹锁定直连** 与 **自建公网 VPS 加密反向隧道**。
+一款让你在 **iPhone** 上随时查看、控制并审批 Mac 上 **Antigravity**、**OpenAI Codex**（桌面端 & CLI）与 **DeepSeek Harness (`dsh`)** 任务的远程客户端与桥接系统，支持 **局域网 HTTPS/WSS 证书指纹锁定直连** 与 **自建公网 VPS 加密反向隧道**。
 
 > [!NOTE]
-> 本项目在原版局域网远程控制基础上深度增强，新增了 Codex 桌面端/CLI 双引擎支持、自建 VPS 公网加密通道、局域网 TLS 自动指纹锁定、图文收发与全屏缩放、双引擎额度监控与会话内查询、高危审批安全放行、会话归档/删除、草稿持久化与 Bark 离线推送等完整体验。
+> 本项目在原版局域网远程控制基础上深度增强，新增了 Codex 桌面端/CLI 与 DeepSeek Harness (`dsh`) 三引擎支持、自建 VPS 公网加密通道、局域网 TLS 自动指纹锁定、图文收发与全屏缩放、双引擎额度监控与会话内查询、高危审批安全放行、会话归档/删除、草稿持久化与 Bark 离线推送等完整体验。
 
 ---
 
 ## 核心特性
 
-- **双引擎统一管理**：同时接管 Mac 上的 **Antigravity**（Desktop + CLI）与 **OpenAI Codex**（Desktop App + CLI），按项目文件夹分组展示、置顶与搜索，自动过滤内部中间协作会话。
+- **三引擎统一管理**：同时接管 Mac 上的 **Antigravity**（Desktop + CLI）、**OpenAI Codex**（Desktop App + CLI）与 **DeepSeek Harness (`dsh`)**（原生增量解析多帧 Zstd 会话日志，支持新建/追问/停止/归档/删除），按项目文件夹分组展示、置顶与搜索，自动过滤内部子会话。
 - **全链路加密通信**：
   - **局域网（LAN）**：支持 `AGY_REMOTE_TLS=1` 自动签发持久化 P-256 证书，iOS 端锁定 SHA-256 证书指纹（HTTPS/WSS），防公共 Wi-Fi 窃听与劫持；
   - **公网远程（可选）**：通过自有 VPS（Caddy 自动申请 HTTPS 证书 + 受限 SSH 反向隧道 + 隔离回环端口 `127.0.0.1:18766` + `X-Remote-Proxy-Secret` 校验）实现无域名、跨外网安全访问；通过 VPS HTTPS 认证后还可自动同步并锁定 Mac 的局域网证书指纹。
@@ -32,6 +32,7 @@ iPhone (Antigravity Remote iOS App)
                         └── SSH Ed25519 反向隧道 (无 Shell) ─────▶ Mac Remote Listener (127.0.0.1:18766)
                                                                         ├── Antigravity Relay Sidecar (agentapi)
                                                                         ├── Codex Daemon / CLI (unix:// & rollout)
+                                                                        ├── DeepSeek Harness (dsh headless & zstd sessions)
                                                                         └── Lifecycle Hooks / MCP / Bark Push
 ```
 

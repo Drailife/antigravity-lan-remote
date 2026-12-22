@@ -127,6 +127,13 @@ public struct ApprovalResolvedPayload: Codable, Sendable, Equatable {
 public enum AgentProvider: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case antigravity
     case codex
+    case deepseek
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = AgentProvider(rawValue: raw) ?? .antigravity
+    }
 }
 
 public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
@@ -340,6 +347,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
     public var pendingApprovalCount: Int
     public var activeConversationCount: Int
     public var codexAvailable: Bool?
+    public var deepseekAvailable: Bool?
 
     public init(
         mode: RemoteMode,
@@ -348,7 +356,8 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         onlineDeviceCount: Int,
         pendingApprovalCount: Int,
         activeConversationCount: Int,
-        codexAvailable: Bool? = nil
+        codexAvailable: Bool? = nil,
+        deepseekAvailable: Bool? = nil
     ) {
         self.mode = mode
         self.hostName = hostName
@@ -357,6 +366,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         self.pendingApprovalCount = pendingApprovalCount
         self.activeConversationCount = activeConversationCount
         self.codexAvailable = codexAvailable
+        self.deepseekAvailable = deepseekAvailable
     }
 }
 

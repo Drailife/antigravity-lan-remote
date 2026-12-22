@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
 import { Codex, unavailable, validateOptions } from './codex.mjs';
+import { DeepSeekHarness } from './deepseek.mjs';
 
 const agentExec = promisify(execFile);
 const roles = ['user', 'assistant', 'tool', 'system'];
@@ -255,11 +256,17 @@ export class Conversations {
       csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN,
       fetchImpl = fetch,
     } = options;
-    // Production monitors CODEX_HOME by default. An explicitly scoped brain
-    // must opt in with codexDir or codex: true to avoid reading host sessions.
+    this.archivedPath = options.dataDir ? join(options.dataDir, 'archived-conversations.json') : null;
+    const savedArchived = this.archivedPath ? readJson(this.archivedPath, []) : [];
+    this.archivedIds = new Set(Array.isArray(savedArchived) ? savedArchived.filter((s) => typeof s === 'string') : []);
+    // Production monitors CODEX_HOME and DSH_HOME by default. An explicitly scoped brain
+    // must opt in with codexDir/codex: true or dshDir/deepseek: true to avoid reading host sessions.
     if (options.codex !== false &&
         (options.brainDir === undefined || options.codexDir != null || options.codex === true))
       this.codex = new Codex({ ...options, emit });
+    if (options.deepseek !== false &&
+        (options.brainDir === undefined || options.dshDir != null || options.deepseek === true))
+      this.deepseek = new DeepSeekHarness({ ...options, emit, archivedIds: this.archivedIds });
     Object.assign(this, { brainDir, emit, exec, lsAddress, csrfToken, fetchImpl });
     this.summaries = new Map();
     this.tails = new Map();
@@ -276,9 +283,6 @@ export class Conversations {
     this.relayTokenPath =
       options.relayTokenPath ??
       join(homedir(), '.gemini/antigravity/sidecar_data/lan-bridge-agent/relay-token');
-    this.archivedPath = options.dataDir ? join(options.dataDir, 'archived-conversations.json') : null;
-    const savedArchived = this.archivedPath ? readJson(this.archivedPath, []) : [];
-    this.archivedIds = new Set(Array.isArray(savedArchived) ? savedArchived.filter((s) => typeof s === 'string') : []);
     this.usageCache = null;
     this.modelsCache = null;
   }
@@ -308,8 +312,11 @@ export class Conversations {
   get codexAvailable() {
     return Boolean(this.codex?.bin);
   }
+  get deepseekAvailable() {
+    return Boolean(this.deepseek?.bin);
+  }
   update(id, patch) {
-    if (!id || id.startsWith('codex:') || this.archivedIds?.has(id)) return;
+    if (!id || id.startsWith('codex:') || id.startsWith('dsh:') || this.archivedIds?.has(id)) return;
     const prev = this.summaries.get(id);
     const next = {
       id,
@@ -358,16 +365,30 @@ export class Conversations {
     this.update(id, { pendingApprovalCount: count });
   }
   list(limit = 20) {
-    return [...this.summaries.values(), ...(this.codex?.summaries.values() ?? [])]
+    return [
+      ...this.summaries.values(),
+      ...(this.codex?.summaries.values() ?? []),
+      ...(this.deepseek?.summaries.values() ?? []),
+    ]
       .filter((c) => !this.archivedIds.has(c.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
   }
   transcript(id, after, limit = 50) {
     const codex = id.startsWith('codex:');
-    if (!(codex ? this.codex?.summaries : this.summaries)?.has(id))
+    const dsh = id.startsWith('dsh:');
+    const sourceSummaries = codex
+      ? this.codex?.summaries
+      : dsh
+        ? this.deepseek?.summaries
+        : this.summaries;
+    if (!sourceSummaries?.has(id))
       throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
-    const items = (codex ? this.codex.transcripts.get(id) : this.tails.get(id)?.items) ?? [];
+    const items = (codex
+      ? this.codex.transcripts.get(id)
+      : dsh
+        ? this.deepseek.transcripts.get(id)
+        : this.tails.get(id)?.items) ?? [];
     const start = after
       ? items.findIndex((i) => i.id === after) + 1
       : Math.max(0, items.length - limit);
@@ -376,6 +397,7 @@ export class Conversations {
   start() {
     this.scan();
     this.codex?.start();
+    this.deepseek?.start();
     const changed = () => {
       if (this.debounce) return;
       this.debounce = setTimeout(() => {
@@ -400,6 +422,7 @@ export class Conversations {
   }
   close() {
     this.codex?.close();
+    this.deepseek?.close();
     for (const child of this.agyChildren) child.kill('SIGTERM');
     clearInterval(this.poll);
     clearTimeout(this.debounce);
@@ -408,6 +431,7 @@ export class Conversations {
   }
   scan() {
     this.codex?.scan();
+    this.deepseek?.scan();
     this.scanBrain();
   }
   scanBrain() {
@@ -783,7 +807,11 @@ export class Conversations {
         conversationCount: (prev?.conversationCount ?? 0) + countDelta,
       });
     };
-    for (const s of [...this.summaries.values(), ...(this.codex?.summaries.values() ?? [])]) {
+    for (const s of [
+      ...this.summaries.values(),
+      ...(this.codex?.summaries.values() ?? []),
+      ...(this.deepseek?.summaries.values() ?? []),
+    ]) {
       if (s.projectPath) record(s.projectPath, s.updatedAt, 1);
     }
     for (const root of [join(homedir(), 'Documents', 'Gemini'), join(homedir(), 'Projects'), join(homedir(), 'Code')]) {
@@ -829,6 +857,10 @@ export class Conversations {
     if (id.startsWith('codex:')) {
       if (!this.codex) throw unavailable();
       return this.codex.sendMessage(id, finalText, model);
+    }
+    if (id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      return this.deepseek.sendMessage(id, finalText);
     }
     if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
       if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
@@ -879,6 +911,10 @@ export class Conversations {
     return { ok: true, conversationId: id };
   }
   cancelConversation(id) {
+    if (typeof id === 'string' && id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started DeepSeek tasks can be cancelled');
+      return this.deepseek.cancel(id);
+    }
     if (!this.codex) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started Codex tasks can be cancelled');
     return this.codex.cancel(id);
   }
@@ -887,6 +923,10 @@ export class Conversations {
     if (id.startsWith('codex:')) {
       if (!this.codex) throw unavailable();
       return this.codex.deleteConversation(id);
+    }
+    if (id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      return this.deepseek.deleteConversation(id);
     }
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
     const summary = this.summaries.get(id);
@@ -933,6 +973,13 @@ export class Conversations {
       this.persistArchived();
       return result;
     }
+    if (id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      const result = this.deepseek.archiveConversation(id);
+      this.archivedIds.add(id);
+      this.persistArchived();
+      return result;
+    }
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
     const summary = this.summaries.get(id);
     if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
@@ -956,7 +1003,7 @@ export class Conversations {
   async createConversation(prompt, title, options = {}) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw invalid('Expected a prompt');
     const { provider = 'antigravity' } = options;
-    if (!['antigravity', 'codex'].includes(provider)) throw invalid('Invalid provider');
+    if (!['antigravity', 'codex', 'deepseek'].includes(provider)) throw invalid('Invalid provider');
     validateOptions(options);
     const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : undefined;
     const target = typeof options.target === 'string' ? options.target : undefined;
@@ -965,6 +1012,11 @@ export class Conversations {
       if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
       if (!this.codex) throw unavailable();
       return this.codex.createConversation(prompt, title, options);
+    }
+    if (provider === 'deepseek') {
+      if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      return this.deepseek.createConversation(prompt, title, options);
     }
     if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
       if (target === 'desktop') {

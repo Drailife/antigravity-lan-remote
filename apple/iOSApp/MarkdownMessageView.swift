@@ -993,7 +993,7 @@ private func quotaWindowShortLabel(_ window: String) -> String {
 }
 
 private func matchingQuotaGroups(for provider: AgentProvider, modelText: String, usage: QuotaUsage?) -> [QuotaGroup] {
-    guard let groups = usage?.groups, !groups.isEmpty else { return [] }
+    guard provider != .deepseek, let groups = usage?.groups, !groups.isEmpty else { return [] }
     let lower = modelText.lowercased()
     if provider == .codex {
         return groups.filter { $0.name.lowercased().contains("codex") }
@@ -1098,28 +1098,30 @@ struct CompactQuotaBar: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if providerFilter != "codex" {
-                agyRow
+        if providerFilter != "deepseek" {
+            VStack(spacing: 0) {
+                if providerFilter != "codex" {
+                    agyRow
+                }
+                if providerFilter == "all" {
+                    Divider()
+                        .padding(.leading, 32)
+                }
+                if providerFilter != "antigravity" {
+                    codexRow
+                }
             }
-            if providerFilter == "all" {
-                Divider()
-                    .padding(.leading, 32)
-            }
-            if providerFilter != "antigravity" {
-                codexRow
-            }
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(
+                        (providerFilter == "codex" ? hasCodexLow : (providerFilter == "antigravity" ? hasAgyLow : (hasAgyLow || hasCodexLow)))
+                            ? Color.orange.opacity(0.35)
+                            : Color.primary.opacity(0.06),
+                        lineWidth: 0.75
+                    )
+            )
         }
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(
-                    (providerFilter == "codex" ? hasCodexLow : (providerFilter == "antigravity" ? hasAgyLow : (hasAgyLow || hasCodexLow)))
-                        ? Color.orange.opacity(0.35)
-                        : Color.primary.opacity(0.06),
-                    lineWidth: 0.75
-                )
-        )
     }
 
     private var agyRow: some View {
