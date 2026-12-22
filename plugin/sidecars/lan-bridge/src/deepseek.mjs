@@ -621,6 +621,9 @@ export class DeepSeekHarness {
 
     const formatDshError = (rawErr) => {
       const clean = redact(String(rawErr || '').trim()).slice(0, 400);
+      if (/agent preset|one-shot runner does not compose/i.test(clean)) {
+        return `该会话是在 Mac 桌面端 DeepSeek Harness（standard 预设）创建的，官方 dsh headless 命令行暂不支持跨预设续聊。你可以在手机上查看它的完整记录，或新建一个 DeepSeek 会话即可自由多轮追问。`;
+      }
       if (/session\.lock|lock|already held|busy|in use/i.test(clean)) {
         return `该 DeepSeek 会话正被 Mac 桌面端占用锁定（${clean.slice(0, 120)}）。请在桌面端切换到其他会话后重试，或在手机端新建会话。`;
       }
