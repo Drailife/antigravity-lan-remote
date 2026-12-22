@@ -380,6 +380,7 @@ export class Bridge {
       join(home, '.dsh'),
       join(home, 'Documents'),
       join(home, 'Desktop'),
+      join(home, 'Downloads'),
       join(home, 'Projects'),
       join(home, 'Code'),
       '/tmp',
