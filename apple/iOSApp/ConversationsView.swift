@@ -1749,19 +1749,13 @@ struct ConversationDetailView: View {
                         HStack(spacing: 6) {
                             ConversationShortcut(title: "截取本屏", icon: "iphone") {
                                 guard let image = PendingDraftImage.captureAppWindow() else {
-                                    actionError = "无法截取当前画面，请使用系统截屏后点「插入截图」"
+                                    actionError = "无法截取当前画面，请用系统截屏，再从输入框左侧的图片菜单选择「插入手机截图」"
                                     return
                                 }
                                 actionError = nil
                                 draftStore.appendImages([image], hostId: hostId, conversationId: conversation.id, maxCount: 4)
                             }
                             .accessibilityHint("截取当前手机应用画面并加入草稿")
-                            .disabled(isSending)
-
-                            ConversationShortcut(title: "插入截图", icon: "photo.badge.plus") {
-                                screenshotsOnly = true
-                                showPhotoPicker = true
-                            }
                             .disabled(isSending)
 
                             ConversationShortcut(title: "Mac 截屏", icon: "desktopcomputer") {
