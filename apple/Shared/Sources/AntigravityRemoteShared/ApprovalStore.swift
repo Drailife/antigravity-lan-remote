@@ -296,6 +296,29 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         _ = await perform(bridge, { try await bridge.fetchRules() }) { rules = $0 }
         _ = await perform(bridge, { try await bridge.fetchDevices() }) { devices = unique($0) }
         await refreshNotificationSettings(bridge)
+        await syncLanTlsPinIfTrusted(bridge)
+    }
+
+    /// Securely upgrades an existing HTTP LAN profile to pinned HTTPS/WSS when verified
+    /// over a CA-trusted remote HTTPS channel with matching bridgeId and Bearer token.
+    private func syncLanTlsPinIfTrusted(_ bridge: LanBridgeClient) async {
+        guard client === bridge,
+              let current = activeProfile,
+              await bridge.isUsingRemoteTLS()
+        else { return }
+        guard let health = try? await bridge.fetchAuthenticatedHealth(),
+              client === bridge,
+              health.bridgeId == current.id,
+              health.tlsEnabled == true,
+              let rawPin = health.tlsFingerprint?.lowercased(),
+              CertificatePinningValidator.validFingerprint(rawPin)
+        else { return }
+        if !current.useTLS || current.tlsFingerprint?.lowercased() != rawPin {
+            var upgraded = current
+            upgraded.useTLS = true
+            upgraded.tlsFingerprint = rawPin
+            updateProfile(upgraded)
+        }
     }
 
     public func refreshAll() async {

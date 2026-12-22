@@ -36,9 +36,20 @@ struct SettingsView: View {
                                                     .foregroundStyle(.green)
                                             }
                                         }
-                                        Text("LAN: \(profile.lanHost):\(profile.port)")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
+                                        HStack(spacing: 5) {
+                                            Text("LAN: \(profile.useTLS ? "https" : "http")://\(profile.lanHost):\(profile.port)")
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                            if profile.useTLS && profile.tlsFingerprint != nil {
+                                                Label("TLS 锁定", systemImage: "lock.shield.fill")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.green)
+                                            } else if !profile.useTLS {
+                                                Text("明文")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.orange)
+                                            }
+                                        }
                                         if let remote = profile.remoteEndpoint, !remote.host.isEmpty {
                                             Text("VPS: https://\(remote.host):\(remote.port) · \(preferenceLabel(profile.effectiveConnectionPreference))")
                                                 .font(.caption2.monospaced())
@@ -214,6 +225,28 @@ struct HostNetworkSettingsSheet: View {
                     Text("远程公网服务器（HTTPS / WSS）")
                 } footer: {
                     Text("远程通道强制使用 HTTPS/WSS，并在 Mac 端运行于隔离远程端口，仅允许已配对设备凭证访问。留空公网地址可关闭远程通道。")
+                }
+
+                Section {
+                    HStack {
+                        Label(
+                            profile.useTLS ? "已启用 HTTPS（证书指纹已锁定）" : "未启用（明文 HTTP）",
+                            systemImage: profile.useTLS ? "lock.shield.fill" : "exclamationmark.shield"
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(profile.useTLS ? .green : .orange)
+                    }
+                    if let pin = profile.tlsFingerprint, pin.count >= 16 {
+                        Text("SHA-256: \(pin.prefix(12))…\(pin.suffix(8))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("局域网传输安全（LAN TLS）")
+                } footer: {
+                    Text(profile.useTLS
+                         ? "局域网通信已强制使用 HTTPS/WSS 并校验 Mac 专属证书指纹，公共 Wi-Fi 无法劫持或窃取凭证。"
+                         : "连接远程 HTTPS 后会自动同步 Mac 的局域网证书指纹并升级加密。")
                 }
 
                 Section {

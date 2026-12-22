@@ -58,6 +58,7 @@ public actor LanBridgeClient {
     public func orderedEndpoints() -> [BridgeEndpoint] { endpoints }
     public func activeEndpointHost() -> String { endpoint.host }
     public func activeEndpoint() -> BridgeEndpoint { endpoint }
+    public func isUsingRemoteTLS() -> Bool { endpoint.isRemote && endpoint.useTLS }
 
     func httpTransport(for endpoint: BridgeEndpoint) -> any HTTPTransport {
         if let injectedHTTP { return injectedHTTP }
@@ -192,6 +193,7 @@ public actor LanBridgeClient {
     private struct WorkspacesResponse: Decodable { let workspaces: [WorkspaceFolder] }
 
     public func fetchStatus() async throws -> BridgeStatus { try await get(["status"]) }
+    public func fetchAuthenticatedHealth() async throws -> BridgeHealth { try await get(["health"]) }
 
     public func setMode(_ mode: RemoteMode, deferPending: Bool = true) async throws -> RemoteMode {
         let body: [String: JSONValue] = ["mode": .string(mode.rawValue), "deferPending": .bool(deferPending)]

@@ -19,7 +19,7 @@ public struct CertificatePinningValidator: Sendable {
         SHA256.hash(data: derData).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func validFingerprint(_ pin: String) -> Bool {
+    public static func validFingerprint(_ pin: String) -> Bool {
         pin.utf8.count == 64 && pin.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
