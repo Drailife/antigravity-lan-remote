@@ -3,7 +3,7 @@
 一款让你在 **iPhone** 上随时查看、控制并审批 Mac 上 **Antigravity** 与 **OpenAI Codex**（桌面端 & CLI）任务的远程客户端与桥接系统，支持 **局域网 HTTPS/WSS 证书指纹锁定直连** 与 **自建公网 VPS 加密反向隧道**。
 
 > [!NOTE]
-> 本仓库基于上游项目 [`Drailife/antigravity-lan-remote`](https://github.com/Drailife/antigravity-lan-remote) 深度增强，新增了 Codex 桌面端/CLI 双引擎支持、自建 VPS 公网加密通道、局域网 TLS 自动指纹锁定、图文收发与全屏缩放、双引擎额度监控与会话内查询、高危审批安全放行、会话归档/删除、草稿持久化与 Bark 离线推送等完整体验。
+> 本项目在原版局域网远程控制基础上深度增强，新增了 Codex 桌面端/CLI 双引擎支持、自建 VPS 公网加密通道、局域网 TLS 自动指纹锁定、图文收发与全屏缩放、双引擎额度监控与会话内查询、高危审批安全放行、会话归档/删除、草稿持久化与 Bark 离线推送等完整体验。
 
 ---
 
