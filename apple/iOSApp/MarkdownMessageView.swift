@@ -4,27 +4,6 @@ import AntigravityRemoteShared
 
 // MARK: - Lightweight Cached Markdown Renderer
 
-private enum MarkdownBlock: Equatable, Identifiable {
-    case heading(id: Int, level: Int, text: String)
-    case paragraph(id: Int, text: String)
-    case code(id: Int, language: String?, content: String)
-    case listItem(id: Int, marker: String, text: String)
-    case quote(id: Int, text: String)
-    case divider(id: Int)
-
-    var id: Int {
-        switch self {
-        case let .heading(id, _, _),
-             let .paragraph(id, _),
-             let .code(id, _, _),
-             let .listItem(id, _, _),
-             let .quote(id, _),
-             let .divider(id):
-            return id
-        }
-    }
-}
-
 @MainActor
 private final class MarkdownParseCache {
     static let shared = MarkdownParseCache()
@@ -61,7 +40,7 @@ private final class MarkdownParseCache {
     func blocks(for text: String) -> [MarkdownBlock] {
         let key = text.hashValue
         if let hit = blocksCache[key] { return hit }
-        let parsed = Self.parseBlocks(text)
+        let parsed = MarkdownBlock.parse(text)
         if blocksCache.count > 200 { blocksCache.removeAll(keepingCapacity: true) }
         blocksCache[key] = parsed
         return parsed
@@ -77,143 +56,6 @@ private final class MarkdownParseCache {
         if inlineCache.count > 400 { inlineCache.removeAll(keepingCapacity: true) }
         inlineCache[key] = attr
         return attr
-    }
-
-    private static func parseBlocks(_ source: String) -> [MarkdownBlock] {
-        // Strip local Markdown image links and mobile upload hints already rendered natively
-        let cleaned = source
-            .replacingOccurrences(
-                of: #"!\[[^\]]*\]\((?:file://)?/[^)\s]+\.(?:png|jpe?g|webp|gif|heic)\)"#,
-                with: "",
-                options: [.regularExpression, .caseInsensitive]
-            )
-            .replacingOccurrences(
-                of: #"\[用户从手机上传了\s*\d+\s*张图片[^\]]*\]"#,
-                with: "",
-                options: [.regularExpression]
-            )
-        let lines = cleaned.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var result: [MarkdownBlock] = []
-        var nextId = 0
-        var i = 0
-        var paragraphBuffer: [String] = []
-
-        func flushParagraph() {
-            guard !paragraphBuffer.isEmpty else { return }
-            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty {
-                result.append(.paragraph(id: nextId, text: joined))
-                nextId += 1
-            }
-            paragraphBuffer.removeAll(keepingCapacity: true)
-        }
-
-        while i < lines.count {
-            let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            // Fenced code block
-            if trimmed.hasPrefix("```") {
-                flushParagraph()
-                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                var codeLines: [String] = []
-                i += 1
-                while i < lines.count {
-                    if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                        i += 1
-                        break
-                    }
-                    codeLines.append(lines[i])
-                    i += 1
-                }
-                result.append(.code(id: nextId, language: lang.isEmpty ? nil : lang, content: codeLines.joined(separator: "\n")))
-                nextId += 1
-                continue
-            }
-
-            // Blank line ends paragraph
-            if trimmed.isEmpty {
-                flushParagraph()
-                i += 1
-                continue
-            }
-
-            // Horizontal rule
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                flushParagraph()
-                result.append(.divider(id: nextId))
-                nextId += 1
-                i += 1
-                continue
-            }
-
-            // Heading (# .. ####)
-            if trimmed.hasPrefix("#") {
-                let hashes = trimmed.prefix { $0 == "#" }
-                let level = hashes.count
-                if level >= 1 && level <= 4 {
-                    let rest = trimmed.dropFirst(level)
-                    if rest.first == " " {
-                        flushParagraph()
-                        result.append(.heading(id: nextId, level: level, text: String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)))
-                        nextId += 1
-                        i += 1
-                        continue
-                    }
-                }
-            }
-
-            // Blockquote
-            if trimmed.hasPrefix("> ") || trimmed == ">" {
-                flushParagraph()
-                var quoteLines: [String] = []
-                while i < lines.count {
-                    let qt = lines[i].trimmingCharacters(in: .whitespaces)
-                    if qt.hasPrefix("> ") {
-                        quoteLines.append(String(qt.dropFirst(2)))
-                        i += 1
-                    } else if qt == ">" {
-                        quoteLines.append("")
-                        i += 1
-                    } else {
-                        break
-                    }
-                }
-                result.append(.quote(id: nextId, text: quoteLines.joined(separator: "\n")))
-                nextId += 1
-                continue
-            }
-
-            // Unordered list item
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                flushParagraph()
-                result.append(.listItem(id: nextId, marker: "•", text: String(trimmed.dropFirst(2))))
-                nextId += 1
-                i += 1
-                continue
-            }
-
-            // Ordered list item (e.g. "1. foo")
-            if let dotIdx = trimmed.firstIndex(of: "."),
-               dotIdx > trimmed.startIndex,
-               trimmed[trimmed.startIndex..<dotIdx].allSatisfy(\.isNumber) {
-                let afterDot = trimmed.index(after: dotIdx)
-                if afterDot < trimmed.endIndex && trimmed[afterDot] == " " {
-                    flushParagraph()
-                    let num = String(trimmed[trimmed.startIndex...dotIdx])
-                    let body = String(trimmed[trimmed.index(after: afterDot)...])
-                    result.append(.listItem(id: nextId, marker: num, text: body))
-                    nextId += 1
-                    i += 1
-                    continue
-                }
-            }
-
-            paragraphBuffer.append(line)
-            i += 1
-        }
-        flushParagraph()
-        return result
     }
 }
 
@@ -281,6 +123,9 @@ struct MarkdownMessageView: View, @MainActor Equatable {
                 case let .code(_, language, content):
                     CodeBlockCard(language: language, content: content)
 
+                case let .table(_, table):
+                    MarkdownTableView(table: table, isUser: isUser)
+
                 case .divider:
                     Divider()
                         .overlay(isUser ? Color.white.opacity(0.25) : Color.secondary.opacity(0.25))
@@ -295,6 +140,128 @@ struct MarkdownMessageView: View, @MainActor Equatable {
         case 1: .system(size: 15.5)
         case 2: .system(size: 14.5)
         default: .system(size: 13.5)
+        }
+    }
+}
+
+private struct MarkdownTableView: View {
+    let table: MarkdownTable
+    let isUser: Bool
+    @ScaledMetric(relativeTo: .footnote) private var fontSize: CGFloat = 13
+    @State private var page = 0
+    @State private var viewport: CGFloat = 0
+    private let pageSize = 20
+
+    private var ink: Color { isUser ? .white : .primary }
+    private var rule: Color { ink.opacity(isUser ? 0.25 : 0.13) }
+
+    // 只测量当前页，避免展开长消息时一次创建整张表的富文本视图。
+    private func widths(for rows: ArraySlice<[String]>) -> [CGFloat] {
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let limit = fontSize * (table.header.count <= 2 ? 15 : 12)
+        return table.header.indices.map { column in
+            func measure(_ value: String) -> CGFloat {
+                let sample = String(value.prefix(48)) as NSString
+                return ceil(sample.size(withAttributes: [.font: font]).width) + 22
+            }
+            var width = max(fontSize * 4, measure(table.header[column]))
+            for row in rows where width < limit && row.indices.contains(column) {
+                width = max(width, measure(row[column]))
+            }
+            return min(width, limit)
+        }
+    }
+
+    // 先让较长的文字多换行，保留数字列所需的宽度。
+    private func fittedWidths(_ natural: [CGFloat]) -> [CGFloat] {
+        guard viewport > 0 else { return natural }
+        let overflow = natural.reduce(0, +) - viewport
+        let flexible = natural.map { max(0, $0 - fontSize * 7) }
+        let capacity = flexible.reduce(0, +)
+        guard overflow > 0, overflow <= capacity else { return natural }
+        return natural.indices.map { natural[$0] - overflow * flexible[$0] / capacity }
+    }
+
+    var body: some View {
+        let last = max(0, table.rows.count - 1) / pageSize
+        let current = min(page, last)
+        let rows = table.rows.dropFirst(current * pageSize).prefix(pageSize)
+        let natural = widths(for: rows)
+        let widths = fittedWidths(natural)
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal) {
+                VStack(spacing: 0) {
+                    row(table.header, widths: widths, header: true)
+                        .background(isUser ? Color.white.opacity(0.18) : Color.indigo.opacity(0.1))
+                        .accessibilityAddTraits(.isHeader)
+                    ForEach(rows.indices, id: \.self) { index in
+                        Rectangle().fill(rule).frame(height: 0.5)
+                        row(rows[index], widths: widths, header: false)
+                            .background(ink.opacity(index.isMultiple(of: 2) ? 0 : 0.045))
+                    }
+                }
+                .fixedSize()
+                .overlay {
+                    GeometryReader { bounds in
+                        Path { path in
+                            var x: CGFloat = 0
+                            for width in widths.dropLast() {
+                                x += width
+                                path.move(to: CGPoint(x: x, y: 0))
+                                path.addLine(to: CGPoint(x: x, y: bounds.size.height))
+                            }
+                        }
+                        .stroke(rule, lineWidth: 0.5)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .frame(maxWidth: natural.reduce(0, +))
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewport = $0 }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(rule, lineWidth: 0.75).allowsHitTesting(false))
+
+            if viewport > 0 && widths.reduce(0, +) > viewport + 0.5 {
+                Label("左右滑动查看更多列", systemImage: "arrow.left.and.right")
+                    .font(.caption2)
+                    .foregroundStyle(ink.opacity(0.75))
+            }
+            if last > 0 {
+                HStack(spacing: 14) {
+                    Button { page = current - 1 } label: { Image(systemName: "chevron.left") }
+                        .disabled(current == 0)
+                        .accessibilityLabel("上一页")
+                    Text("\(current + 1) / \(last + 1) 页").monospacedDigit()
+                    Button { page = current + 1 } label: { Image(systemName: "chevron.right") }
+                        .disabled(current == last)
+                        .accessibilityLabel("下一页")
+                }
+                .font(.footnote)
+                .buttonStyle(.borderless)
+                .foregroundStyle(ink)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func row(_ cells: [String], widths: [CGFloat], header: Bool) -> some View {
+        HStack(spacing: 0) {
+            ForEach(widths.indices, id: \.self) { index in
+                let alignment = table.alignments[index]
+                let text = cells.indices.contains(index) ? cells[index] : ""
+                Text(MarkdownParseCache.shared.inline(for: text))
+                    .font(.system(size: fontSize, weight: header ? .semibold : .regular))
+                    .foregroundStyle(ink)
+                    .tint(isUser ? .white : .accentColor)
+                    .multilineTextAlignment(alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .frame(width: widths[index], alignment: alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
+            }
         }
     }
 }
