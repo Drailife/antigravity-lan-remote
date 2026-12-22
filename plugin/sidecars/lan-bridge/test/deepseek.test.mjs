@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { zstdCompressSync } from 'node:zlib';
-import { DeepSeekHarness, readSessionFrames } from '../src/deepseek.mjs';
+import { DeepSeekHarness, readSessionFrames, dshLaunchCommand } from '../src/deepseek.mjs';
 
 function makeTempDir() {
   return mkdtempSync(join(tmpdir(), 'agy-dsh-test-'));
@@ -163,4 +163,20 @@ exit 0
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Windows 桌面 CLI 保留带空格路径和特殊参数，不通过 shell', t => {
+  const root = makeTempDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const exe = join(root, 'DeepSeek Harness.exe');
+  writeFileSync(exe, '');
+  chmodSync(exe, 0o755);
+  const bin = join(root, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
+  const args = ['headless', '中文 & echo "hello" %PATH%'];
+  const command = dshLaunchCommand(bin, args, 'win32');
+  assert.equal(command.bin, exe);
+  assert.equal(command.shell, false);
+  assert.equal(command.env.ELECTRON_RUN_AS_NODE, '1');
+  assert.deepEqual(command.args.slice(2), args);
+  assert.equal(dshLaunchCommand('/usr/bin/dsh', args, 'darwin').bin, '/usr/bin/dsh');
 });

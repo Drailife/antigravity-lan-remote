@@ -78,6 +78,21 @@ export function findDshBin(options = {}) {
   return null;
 }
 
+// 官方桌面启动器使用 Electron 的 Node 模式，直接传参数以保留空格和特殊字符。
+export function dshLaunchCommand(bin, args, platform = process.platform) {
+  if (platform === 'win32' && basename(bin).toLowerCase() === 'dsh.cmd') {
+    const root = resolve(bin, '..', '..', '..', '..', '..');
+    const exe = join(root, 'DeepSeek Harness.exe');
+    if (executable(exe)) return {
+      bin: exe,
+      args: ['--expose-internals', join(root, 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'), ...args],
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+      shell: false,
+    };
+  }
+  return { bin, args, env: {}, shell: platform === 'win32' && /\.(cmd|bat)$/i.test(bin) };
+}
+
 function extractImages(text) {
   if (!text || !text.includes('](')) return [];
   const images = [];
@@ -631,8 +646,8 @@ export class DeepSeekHarness {
     };
     const env = { ...process.env, DSH_HOME: this.dir };
     const existingIds = knownId ? null : new Set(this.summaries.keys());
-    const needsShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.bin);
-    const child = spawn(this.bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], ...(needsShell ? { shell: true } : {}) });
+    const command = dshLaunchCommand(this.bin, args);
+    const child = spawn(command.bin, command.args, { cwd, env: { ...env, ...command.env }, stdio: ['pipe', 'pipe', 'pipe'], shell: command.shell });
     const run = { child, cancelled: false, stderr: '', jsonError: '' };
     let id = knownId;
     let settled = false;
@@ -641,10 +656,10 @@ export class DeepSeekHarness {
     const formatDshError = (rawErr) => {
       const clean = redact(String(rawErr || '').trim()).slice(0, 400);
       if (/agent preset|one-shot runner does not compose/i.test(clean)) {
-        return `该会话是在 Mac 桌面端 DeepSeek Harness（standard 预设）创建的，官方 dsh headless 命令行暂不支持跨预设续聊。你可以在手机上查看它的完整记录，或新建一个 DeepSeek 会话即可自由多轮追问。`;
+        return `该会话是在 电脑桌面端 DeepSeek Harness（standard 预设）创建的，官方 dsh headless 命令行暂不支持跨预设续聊。你可以在手机上查看它的完整记录，或新建一个 DeepSeek 会话即可自由多轮追问。`;
       }
       if (/session\.lock|lock|already held|busy|in use/i.test(clean)) {
-        return `该 DeepSeek 会话正被 Mac 桌面端占用锁定（${clean.slice(0, 120)}）。请在桌面端切换到其他会话后重试，或在手机端新建会话。`;
+        return `该 DeepSeek 会话正被 电脑桌面端占用锁定（${clean.slice(0, 120)}）。请在桌面端切换到其他会话后重试，或在手机端新建会话。`;
       }
       if (/EPERM|Operation not permitted/i.test(clean)) {
         return `macOS 目录权限受限（${clean.slice(0, 120)}），请尝试在非受保护目录新建会话或检查系统隐私权限。`;

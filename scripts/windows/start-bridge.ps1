@@ -27,6 +27,16 @@ if (-not $NoTLS) {
   $env:AGY_REMOTE_TLS = "1"
 }
 
+# 自定义盘符安装时，从已运行的桌面程序取得 CLI 路径；保留显式配置。
+if (-not $env:DSH_BIN) {
+  $DesktopPaths = @(Get-Process -Name "DeepSeek Harness" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -Unique)
+  foreach ($DesktopPath in $DesktopPaths) {
+    if (-not $DesktopPath) { continue }
+    $DshCandidate = Join-Path (Split-Path $DesktopPath) "resources\runtime\cli\bin\dsh.cmd"
+    if (Test-Path $DshCandidate) { $env:DSH_BIN = $DshCandidate; break }
+  }
+}
+
 Write-Host "[Antigravity Remote] Starting LAN bridge on Windows (Node $nodeVersion, TLS=$($env:AGY_REMOTE_TLS))..." -ForegroundColor Cyan
 Set-Location $BridgeDir
 & $NodeBin $Entry
