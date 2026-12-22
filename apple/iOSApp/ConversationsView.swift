@@ -141,7 +141,7 @@ private func formattedModelDisplayName(id: String, options: [ModelOption]) -> St
     return options.first(where: { $0.id == id })?.label ?? id
 }
 
-private struct FolderGroup: Identifiable {
+private struct FolderGroup: Identifiable, Equatable {
     let id: String
     let name: String
     let fullPath: String?
@@ -184,7 +184,7 @@ struct ConversationsView: View {
     @AppStorage("pinnedConversationIds") private var pinnedIdsRaw = ""
     @AppStorage("collapsedFolderIds") private var collapsedFoldersRaw = ""
     @State private var showNewConversationSheet = false
-    @State private var showQuotaSheet = false
+    @State private var quotaSheetTab: QuotaProviderTab?
     @State private var navigatedConversation: ConversationSummary?
     @State private var pendingDeleteConversation: ConversationSummary?
 
@@ -229,7 +229,9 @@ struct ConversationsView: View {
             buckets[key, default: []].append(conv)
         }
         return buckets.map { key, list in
-            let sorted = list.sorted { $0.updatedAt > $1.updatedAt }
+            let sorted = list.sorted {
+                $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id < $1.id
+            }
             let name = key == "__ungrouped__" ? "其他会话" : URL(fileURLWithPath: key).lastPathComponent
             return FolderGroup(
                 id: key,
@@ -241,66 +243,27 @@ struct ConversationsView: View {
                 pendingApprovalCount: sorted.reduce(0) { $0 + $1.pendingApprovalCount }
             )
         }
-        .sorted { $0.latestUpdatedAt > $1.latestUpdatedAt }
+        .sorted {
+            $0.latestUpdatedAt != $1.latestUpdatedAt ? $0.latestUpdatedAt > $1.latestUpdatedAt : $0.id < $1.id
+        }
     }
 
     var body: some View {
         NavigationStack {
             List {
-                // Pending Shortcut + Compact Quota + Provider Filter
+                // Pending Shortcut + Separated Compact Quota + Provider Filter
                 Section {
-                    VStack(spacing: 8) {
-                        if pendingActionCount > 0 {
-                            Button {
-                                selectedTab = 1
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "exclamationmark.shield.fill")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.orange)
-                                    Text("\(pendingActionCount) 项操作等待你的确认")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Text("去处理")
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(.orange)
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(.orange)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12)
-                                        .stroke(.orange.opacity(0.35), lineWidth: 0.75)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if store.activeProfile != nil {
-                            CompactQuotaBar(
-                                usage: store.quotaUsage,
-                                isLoading: store.isLoadingQuota,
-                                providerFilter: filter.rawValue,
-                                onTap: {
-                                    showQuotaSheet = true
-                                    if store.quotaUsage == nil {
-                                        Task { await store.refreshQuota() }
-                                    }
-                                }
-                            )
-                        }
-
-                        Picker("AI 过滤", selection: $filter) {
-                            ForEach(ProviderFilter.allCases) { option in
-                                Text(option.label).tag(option)
+                    ConversationsTopControls(
+                        store: store,
+                        filter: $filter,
+                        selectedTab: $selectedTab,
+                        onOpenQuota: { tab in
+                            quotaSheetTab = tab
+                            if store.quotaUsage == nil {
+                                Task { await store.refreshQuota() }
                             }
                         }
-                        .pickerStyle(.segmented)
-                    }
+                    )
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     .listRowBackground(Color.clear)
                 }
@@ -334,11 +297,10 @@ struct ConversationsView: View {
 
                     if groupByFolder {
                         ForEach(folderGroups) { group in
+                            let rows = collapsedFolders.contains(group.id) ? [] : group.conversations
                             Section {
-                                if !collapsedFolders.contains(group.id) {
-                                    ForEach(group.conversations) { conv in
-                                        conversationLinkRow(conv, showFolder: false, isPinned: false)
-                                    }
+                                ForEach(rows) { conv in
+                                    conversationLinkRow(conv, showFolder: false, isPinned: false)
                                 }
                             } header: {
                                 FolderSectionHeader(
@@ -347,6 +309,7 @@ struct ConversationsView: View {
                                 ) {
                                     toggleFolder(group.id)
                                 }
+                                .equatable()
                             }
                         }
                     } else {
@@ -359,6 +322,7 @@ struct ConversationsView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .animation(nil, value: store.conversations)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索会话、项目或消息")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $navigatedConversation) { conv in
@@ -411,10 +375,11 @@ struct ConversationsView: View {
                     navigatedConversation = created
                 }
             }
-            .sheet(isPresented: $showQuotaSheet) {
+            .sheet(item: $quotaSheetTab) { tab in
                 QuotaDetailSheet(
                     usage: store.quotaUsage,
                     isLoading: store.isLoadingQuota,
+                    initialTab: tab,
                     onRefresh: {
                         Task { await store.refreshQuota(force: true) }
                     }
@@ -454,6 +419,7 @@ struct ConversationsView: View {
                 showFolder: showFolder,
                 draftPreview: draftStore.draftPreview(hostId: store.activeProfile?.id, conversationId: conv.id)
             )
+            .equatable()
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
@@ -516,6 +482,67 @@ struct ConversationsView: View {
             var set = collapsedFolders
             if set.contains(id) { set.remove(id) } else { set.insert(id) }
             collapsedFoldersRaw = encodeIdSet(set)
+        }
+    }
+}
+
+private struct ConversationsTopControls: View {
+    @Bindable var store: ApprovalStore
+    @Binding var filter: ProviderFilter
+    @Binding var selectedTab: Int
+    let onOpenQuota: (QuotaProviderTab) -> Void
+
+    private var pendingActionCount: Int {
+        store.pendingApprovals.count + store.pendingQuestions.count
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if pendingActionCount > 0 {
+                Button {
+                    selectedTab = 1
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                        Text("\(pendingActionCount) 项操作等待你的确认")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("去处理")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.orange)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.orange)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(.orange.opacity(0.35), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            if store.activeProfile != nil {
+                CompactQuotaBar(
+                    usage: store.quotaUsage,
+                    isLoading: store.isLoadingQuota,
+                    providerFilter: filter.rawValue,
+                    onTap: onOpenQuota
+                )
+            }
+
+            Picker("AI 过滤", selection: $filter) {
+                ForEach(ProviderFilter.allCases) { option in
+                    Text(option.label).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
         }
     }
 }
@@ -827,7 +854,12 @@ private struct NewConversationSheet: View {
                     )) {
                         Text("默认模型").tag("")
                         ForEach(families) { family in
-                            Text(family.name).tag(family.name)
+                            let exhausted = isModelFamilyExhausted(
+                                familyName: family.name,
+                                provider: provider,
+                                usage: store.quotaUsage
+                            )
+                            Text(exhausted ? "\(family.name)（额度已用完）" : family.name).tag(family.name)
                         }
                     }
 
@@ -1021,10 +1053,14 @@ private struct FolderPickerSheet: View {
 
 // MARK: - Folder Header & Conversation Row
 
-private struct FolderSectionHeader: View {
+private struct FolderSectionHeader: View, @MainActor Equatable {
     let group: FolderGroup
     let isCollapsed: Bool
     let onToggle: () -> Void
+
+    static func == (lhs: FolderSectionHeader, rhs: FolderSectionHeader) -> Bool {
+        lhs.group == rhs.group && lhs.isCollapsed == rhs.isCollapsed
+    }
 
     var body: some View {
         Button(action: onToggle) {
@@ -1071,10 +1107,16 @@ private struct FolderSectionHeader: View {
     }
 }
 
-struct ConversationRowView: View {
+struct ConversationRowView: View, @MainActor Equatable {
     let conversation: ConversationSummary
     var showFolder: Bool = true
     var draftPreview: String? = nil
+
+    static func == (lhs: ConversationRowView, rhs: ConversationRowView) -> Bool {
+        lhs.conversation == rhs.conversation &&
+        lhs.showFolder == rhs.showFolder &&
+        lhs.draftPreview == rhs.draftPreview
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
@@ -1193,6 +1235,15 @@ struct ConversationDetailView: View {
     @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
     @State private var scrollToBottomTrigger = 0
+    @State private var showQuotaSheet = false
+
+    private var activeQuotaAlert: ActiveModelQuotaAlert? {
+        quotaAlertFor(
+            provider: conversation.effectiveProvider,
+            selectedModelId: selectedModel,
+            usage: store.quotaUsage
+        )
+    }
 
     private var hostId: String? {
         store.activeProfile?.id
@@ -1280,6 +1331,30 @@ struct ConversationDetailView: View {
 
             ConversationApprovalBanner(store: store, conversationId: conversation.id)
 
+            if let alert = activeQuotaAlert {
+                HStack(spacing: 8) {
+                    Image(systemName: alert.isExhausted ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(alert.isExhausted ? .red : .orange)
+                    let resetSuffix = alert.resetHint.map { "（\($0) 刷新）" } ?? ""
+                    Text(alert.isExhausted
+                         ? "\(alert.poolName) \(alert.windowLabel)额度已用完\(resetSuffix)，请切换其他模型"
+                         : "\(alert.poolName) \(alert.windowLabel)仅剩 \(alert.remainingPercent)%\(resetSuffix)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(alert.isExhausted ? .red : .orange)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("查看额度") {
+                        showQuotaSheet = true
+                    }
+                    .font(.caption2.bold())
+                    .foregroundStyle(alert.isExhausted ? .red : .orange)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background((alert.isExhausted ? Color.red : Color.orange).opacity(0.11))
+            }
+
             ConversationTranscriptListView(
                 store: store,
                 conversationId: conversation.id,
@@ -1337,12 +1412,17 @@ struct ConversationDetailView: View {
                             }
                         }
                         ForEach(modelFamilies) { family in
+                            let exhausted = isModelFamilyExhausted(
+                                familyName: family.name,
+                                provider: conversation.effectiveProvider,
+                                usage: store.quotaUsage
+                            )
                             Button {
                                 let picked = family.preferredOption(matchingEffort: activeModelSelection?.variant.effort)
                                 applyModelSelection(picked.id)
                             } label: {
                                 HStack {
-                                    Text(family.name)
+                                    Text(exhausted ? "\(family.name)（额度已用完）" : family.name)
                                     if activeModelSelection?.family.name == family.name {
                                         Image(systemName: "checkmark")
                                     }
@@ -1584,8 +1664,22 @@ struct ConversationDetailView: View {
                 }
             )
         }
+        .sheet(isPresented: $showQuotaSheet) {
+            QuotaDetailSheet(
+                usage: store.quotaUsage,
+                isLoading: store.isLoadingQuota,
+                initialTab: conversation.effectiveProvider == .codex ? .codex : .antigravity,
+                onRefresh: {
+                    Task { await store.refreshQuota(force: true) }
+                }
+            )
+            .presentationDetents([.medium, .large])
+        }
         .task(id: conversation.id) {
             selectedModel = ModelPreferenceStore.model(forConversation: conversation.id)
+            if store.quotaUsage == nil {
+                Task { await store.refreshQuota() }
+            }
             if store.availableModels.antigravity.isEmpty {
                 await store.refreshModelsAndWorkspaces()
             }

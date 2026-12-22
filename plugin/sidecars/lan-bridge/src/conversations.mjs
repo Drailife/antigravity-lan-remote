@@ -156,7 +156,6 @@ function itemsFrom(line, conversationId, offset, mtime) {
     return [];
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
-  if (raw.source === 'SYSTEM' || raw.type === 'SYSTEM_MESSAGE' || raw.type === 'GENERIC') return [];
   const eventId = 'evt_' + offset;
   const ts = new Date(raw.created_at ?? raw.timestamp ?? raw.createdAt ?? mtime);
   const base = {
@@ -166,6 +165,11 @@ function itemsFrom(line, conversationId, offset, mtime) {
     toolStatus: null,
     timestamp: Number.isFinite(ts.getTime()) ? ts.toISOString() : new Date(mtime).toISOString(),
   };
+  if (raw.type === 'ERROR_MESSAGE') {
+    const errText = redact(contentText(raw.content ?? raw.error ?? raw.message).replace(requestTags, '').trim());
+    return errText ? [{ ...base, role: 'system', kind: 'error', text: errText }] : [];
+  }
+  if (raw.source === 'SYSTEM' || raw.type === 'SYSTEM_MESSAGE' || raw.type === 'GENERIC') return [];
   if (raw.type === 'USER_INPUT' || raw.source === 'USER_EXPLICIT') {
     const text = redact(cleanUserText(contentText(raw.content)));
     const images = extractImages(raw, text);
@@ -190,7 +194,15 @@ function itemsFrom(line, conversationId, offset, mtime) {
     }
     const text = redact(contentText(raw.content).replace(requestTags, '').trim());
     const images = extractImages(raw, text);
-    if (text || images.length) {
+    if (raw.status === 'ERROR' && text) {
+      items.push({
+        ...base,
+        id: `${eventId}_err`,
+        role: 'system',
+        kind: 'error',
+        text,
+      });
+    } else if (text || images.length) {
       items.push({
         ...base,
         id: `${eventId}_msg`,
@@ -296,7 +308,7 @@ export class Conversations {
     return Boolean(this.codex?.bin);
   }
   update(id, patch) {
-    if (!id || id.startsWith('codex:')) return;
+    if (!id || id.startsWith('codex:') || this.archivedIds?.has(id)) return;
     const prev = this.summaries.get(id);
     const next = {
       id,

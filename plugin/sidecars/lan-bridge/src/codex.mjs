@@ -206,6 +206,23 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
         });
         break;
       }
+      case 'error': {
+        if (typeof p.message === 'string' && p.message.trim()) {
+          const date = new Date(string(row.timestamp) || mtime);
+          const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
+          tail.items.push({
+            id: 'cdx_err_' + offset,
+            conversationId: tail.id,
+            role: 'system',
+            kind: 'error',
+            text: redact(p.message.trim()).slice(0, 600),
+            toolName: null,
+            toolStatus: null,
+            timestamp,
+          });
+        }
+        break;
+      }
       case 'item_completed': {
         const date = new Date(string(row.timestamp) || mtime);
         const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();

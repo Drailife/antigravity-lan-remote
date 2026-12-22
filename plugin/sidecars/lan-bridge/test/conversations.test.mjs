@@ -409,3 +409,22 @@ test('ConversationService list and detail merge metadata with pending approval c
   );
   assert.ok(calls.every(([, opts]) => opts.headers['x-codeium-csrf-token'] === 'local'));
 });
+
+test('ERROR_MESSAGE and failed PLANNER_RESPONSE records are surfaced as error items', (t) => {
+  const { path, conversations } = setup(t);
+  writeFileSync(
+    path,
+    jsonl(
+      { source: 'SYSTEM', type: 'USER_INPUT', content: 'private system output' },
+      { source: 'SYSTEM', type: 'ERROR_MESSAGE', content: 'API error: stream reading error: unexpected EOF' },
+      { type: 'PLANNER_RESPONSE', status: 'ERROR', content: 'quota exhausted for model' }
+    )
+  );
+  conversations.scan();
+  const items = conversations.transcript('conv');
+  assert.equal(items.length, 2);
+  assert.equal(items[0].kind, 'error');
+  assert.match(items[0].text, /unexpected EOF/);
+  assert.equal(items[1].kind, 'error');
+  assert.match(items[1].text, /quota exhausted/);
+});

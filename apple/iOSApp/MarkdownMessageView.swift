@@ -30,6 +30,32 @@ private final class MarkdownParseCache {
     static let shared = MarkdownParseCache()
     private var blocksCache: [Int: [MarkdownBlock]] = [:]
     private var inlineCache: [Int: AttributedString] = [:]
+    private var previewCache: [Int: String] = [:]
+
+    func preview(for text: String) -> String {
+        let key = text.hashValue
+        if let hit = previewCache[key] { return hit }
+        let stripped = Self.computePreview(text)
+        if previewCache.count > 300 { previewCache.removeAll(keepingCapacity: true) }
+        previewCache[key] = stripped
+        return stripped
+    }
+
+    private static func computePreview(_ source: String) -> String {
+        let stripped = cleanMessageForCopy(source)
+            .replacingOccurrences(of: #"\r\n|\n"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return "" }
+        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        if let attr = try? AttributedString(markdown: stripped, options: opts) {
+            return String(attr.characters)
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return stripped
+            .replacingOccurrences(of: #"[`*_#]+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     func blocks(for text: String) -> [MarkdownBlock] {
         let key = text.hashValue
@@ -830,20 +856,9 @@ private struct ImageShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+@MainActor
 func stripMarkdownForPreview(_ source: String) -> String {
-    let stripped = cleanMessageForCopy(source)
-        .replacingOccurrences(of: #"\r\n|\n"#, with: " ", options: .regularExpression)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !stripped.isEmpty else { return "" }
-    let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    if let attr = try? AttributedString(markdown: stripped, options: opts) {
-        return String(attr.characters)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    return stripped
-        .replacingOccurrences(of: #"[`*_#]+"#, with: "", options: .regularExpression)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+    MarkdownParseCache.shared.preview(for: source)
 }
 
 func cleanMessageForCopy(_ source: String) -> String {
@@ -861,16 +876,130 @@ func cleanMessageForCopy(_ source: String) -> String {
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-// MARK: - Compact Single-Line Quota Bar & Detail Sheet
+// MARK: - Quota Helpers (Strictly Separated AGY vs Codex)
+
+enum QuotaProviderTab: String, CaseIterable, Identifiable {
+    case antigravity
+    case codex
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .antigravity: "Antigravity"
+        case .codex: "Codex"
+        }
+    }
+}
+
+struct ActiveModelQuotaAlert: Equatable {
+    let poolName: String
+    let remainingPercent: Int
+    let windowLabel: String
+    let resetHint: String?
+    var isExhausted: Bool { remainingPercent <= 0 }
+}
+
+func formatQuotaResetLocal(_ iso: String?) -> String? {
+    guard let iso, !iso.isEmpty else { return nil }
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    var date = parser.date(from: iso)
+    if date == nil {
+        parser.formatOptions = [.withInternetDateTime]
+        date = parser.date(from: iso)
+    }
+    guard let date else { return nil }
+    let fmt = DateFormatter()
+    if Calendar.current.isDateInToday(date) {
+        fmt.dateFormat = "HH:mm"
+        return "今天 \(fmt.string(from: date))"
+    }
+    fmt.dateFormat = "MM-dd HH:mm"
+    return fmt.string(from: date)
+}
+
+private func quotaWindowShortLabel(_ window: String) -> String {
+    switch window {
+    case "5h": "5h"
+    case "weekly": "周"
+    default: window
+    }
+}
+
+private func matchingQuotaGroups(for provider: AgentProvider, modelText: String, usage: QuotaUsage?) -> [QuotaGroup] {
+    guard let groups = usage?.groups, !groups.isEmpty else { return [] }
+    let lower = modelText.lowercased()
+    if provider == .codex {
+        return groups.filter { $0.name.lowercased().contains("codex") }
+    }
+    let agyGroups = groups.filter { !$0.name.lowercased().contains("codex") }
+    if lower.contains("claude") || lower.contains("gpt") {
+        return agyGroups.filter {
+            let n = $0.name.lowercased()
+            return n.contains("claude") || n.contains("gpt")
+        }
+    }
+    if lower.contains("gemini") || lower.contains("orchestrator") || lower == "pro" || lower == "flash" || lower == "flash_lite" {
+        return agyGroups.filter { $0.name.lowercased().contains("gemini") }
+    }
+    // Default (empty) Antigravity model routes to Gemini pool first.
+    let gemini = agyGroups.filter { $0.name.lowercased().contains("gemini") }
+    return gemini.isEmpty ? agyGroups : gemini
+}
+
+func isModelFamilyExhausted(familyName: String, provider: AgentProvider, usage: QuotaUsage?) -> Bool {
+    let groups = matchingQuotaGroups(for: provider, modelText: familyName, usage: usage)
+    return groups.flatMap(\.buckets).contains { $0.remainingPercent <= 0 }
+}
+
+func quotaAlertFor(provider: AgentProvider, selectedModelId: String, usage: QuotaUsage?) -> ActiveModelQuotaAlert? {
+    let groups = matchingQuotaGroups(for: provider, modelText: selectedModelId, usage: usage)
+    var worst: (groupName: String, bucket: QuotaBucket)?
+    for group in groups {
+        for bucket in group.buckets where bucket.remainingPercent <= 10 {
+            if let current = worst {
+                if bucket.remainingPercent < current.bucket.remainingPercent {
+                    worst = (group.name, bucket)
+                }
+            } else {
+                worst = (group.name, bucket)
+            }
+        }
+    }
+    guard let worst else { return nil }
+    let shortPool: String
+    let lower = worst.groupName.lowercased()
+    if lower.contains("codex") {
+        shortPool = "Codex"
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        shortPool = "Claude / GPT"
+    } else if lower.contains("gemini") {
+        shortPool = "Gemini"
+    } else {
+        shortPool = worst.groupName
+    }
+    return ActiveModelQuotaAlert(
+        poolName: shortPool,
+        remainingPercent: worst.bucket.remainingPercent,
+        windowLabel: quotaWindowShortLabel(worst.bucket.window),
+        resetHint: formatQuotaResetLocal(worst.bucket.resetTime)
+    )
+}
+
+// MARK: - Compact Quota Bar (Strictly Separated AGY vs Codex)
 
 struct CompactQuotaBar: View {
     let usage: QuotaUsage?
     let isLoading: Bool
     var providerFilter: String = "all"
-    let onTap: () -> Void
+    let onTap: (QuotaProviderTab) -> Void
+
+    private var agyGroups: [QuotaGroup] {
+        (usage?.groups ?? []).filter { !$0.name.lowercased().contains("codex") }
+    }
 
     private var geminiBuckets: (fiveH: QuotaBucket?, weekly: QuotaBucket?) {
-        guard let group = usage?.groups.first(where: { $0.name.lowercased().contains("gemini") }) else {
+        guard let group = agyGroups.first(where: { $0.name.lowercased().contains("gemini") }) else {
             return (nil, nil)
         }
         return (
@@ -879,82 +1008,87 @@ struct CompactQuotaBar: View {
         )
     }
 
+    private var claudeAlertBucket: QuotaBucket? {
+        guard let group = agyGroups.first(where: {
+            let n = $0.name.lowercased()
+            return n.contains("claude") || n.contains("gpt")
+        }) else { return nil }
+        return group.buckets.filter { $0.remainingPercent <= 20 }.min { $0.remainingPercent < $1.remainingPercent }
+    }
+
     private var codexBuckets: [QuotaBucket] {
-        guard let group = usage?.groups.first(where: { $0.name.lowercased().contains("codex") }) else {
+        guard let group = (usage?.groups ?? []).first(where: { $0.name.lowercased().contains("codex") }) else {
             return []
         }
         return group.buckets
     }
 
-    private var relevantBuckets: [QuotaBucket] {
-        switch providerFilter {
-        case "codex":
-            return codexBuckets
-        case "antigravity":
-            return [geminiBuckets.fiveH, geminiBuckets.weekly].compactMap { $0 }
-        default:
-            return [geminiBuckets.fiveH, geminiBuckets.weekly].compactMap { $0 } + codexBuckets
-        }
+    private var hasAgyLow: Bool {
+        agyGroups.flatMap(\.buckets).contains { $0.remainingPercent < 20 }
     }
 
-    private var lowestPercent: Int? {
-        relevantBuckets.map(\.remainingPercent).min()
-    }
-
-    private var isLow: Bool {
-        (lowestPercent ?? 100) < 20
-    }
-
-    private var barTitle: String {
-        switch providerFilter {
-        case "codex": "Codex 额度"
-        case "antigravity": "AGY 额度"
-        default: "额度"
-        }
-    }
-
-    private var barAccent: Color {
-        if isLow { return .orange }
-        return providerFilter == "codex" ? .mint : .indigo
+    private var hasCodexLow: Bool {
+        codexBuckets.contains { $0.remainingPercent < 20 }
     }
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 7) {
-                Image(systemName: isLow ? "exclamationmark.triangle.fill" : "gauge.with.dots.needle.67percent")
-                    .font(.caption.bold())
-                    .foregroundStyle(barAccent)
+        VStack(spacing: 0) {
+            if providerFilter != "codex" {
+                agyRow
+            }
+            if providerFilter == "all" {
+                Divider()
+                    .padding(.leading, 32)
+            }
+            if providerFilter != "antigravity" {
+                codexRow
+            }
+        }
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(
+                    (providerFilter == "codex" ? hasCodexLow : (providerFilter == "antigravity" ? hasAgyLow : (hasAgyLow || hasCodexLow)))
+                        ? Color.orange.opacity(0.35)
+                        : Color.primary.opacity(0.06),
+                    lineWidth: 0.75
+                )
+        )
+    }
 
-                Text(barTitle)
+    private var agyRow: some View {
+        Button {
+            onTap(.antigravity)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: hasAgyLow ? "exclamationmark.triangle.fill" : "sparkles")
+                    .font(.caption.bold())
+                    .foregroundStyle(hasAgyLow ? .orange : .indigo)
+                    .frame(width: 14)
+
+                Text("AGY")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
 
                 if isLoading && usage == nil {
-                    ProgressView()
-                        .controlSize(.mini)
+                    ProgressView().controlSize(.mini)
                     Text("同步中…")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                } else if relevantBuckets.isEmpty {
+                } else if geminiBuckets.fiveH == nil && geminiBuckets.weekly == nil && claudeAlertBucket == nil {
                     Text(usage?.error != nil ? "暂不可用" : "点击查看")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else {
-                    HStack(spacing: 5) {
-                        if providerFilter != "codex" {
-                            if let fiveH = geminiBuckets.fiveH {
-                                quotaChip(label: providerFilter == "all" ? "AGY 5h" : "5h", percent: fiveH.remainingPercent)
-                            }
-                            if let weekly = geminiBuckets.weekly {
-                                quotaChip(label: "周", percent: weekly.remainingPercent)
-                            }
+                    HStack(spacing: 4) {
+                        if let fiveH = geminiBuckets.fiveH {
+                            quotaChip(label: "5h", percent: fiveH.remainingPercent)
                         }
-                        if providerFilter != "antigravity" {
-                            ForEach(codexBuckets.prefix(2)) { bucket in
-                                let win = bucket.window == "weekly" ? "周" : bucket.window
-                                let prefix = providerFilter == "all" ? "CDX \(win)" : win
-                                quotaChip(label: prefix, percent: bucket.remainingPercent)
-                            }
+                        if let weekly = geminiBuckets.weekly {
+                            quotaChip(label: "周", percent: weekly.remainingPercent)
+                        }
+                        if let claudeLow = claudeAlertBucket {
+                            quotaChip(label: "Claude", percent: claudeLow.remainingPercent)
                         }
                     }
                 }
@@ -966,25 +1100,62 @@ struct CompactQuotaBar: View {
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .background(
-                (isLow ? Color.orange.opacity(0.1) : Color(.secondarySystemGroupedBackground)),
-                in: RoundedRectangle(cornerRadius: 12)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke((isLow ? Color.orange.opacity(0.35) : Color.primary.opacity(0.06)), lineWidth: 0.75)
-            )
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var codexRow: some View {
+        Button {
+            onTap(.codex)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: hasCodexLow ? "exclamationmark.triangle.fill" : "terminal.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(hasCodexLow ? .orange : .mint)
+                    .frame(width: 14)
+
+                Text("Codex")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                if isLoading && usage == nil {
+                    ProgressView().controlSize(.mini)
+                    Text("同步中…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if codexBuckets.isEmpty {
+                    Text("暂无数据")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 4) {
+                        ForEach(codexBuckets.prefix(2)) { bucket in
+                            quotaChip(label: quotaWindowShortLabel(bucket.window), percent: bucket.remainingPercent)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 2)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
     private func quotaChip(label: String, percent: Int) -> some View {
-        let tint: Color = percent >= 50 ? .green : (percent >= 20 ? .orange : .red)
+        let tint: Color = percent <= 0 ? .red : (percent >= 50 ? .green : (percent >= 20 ? .orange : .red))
         return HStack(spacing: 3) {
             Text(label)
-                .foregroundStyle(.secondary)
-            Text("\(percent)%")
+                .foregroundStyle(percent <= 0 ? Color.red : Color.secondary)
+            Text(percent <= 0 ? "已用完" : "\(percent)%")
                 .fontWeight(.semibold)
                 .monospacedDigit()
                 .foregroundStyle(tint)
@@ -1118,20 +1289,48 @@ private struct QuotaMiniMeter: View {
 struct QuotaDetailSheet: View {
     let usage: QuotaUsage?
     let isLoading: Bool
+    var initialTab: QuotaProviderTab = .antigravity
     let onRefresh: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedTab: QuotaProviderTab = .antigravity
+
+    private var visibleGroups: [QuotaGroup] {
+        (usage?.groups ?? []).filter { group in
+            let isCodex = group.name.lowercased().contains("codex")
+            return selectedTab == .codex ? isCodex : !isCodex
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                if let groups = usage?.groups, !groups.isEmpty {
-                    ForEach(groups) { group in
+                Section {
+                    Picker("额度来源", selection: $selectedTab) {
+                        ForEach(QuotaProviderTab.allCases) { tab in
+                            Text(tab.label).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
+                }
+
+                if !visibleGroups.isEmpty {
+                    ForEach(visibleGroups) { group in
                         Section {
                             ForEach(group.buckets) { bucket in
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack {
                                         Text(bucketTitle(bucket))
                                             .font(.subheadline.weight(.semibold))
+                                        if bucket.remainingPercent <= 0 {
+                                            Text("额度已用完")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.red.opacity(0.16), in: Capsule())
+                                                .foregroundStyle(.red)
+                                        }
                                         Spacer()
                                         Text("\(bucket.remainingPercent)%")
                                             .font(.headline.bold().monospacedDigit())
@@ -1139,13 +1338,14 @@ struct QuotaDetailSheet: View {
                                     }
                                     ProgressView(value: bucket.remainingFraction)
                                         .tint(tint(bucket.remainingPercent))
-                                    if let desc = bucket.description, !desc.isEmpty {
-                                        Text(desc)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    } else if let reset = bucket.resetTime, !reset.isEmpty {
+                                    if let reset = formatQuotaResetLocal(bucket.resetTime) {
                                         Text("刷新时间：\(reset)")
                                             .font(.caption)
+                                            .foregroundStyle(bucket.remainingPercent <= 0 ? Color.red : Color.secondary)
+                                    }
+                                    if let desc = bucket.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -1161,7 +1361,7 @@ struct QuotaDetailSheet: View {
                     }
                 } else {
                     ContentUnavailableView(
-                        isLoading ? "正在刷新额度…" : "暂无额度数据",
+                        isLoading ? "正在刷新额度…" : "暂无 \(selectedTab.label) 额度数据",
                         systemImage: "gauge.with.dots.needle.33percent",
                         description: Text(usage?.error ?? "点击右上角刷新按钮从 Mac 获取最新额度。")
                     )
@@ -1169,6 +1369,9 @@ struct QuotaDetailSheet: View {
             }
             .navigationTitle("模型剩余额度")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                selectedTab = initialTab
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -1198,6 +1401,7 @@ struct QuotaDetailSheet: View {
     }
 
     private func tint(_ percent: Int) -> Color {
+        if percent <= 0 { return .red }
         if percent >= 50 { return .green }
         if percent >= 20 { return .orange }
         return .red

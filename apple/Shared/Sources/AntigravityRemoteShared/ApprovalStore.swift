@@ -205,12 +205,16 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public func apply(event: ServerEvent) {
         switch event {
         case let .snapshot(snapshot):
-            hostName = snapshot.hostName
-            mode = snapshot.mode
-            pendingApprovals = unique(snapshot.pendingApprovals.filter { $0.status == .pending && !resolved.contains($0.id) })
-            pendingQuestions = unique((snapshot.pendingQuestions ?? []).filter { $0.status == "pending" && !answered.contains($0.id) })
-            conversations = unique(snapshot.conversations)
-            devices = unique(snapshot.connectedDevices ?? [])
+            if hostName != snapshot.hostName { hostName = snapshot.hostName }
+            if mode != snapshot.mode { mode = snapshot.mode }
+            let nextApprovals = unique(snapshot.pendingApprovals.filter { $0.status == .pending && !resolved.contains($0.id) })
+            if pendingApprovals != nextApprovals { pendingApprovals = nextApprovals }
+            let nextQuestions = unique((snapshot.pendingQuestions ?? []).filter { $0.status == "pending" && !answered.contains($0.id) })
+            if pendingQuestions != nextQuestions { pendingQuestions = nextQuestions }
+            let nextConversations = unique(snapshot.conversations)
+            if conversations != nextConversations { conversations = nextConversations }
+            let nextDevices = unique(snapshot.connectedDevices ?? [])
+            if devices != nextDevices { devices = nextDevices }
         case let .approvalRequested(approval):
             guard approval.status == .pending, !resolved.contains(approval.id),
                   !pendingApprovals.contains(where: { $0.id == approval.id }) else { return }
@@ -299,16 +303,26 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         lastError = nil
         var before = revision
         _ = await perform(bridge, { try await bridge.fetchStatus() }) { status in
-            codexAvailable = status.codexAvailable ?? false
-            if before == revision { mode = status.mode; hostName = status.hostName }
+            let nextCodex = status.codexAvailable ?? false
+            if codexAvailable != nextCodex { codexAvailable = nextCodex }
+            if before == revision {
+                if mode != status.mode { mode = status.mode }
+                if hostName != status.hostName { hostName = status.hostName }
+            }
         }
         before = revision
         _ = await perform(bridge, { try await bridge.fetchApprovals() }) { values in
-            if before == revision { pendingApprovals = unique(values.filter { $0.status == .pending && !resolved.contains($0.id) }) }
+            if before == revision {
+                let nextApprovals = unique(values.filter { $0.status == .pending && !resolved.contains($0.id) })
+                if pendingApprovals != nextApprovals { pendingApprovals = nextApprovals }
+            }
         }
         before = revision
         _ = await perform(bridge, { try await bridge.fetchConversations(limit: 100) }) { values in
-            if before == revision { conversations = unique(values) }
+            if before == revision {
+                let nextConversations = unique(values)
+                if conversations != nextConversations { conversations = nextConversations }
+            }
         }
         saveSnapshot()
         await refreshDetails(bridge)
@@ -560,7 +574,9 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         isLoadingQuota = true
         defer { isLoadingQuota = false }
         if let usage = try? await bridge.fetchUsage(refresh: force), client === bridge {
-            quotaUsage = usage
+            if quotaUsage != usage {
+                quotaUsage = usage
+            }
         }
     }
 
