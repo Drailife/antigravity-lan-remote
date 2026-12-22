@@ -32,6 +32,10 @@ if ($Uninstall) {
 }
 
 $StartScript = Resolve-Path (Join-Path $PSScriptRoot "start-bridge.ps1")
+$RelayScript = Join-Path $PSScriptRoot "install-relay.ps1"
+if (Test-Path $RelayScript) {
+  & $RelayScript
+}
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
 
