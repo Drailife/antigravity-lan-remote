@@ -765,7 +765,7 @@ private struct NewConversationSheet: View {
         switch provider {
         case .codex: store.availableModels.codex
         case .antigravity: store.availableModels.antigravity
-        case .deepseek: []
+        case .deepseek: store.availableModels.effectiveDeepSeek
         }
     }
 
@@ -870,46 +870,44 @@ private struct NewConversationSheet: View {
                     }
                 }
 
-                if provider != .deepseek {
-                    Section("模型设置") {
-                        let families = groupModelFamilies(modelOptions)
-                        let resolved = resolveModelSelection(id: selectedModel, in: families)
-                        Picker("模型", selection: Binding(
-                            get: { resolved?.family.name ?? "" },
-                            set: { newFamilyName in
-                                if newFamilyName.isEmpty {
-                                    selectedModel = ""
-                                } else if let family = families.first(where: { $0.name == newFamilyName }) {
-                                    selectedModel = family.preferredOption(matchingEffort: resolved?.variant.effort).id
-                                }
-                            }
-                        )) {
-                            Text("默认模型").tag("")
-                            ForEach(families) { family in
-                                let exhausted = isModelFamilyExhausted(
-                                    familyName: family.name,
-                                    provider: provider,
-                                    usage: store.quotaUsage
-                                )
-                                Text(exhausted ? "\(family.name)（额度已用完）" : family.name).tag(family.name)
+                Section("模型设置") {
+                    let families = groupModelFamilies(modelOptions)
+                    let resolved = resolveModelSelection(id: selectedModel, in: families)
+                    Picker("模型", selection: Binding(
+                        get: { resolved?.family.name ?? "" },
+                        set: { newFamilyName in
+                            if newFamilyName.isEmpty {
+                                selectedModel = ""
+                            } else if let family = families.first(where: { $0.name == newFamilyName }) {
+                                selectedModel = family.preferredOption(matchingEffort: resolved?.variant.effort).id
                             }
                         }
-
-                        if let activeFamily = resolved?.family, activeFamily.hasMultipleEfforts {
-                            Picker("思考强度", selection: $selectedModel) {
-                                ForEach(activeFamily.variants) { variant in
-                                    Text(variant.effort.isEmpty ? variant.option.label : variant.effort)
-                                        .tag(variant.option.id)
-                                }
-                            }
-                            .pickerStyle(.segmented)
+                    )) {
+                        Text("默认模型").tag("")
+                        ForEach(families) { family in
+                            let exhausted = isModelFamilyExhausted(
+                                familyName: family.name,
+                                provider: provider,
+                                usage: store.quotaUsage
+                            )
+                            Text(exhausted ? "\(family.name)（额度已用完）" : family.name).tag(family.name)
                         }
+                    }
 
-                        if provider == .codex && target == .cli {
-                            Picker("沙箱权限", selection: $sandbox) {
-                                Text("读写工作区 (workspace-write)").tag("workspace-write")
-                                Text("仅只读分析 (read-only)").tag("read-only")
+                    if let activeFamily = resolved?.family, activeFamily.hasMultipleEfforts {
+                        Picker("思考强度", selection: $selectedModel) {
+                            ForEach(activeFamily.variants) { variant in
+                                Text(variant.effort.isEmpty ? variant.option.label : variant.effort)
+                                    .tag(variant.option.id)
                             }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    if provider == .codex && target == .cli {
+                        Picker("沙箱权限", selection: $sandbox) {
+                            Text("读写工作区 (workspace-write)").tag("workspace-write")
+                            Text("仅只读分析 (read-only)").tag("read-only")
                         }
                     }
                 }
@@ -1323,7 +1321,7 @@ struct ConversationDetailView: View {
         switch conversation.effectiveProvider {
         case .codex: store.availableModels.codex
         case .antigravity: store.availableModels.antigravity
-        case .deepseek: []
+        case .deepseek: store.availableModels.effectiveDeepSeek
         }
     }
 
@@ -1507,61 +1505,48 @@ struct ConversationDetailView: View {
                 }
 
                 HStack(spacing: 6) {
-                    if conversation.effectiveProvider == .deepseek {
-                        HStack(spacing: 4) {
-                            Image(systemName: "cpu.fill")
-                                .font(.caption2)
-                            Text("DeepSeek Harness")
-                                .font(.caption2.weight(.medium))
-                                .lineLimit(1)
+                    let modelPillTint: Color = conversation.effectiveProvider == .deepseek ? .cyan : .indigo
+                    Menu {
+                        Button {
+                            applyModelSelection("")
+                        } label: {
+                            HStack {
+                                Text("默认模型")
+                                if selectedModel.isEmpty { Image(systemName: "checkmark") }
+                            }
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.cyan.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.cyan)
-                    } else {
-                        Menu {
+                        ForEach(modelFamilies) { family in
+                            let exhausted = isModelFamilyExhausted(
+                                familyName: family.name,
+                                provider: conversation.effectiveProvider,
+                                usage: store.quotaUsage
+                            )
                             Button {
-                                applyModelSelection("")
+                                let picked = family.preferredOption(matchingEffort: activeModelSelection?.variant.effort)
+                                applyModelSelection(picked.id)
                             } label: {
                                 HStack {
-                                    Text("默认模型")
-                                    if selectedModel.isEmpty { Image(systemName: "checkmark") }
-                                }
-                            }
-                            ForEach(modelFamilies) { family in
-                                let exhausted = isModelFamilyExhausted(
-                                    familyName: family.name,
-                                    provider: conversation.effectiveProvider,
-                                    usage: store.quotaUsage
-                                )
-                                Button {
-                                    let picked = family.preferredOption(matchingEffort: activeModelSelection?.variant.effort)
-                                    applyModelSelection(picked.id)
-                                } label: {
-                                    HStack {
-                                        Text(exhausted ? "\(family.name)（额度已用完）" : family.name)
-                                        if activeModelSelection?.family.name == family.name {
-                                            Image(systemName: "checkmark")
-                                        }
+                                    Text(exhausted ? "\(family.name)（额度已用完）" : family.name)
+                                    if activeModelSelection?.family.name == family.name {
+                                        Image(systemName: "checkmark")
                                     }
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "cpu")
-                                    .font(.caption2)
-                                Text(selectedFamilyLabel)
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.indigo.opacity(0.12), in: Capsule())
-                            .foregroundStyle(.indigo)
                         }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: conversation.effectiveProvider == .deepseek ? "cpu.fill" : "cpu")
+                                .font(.caption2)
+                            Text(selectedFamilyLabel)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(modelPillTint.opacity(0.13), in: Capsule())
+                        .foregroundStyle(modelPillTint)
                     }
 
                     if let active = activeModelSelection, active.family.hasMultipleEfforts {

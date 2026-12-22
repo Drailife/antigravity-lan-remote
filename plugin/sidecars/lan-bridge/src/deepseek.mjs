@@ -9,8 +9,10 @@ import {
   rmSync,
   statSync,
   closeSync,
+  writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { homedir, tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
@@ -502,21 +504,43 @@ export class DeepSeekHarness {
     }
   }
 
-  createConversation(prompt, title, { cwd } = {}) {
-    const work = resolve(cwd ?? (directory(this.defaultCwd) ? this.defaultCwd : homedir()));
-    const args = ['--profile', 'headless', '--json', '-'];
-    return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
+  createPatchFile(model) {
+    if (model !== undefined && model !== null && model !== '') {
+      if (typeof model !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(model) || model.startsWith('-')) {
+        throw invalid('Invalid DeepSeek model');
+      }
+    }
+    const lines = ['- id: credentials', '  disabled: false'];
+    if (model) {
+      lines.push(
+        '- id: agent-default-model',
+        '  config:',
+        '    provider: deepseek-official',
+        `    model: ${model}`
+      );
+    }
+    const patchPath = join(tmpdir(), `agy-dsh-patch-${randomUUID()}.yml`);
+    writeFileSync(patchPath, lines.join('\n') + '\n', { mode: 0o600 });
+    return patchPath;
   }
 
-  sendMessage(id, text) {
+  createConversation(prompt, title, { cwd, model } = {}) {
+    const work = resolve(cwd ?? (directory(this.defaultCwd) ? this.defaultCwd : homedir()));
+    const patchPath = this.createPatchFile(model);
+    const args = ['--profile', 'headless', '--patch', patchPath, '--json', '-'];
+    return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)), patchPath });
+  }
+
+  sendMessage(id, text, model) {
     const raw = id.slice(4);
     if (!SESSION_ID_RE.test(raw)) throw invalid('Invalid DeepSeek session ID');
     const session = this.summaries.get(id);
     if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
     if (this.activeRuns.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy');
     const cwd = directory(session.projectPath) ? session.projectPath : homedir();
-    const args = ['--profile', 'headless', '--json', '--session-id', raw, '-'];
-    return this.launch(args, cwd, text, { id });
+    const patchPath = this.createPatchFile(model);
+    const args = ['--profile', 'headless', '--patch', patchPath, '--json', '--session-id', raw, '-'];
+    return this.launch(args, cwd, text, { id, patchPath });
   }
 
   cancel(id) {
@@ -571,8 +595,18 @@ export class DeepSeekHarness {
     return { ok: true, conversationId: id };
   }
 
-  launch(args, cwd, prompt, { id: knownId, title } = {}) {
-    if (!this.bin || this.closed) throw unavailable();
+  launch(args, cwd, prompt, { id: knownId, title, patchPath } = {}) {
+    if (!this.bin || this.closed) {
+      if (patchPath) rmSync(patchPath, { force: true });
+      throw unavailable();
+    }
+    const cleanupPatch = () => {
+      if (patchPath) {
+        try {
+          rmSync(patchPath, { force: true });
+        } catch {}
+      }
+    };
     const env = { ...process.env, DSH_HOME: this.dir };
     const existingIds = knownId ? null : new Set(this.summaries.keys());
     const child = spawn(this.bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -666,6 +700,7 @@ export class DeepSeekHarness {
     child.on('error', (err) => {
       clearTimeout(startTimer);
       clearInterval(discoverTimer);
+      cleanupPatch();
       if (id && this.activeRuns.get(id) === run) {
         this.activeRuns.delete(id);
         this.update(id, { runState: 'idle' });
@@ -679,6 +714,7 @@ export class DeepSeekHarness {
     child.on('close', (code, signal) => {
       clearTimeout(startTimer);
       clearInterval(discoverTimer);
+      cleanupPatch();
       if (id && this.activeRuns.get(id) === run) {
         this.activeRuns.delete(id);
       }

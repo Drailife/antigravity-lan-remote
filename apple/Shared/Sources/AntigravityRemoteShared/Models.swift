@@ -797,11 +797,21 @@ public struct AvailableModels: Codable, Sendable, Equatable {
     public var fetchedAt: String?
     public var antigravity: [ModelOption]
     public var codex: [ModelOption]
+    public var deepseek: [ModelOption]?
 
-    public init(fetchedAt: String? = nil, antigravity: [ModelOption] = [], codex: [ModelOption] = []) {
+    public var effectiveDeepSeek: [ModelOption] {
+        if let deepseek, !deepseek.isEmpty { return deepseek }
+        return [
+            ModelOption(id: "deepseek-v4-pro", label: "DeepSeek V4 Pro"),
+            ModelOption(id: "deepseek-flash", label: "DeepSeek V4.1 Flash"),
+        ]
+    }
+
+    public init(fetchedAt: String? = nil, antigravity: [ModelOption] = [], codex: [ModelOption] = [], deepseek: [ModelOption]? = nil) {
         self.fetchedAt = fetchedAt
         self.antigravity = antigravity
         self.codex = codex
+        self.deepseek = deepseek
     }
 }
 

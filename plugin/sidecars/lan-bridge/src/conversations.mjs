@@ -781,7 +781,11 @@ export class Conversations {
         { id: 'flash_lite', label: 'Flash Lite' },
       ];
     }
-    const value = { fetchedAt: new Date().toISOString(), antigravity, codex: codexModels };
+    const deepseekModels = [
+      { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+      { id: 'deepseek-flash', label: 'DeepSeek V4.1 Flash' },
+    ];
+    const value = { fetchedAt: new Date().toISOString(), antigravity, codex: codexModels, deepseek: deepseekModels };
     this.modelsCache = { at: now, value };
     return value;
   }
@@ -860,7 +864,7 @@ export class Conversations {
     }
     if (id.startsWith('dsh:')) {
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
-      return this.deepseek.sendMessage(id, finalText);
+      return this.deepseek.sendMessage(id, finalText, model);
     }
     if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
       if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
