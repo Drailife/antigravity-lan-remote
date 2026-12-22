@@ -226,11 +226,13 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
       case 'turn_aborted': {
         tail.state = 'idle';
         const aborted = p.type === 'turn_aborted';
+        const date = new Date(string(row.timestamp) || mtime);
         stops.push({
           terminationReason: aborted ? 'aborted' : 'completed',
           error: aborted ? redact(string(p.reason) || 'Turn aborted') : null,
           summary: redact(string(p.last_agent_message) || tail.lastText || '').slice(0, 240),
           offset,
+          timestampMs: Number.isFinite(date.getTime()) ? date.getTime() : mtime.getTime(),
         });
         break;
       }
@@ -279,6 +281,7 @@ export class Codex {
     this.defaultCwd = options.defaultCwd;
     this.maxSessions = options.maxSessions ?? 40;
     this.staleRunningMs = options.staleRunningMs ?? 300000;
+    this.notifyFreshMs = options.notifyFreshMs ?? 120000;
     this.startTimeoutMs = options.startTimeoutMs ?? 12000;
     this.emit = options.emit;
     this.initialScan = true;
@@ -432,12 +435,35 @@ export class Codex {
     }
   }
 
+  setPending(id, count) {
+    if (!this.summaries.has(id)) return;
+    const prev = this.summaries.get(id);
+    this.update(id, {
+      pendingApprovalCount: count,
+      runState: count > 0 ? 'waiting_approval' : this.activeRuns.has(id) ? 'running' : prev.runState === 'waiting_approval' ? 'running' : prev.runState,
+    });
+  }
+
+  observe(hook, runState, preview) {
+    const id = hook.conversationId;
+    if (!id || !id.startsWith('codex:')) return;
+    const prev = this.summaries.get(id);
+    return this.update(id, {
+      runState,
+      updatedAt: new Date().toISOString(),
+      title: hook.conversationTitle || prev?.title || redact(firstLine(string(hook.lastUserInput))).slice(0, 60) || id.slice(6),
+      projectPath: hook.cwd || prev?.projectPath || '',
+      ...(preview ? { lastMessagePreview: redact(preview).slice(0, 240) } : {}),
+    });
+  }
+
   update(id, patch) {
     const prev = this.summaries.get(id);
     const summary = {
       id, provider: 'codex', pendingApprovalCount: 0, projectPath: '', lastMessagePreview: '',
       runState: 'idle', updatedAt: new Date().toISOString(), ...prev, ...patch,
     };
+    if (summary.pendingApprovalCount > 0) summary.runState = 'waiting_approval';
     this.summaries.set(id, summary);
     if (JSON.stringify(prev) !== JSON.stringify(summary)) this.emit('conversation.updated', summary);
     return summary;
@@ -495,8 +521,9 @@ export class Codex {
 
   readRollout(path, st) {
     let tail = this.tails.get(path);
+    const isInitialFileLoad = !tail || tail.ino !== st.ino || tail.offset > st.size;
     let minStopOffset = 0;
-    if (!tail || tail.ino !== st.ino || tail.offset > st.size) {
+    if (isInitialFileLoad) {
       if (tail) this.forget(tail.id, path);
       if (this.evictedOffsets.has(path)) {
         minStopOffset = this.evictedOffsets.get(path);
@@ -563,10 +590,19 @@ export class Codex {
       updatedAt: nextUpdatedAt,
     });
     if (added.length) this.emit('transcript.delta', { conversationId: id, items: added });
-    if (!this.initialScan) {
-      for (const { offset: stopOffset, ...stop } of stops) {
-        if (stopOffset >= minStopOffset)
-          this.emit('task.stopped', { conversationId: id, title: summary.title, ...stop });
+    if (!this.initialScan && stops.length) {
+      const freshCutoff = Date.now() - this.notifyFreshMs;
+      const eligible = stops.filter(({ offset: stopOffset, timestampMs }) => {
+        if (stopOffset < minStopOffset) return false;
+        // On first read of an untracked file, ignore historical stops older than notifyFreshMs
+        // unless this bridge explicitly launched the run.
+        if (isInitialFileLoad && !this.activeRuns.has(id) && this.closingRunId !== id && timestampMs < freshCutoff)
+          return false;
+        return true;
+      });
+      const toEmit = isInitialFileLoad ? eligible.slice(-1) : eligible;
+      for (const { offset: _stopOffset, timestampMs: _ts, ...stop } of toEmit) {
+        this.emit('task.stopped', { conversationId: id, title: summary.title, ...stop });
       }
     }
   }
@@ -791,7 +827,12 @@ export class Codex {
         if (this.activeRuns.get(id) !== run) return;
         this.activeRuns.delete(id);
         if (this.closed) return;
-        this.scan();
+        this.closingRunId = id;
+        try {
+          this.scan();
+        } finally {
+          this.closingRunId = null;
+        }
         const summary = this.summaries.get(id);
         if (!['running', 'cancelling'].includes(summary?.runState)) return;
         const timestamp = new Date().toISOString();

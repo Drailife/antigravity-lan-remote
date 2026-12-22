@@ -1,0 +1,17 @@
+{
+  "name": "antigravity-lan-remote",
+  "version": "0.2.0",
+  "description": "Connect Codex sessions to paired devices through the shared LAN Remote Bridge.",
+  "author": {
+    "name": "Antigravity LAN Remote"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "LAN Remote Control",
+    "shortDescription": "Connect Codex to your paired LAN Remote devices.",
+    "longDescription": "Share Codex session updates with paired iPhone and Apple Watch clients and ask for decisions over the local network.",
+    "developerName": "Antigravity LAN Remote",
+    "category": "Productivity",
+    "capabilities": ["Interactive"]
+  }
+}

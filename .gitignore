@@ -11,7 +11,9 @@ apple/project.local.yml
 DerivedData/
 .build/
 .swiftpm/
+apple/build/
 apple/Shared/.build/
+apple/Shared/build/
 apple/Shared/.swiftpm/
 
 # Node / runtime state

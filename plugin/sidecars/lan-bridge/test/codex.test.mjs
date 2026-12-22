@@ -510,7 +510,8 @@ test('default limit is 40 and oversized command, basename, preview and stop text
   const text = 'x'.repeat(500);
   writeFileSync(path, jsonl(meta(), start, user, item('CommandExecution', { command: text }),
     item('FileChange', { changes: { [text]: {} } }),
-    item('AgentMessage', { content: [{ type: 'output_text', text }] }), done));
+    item('AgentMessage', { content: [{ type: 'output_text', text }] }),
+    { ...done, timestamp: new Date().toISOString() }));
   c.scan();
   assert.equal(c.list(Infinity).length, 40);
   assert.equal(c.list()[0].lastMessagePreview, text.slice(0, 240));
@@ -551,4 +552,24 @@ test('remote listener rejects non-loopback bind host; cancel rejects exited chil
   writeFileSync(path, jsonl(meta(raw), user, done, start));
   c.scan();
   assert.ok(!events.some((e) => e.type === 'task.stopped'));
+});
+
+test('never-before-seen historical Codex rollout does not replay old task.stopped notifications', (t) => {
+  const { options, file, events } = fixture(t);
+  const c = new Conversations({ ...options, maxSessions: 2 });
+  c.scan();
+  events.length = 0;
+  const oldTs = '2026-10-01T10:00:00.000Z';
+  const oldPath = file('historic');
+  writeFileSync(
+    oldPath,
+    jsonl(
+      meta('historic'),
+      { ...user, timestamp: oldTs },
+      { ...done, timestamp: oldTs },
+      { ...event('turn_aborted', { reason: 'old abort' }), timestamp: oldTs }
+    )
+  );
+  c.scan();
+  assert.equal(events.filter((e) => e.type === 'task.stopped').length, 0);
 });

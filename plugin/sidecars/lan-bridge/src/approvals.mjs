@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve, relative, isAbsolute } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 
 const defaults = {
@@ -19,6 +19,48 @@ const defaults = {
     'update_steps',
     'list_resources',
     'read_resource',
+    'view_file_outline',
+    'view_code_item',
+    'command_status',
+    'read_terminal',
+    'read_url_content',
+    'manage_task',
+    'manage_subagents',
+    'invoke_subagent',
+    'define_subagent',
+    'send_message',
+    'schedule',
+    'ask_question',
+    'search_marketplace',
+    'list_plugin_accounts',
+    'notify_user',
+    'task_boundary',
+    'mcp_agy-fast_fast_batch_search',
+    'mcp_agy-fast_fast_quick_outline',
+    'mcp_agy-fast_fast_read_slices',
+    'Read',
+    'Glob',
+    'Grep',
+    'LS',
+    'WebSearch',
+    'WebFetch',
+    'TodoRead',
+    'TaskGet',
+    'TaskList',
+    'Agent',
+    'Task',
+    'TaskCreate',
+    'TaskUpdate',
+    'TaskOutput',
+    'TaskStop',
+    'TodoWrite',
+    'Skill',
+    'ToolSearch',
+    'AskUserQuestion',
+    'EnterPlanMode',
+    'ExitPlanMode',
+    'ListMcpResourcesTool',
+    'ReadMcpResourceTool',
   ],
   allowCommandPatterns: ['^git\\s+(status|diff|log|branch|show)\\b', '^(ls|pwd|whoami|date|which)\\b'],
   denyCommandPatterns: ['rm\\s+-rf\\s+/($|\\s)', ':\\(\\)\\{\\s*:\\|:\\&\\s*\\};:'],
@@ -108,11 +150,26 @@ function defaultReadOnly(command) {
       ].includes(a)
   );
 }
+function canonicalPath(inputPath) {
+  let current = resolve(inputPath);
+  const missing = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missing.length ? join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(inputPath);
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
 function outside(path, cwd, roots) {
   if (!path || !roots.length) return false;
-  const target = resolve(cwd || roots[0], path);
+  const target = canonicalPath(resolve(cwd || roots[0], path));
   return roots.every((root) => {
-    const rel = relative(resolve(root), target);
+    const rel = relative(canonicalPath(root), target);
     return rel === '..' || rel.startsWith('../') || isAbsolute(rel);
   });
 }
@@ -181,42 +238,86 @@ export class Approvals {
     this.mode = mode;
     const deferredCount = mode === 'desk' && deferPending ? this.pending.size : 0;
     if (deferredCount)
-      for (const id of this.pending.keys())
-        this.resolve(id, 'ask', 'Switched to Desk Mode', 'mac', 'deferred_to_mac');
+      for (const [id, entry] of this.pending)
+        this.resolve(id, entry.fallbackDecision, 'Switched to Desk Mode', 'mac', 'deferred_to_mac');
     this.emit('mode.changed', { mode });
     return { mode, deferredCount };
   }
   request(hook, signal) {
+    const provider = typeof hook.provider === 'string' && hook.provider ? hook.provider : 'antigravity';
+    const supportsPassthrough = provider === 'claude' || provider === 'codex';
+    const fallbackDecision = supportsPassthrough ? 'passthrough' : 'ask';
     const toolName = hook.toolCall?.name;
     if (!toolName || typeof toolName !== 'string') {
-      if (this.mode === 'desk') return { decision: 'ask', reason: 'Desk mode active' };
+      if (this.mode === 'desk') return { decision: fallbackDecision, reason: 'Desk mode active' };
       if (this.requireOnlineClient && !this.online())
-        return { decision: 'ask', reason: 'No remote client online' };
+        return { decision: fallbackDecision, reason: 'No remote client online' };
       throw invalid('Missing toolCall.name');
     }
     const args = hook.toolCall.args ?? {};
-    const commandTool = ['run_command', 'execute_command', 'bash', 'shell', 'terminal'].includes(
+    const commandTool = ['run_command', 'execute_command', 'bash', 'Bash', 'shell', 'shell_command', 'exec', 'terminal'].includes(
       toolName
     );
     const command = args.CommandLine ?? args.command ?? '';
-    const path = args.TargetFile ?? args.Path ?? args.path ?? args.target_file ?? args.file_path ?? '';
+    const path =
+      args.TargetFile ?? args.Path ?? args.path ?? args.target_file ?? args.file_path ?? args.notebook_path ?? '';
     if (typeof path !== 'string' || typeof command !== 'string')
       throw invalid('Expected text command or path');
-    const target = command || path;
+    let targetPaths = [];
+    if (path) {
+      targetPaths = [path];
+    } else if (
+      Array.isArray(args.edits) &&
+      args.edits.every((edit) => typeof edit?.path === 'string' && edit.path.length > 0)
+    ) {
+      targetPaths = args.edits.map((edit) => edit.path);
+    }
+    const target = command || path || targetPaths.join(', ');
+    const matchTargets = [command, ...targetPaths].filter(Boolean);
     const roots = (hook.workspacePaths ?? []).filter((p) => typeof p === 'string');
     const project = [hook.cwd, ...roots].find((p) => Object.hasOwn(this.rules.projectOverrides, p));
     const override = this.rules.projectOverrides[project] ?? {};
     const patterns = (key) => [...this.rules[key], ...(override[key] ?? [])];
-    const matches = (pattern) => new RegExp(pattern).test(target);
+    const matches = (pattern) => {
+      const re = new RegExp(pattern);
+      return matchTargets.some((value) => re.test(value));
+    };
     if (patterns('denyCommandPatterns').some(matches))
       return { decision: 'deny', reason: 'Blocked by LAN Remote policy' };
+
+    const writing = /write|edit|replace|patch|delete|create|notebookedit/i.test(toolName);
+    const isDelete = /delete/i.test(toolName);
+    const highRiskCommand = patterns('highRiskPatterns').some(matches);
+    const isWorkspaceEscape = writing && targetPaths.some((p) => outside(p, hook.cwd, roots));
+    const isSafeInWorkspaceEdit =
+      writing &&
+      !isDelete &&
+      !commandTool &&
+      !highRiskCommand &&
+      targetPaths.length > 0 &&
+      roots.length > 0 &&
+      !isWorkspaceEscape;
+    const high = highRiskCommand || isWorkspaceEscape;
+
     if (override.respectHostTurboMode ?? this.rules.respectHostTurboMode) {
-      const turbo = this.hostTurboState();
-      if (turbo.allTools || (commandTool && turbo.commands)) {
-        return {
-          decision: 'allow',
-          reason: 'Antigravity Turbo mode active',
-        };
+      if (provider === 'antigravity') {
+        const turbo = this.hostTurboState();
+        if (turbo.allTools || (commandTool && turbo.commands)) {
+          return { decision: 'allow', reason: 'Antigravity Turbo mode active' };
+        }
+      } else if (provider === 'claude') {
+        const pm = typeof hook.permissionMode === 'string' ? hook.permissionMode : '';
+        if (pm === 'bypassPermissions')
+          return { decision: 'passthrough', reason: 'Claude Code bypassPermissions mode active' };
+        if (pm === 'dontAsk')
+          return { decision: 'passthrough', reason: 'Claude Code dontAsk mode active' };
+        if (pm === 'acceptEdits' && isSafeInWorkspaceEdit)
+          return { decision: 'passthrough', reason: 'Claude Code acceptEdits mode active' };
+      } else if (provider === 'codex') {
+        const pm = typeof hook.permissionMode === 'string' ? hook.permissionMode : '';
+        const ap = typeof hook.approvalPolicy === 'string' ? hook.approvalPolicy : '';
+        if (pm === 'bypassPermissions' || ap === 'never')
+          return { decision: 'passthrough', reason: 'Codex approval bypass active' };
       }
     }
     const readOnly =
@@ -226,18 +327,21 @@ export class Approvals {
       commandTool &&
       command &&
       patterns('allowCommandPatterns').some(
-        (p) => matches(p) && (!defaults.allowCommandPatterns.includes(p) || defaultReadOnly(command))
+        (p) => new RegExp(p).test(command) && (!defaults.allowCommandPatterns.includes(p) || defaultReadOnly(command))
       );
-    if (readOnly || allowed) return { decision: 'allow', reason: 'Auto-allowed by LAN Remote rule' };
-    const writing = /write|edit|replace|patch|delete|create/i.test(toolName);
-    const highRiskCommand = patterns('highRiskPatterns').some(matches);
-    const high = highRiskCommand || (writing && outside(path, hook.cwd, roots));
+    if (readOnly || allowed) {
+      if (supportsPassthrough) return { decision: 'passthrough', reason: 'Auto-passed by LAN Remote rule' };
+      return { decision: 'allow', reason: 'Auto-allowed by LAN Remote rule' };
+    }
     if ((override.autoApproveSafe ?? this.rules.autoApproveSafe) && !high) {
       return { decision: 'allow', reason: 'Auto-approved non-high-risk action' };
     }
-    if (this.mode === 'desk') return { decision: 'ask', reason: 'Desk mode active' };
-    if (this.requireOnlineClient && !this.online())
-      return { decision: 'ask', reason: 'No remote client online' };
+    if (this.mode === 'desk' || (this.requireOnlineClient && !this.online())) {
+      const reason = this.mode === 'desk' ? 'Desk mode active' : 'No remote client online';
+      if (provider === 'antigravity' && isSafeInWorkspaceEdit)
+        return { decision: 'allow', reason: 'Workspace edit allowed while ' + reason.toLowerCase() };
+      return { decision: fallbackDecision, reason };
+    }
     const safeArgs = cleanArgs(args);
     const preview = redact(target || toolName + ' ' + JSON.stringify(safeArgs)).slice(0, 240);
     const now = Date.now();
@@ -262,21 +366,25 @@ export class Approvals {
       decision: null,
     };
     return new Promise((finish) => {
-      const expire = () =>
-        this.resolve(approval.id, 'ask', 'Approval timed out; deferred to Mac', null, 'expired');
+      const expire = () => this.expire(approval.id, entry);
       const abort = () =>
-        this.resolve(approval.id, 'ask', 'Hook disconnected', null, 'deferred_to_mac');
-      this.pending.set(approval.id, {
+        this.resolve(approval.id, entry.fallbackDecision, 'Hook disconnected', null, 'deferred_to_mac');
+      const entry = {
         approval,
         command: commandTool && command,
+        fallbackDecision,
         finish,
         timer: setTimeout(expire, this.approvalTimeoutMs),
         cleanup: () => signal?.removeEventListener('abort', abort),
-      });
+      };
+      this.pending.set(approval.id, entry);
       signal?.addEventListener('abort', abort, { once: true });
       this.emit('approval.requested', approval);
       if (signal?.aborted) abort();
     });
+  }
+  expire(id, entry) {
+    this.resolve(id, entry.fallbackDecision, 'Approval timed out; deferred to Mac', null, 'expired');
   }
   decide(id, { decision, reason, rememberRule }, by) {
     const entry = this.pending.get(id);
@@ -288,7 +396,7 @@ export class Approvals {
     if (!decisions.has(decision) || (reason != null && typeof reason !== 'string'))
       throw invalid('Invalid approval decision');
     if (Date.now() >= Date.parse(entry.approval.expiresAt)) {
-      this.resolve(id, 'ask', 'Approval timed out; deferred to Mac', null, 'expired');
+      this.expire(id, entry);
       throw new BridgeError(409, 'APPROVAL_ALREADY_RESOLVED', 'Approval expired');
     }
     if (rememberRule === true && decision === 'allow') {
@@ -321,10 +429,11 @@ export class Approvals {
     this.pending.delete(id);
     clearTimeout(entry.timer);
     entry.cleanup();
+    const publicDecision = decision === 'passthrough' ? 'ask' : decision;
     const result = {
       ...entry.approval,
       status,
-      decision,
+      decision: publicDecision,
       resolvedBy,
       resolvedAt: new Date().toISOString(),
     };

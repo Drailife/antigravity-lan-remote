@@ -64,11 +64,16 @@ export async function runHook(name) {
     const timeout = pre ? Number(process.env.AGY_REMOTE_HOOK_TIMEOUT_MS || 155000) : 2000;
     const reply = await postIpc('/internal/hooks/' + name, input, timeout);
     if (pre) {
-      if (!['ask', 'allow', 'deny'].includes(reply?.decision)) throw Error('Invalid bridge decision');
-      result = {
-        decision: reply.decision,
-        ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}),
-      };
+      if (!['ask', 'allow', 'deny', 'passthrough'].includes(reply?.decision))
+        throw Error('Invalid bridge decision');
+      if (reply.decision === 'passthrough') {
+        result = { decision: 'ask', reason: reply.reason || 'Deferred to Antigravity' };
+      } else {
+        result = {
+          decision: reply.decision,
+          ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}),
+        };
+      }
     }
   } catch {
     if (pre) result = { decision: 'ask', reason: 'Bridge unavailable; deferred to Mac' };

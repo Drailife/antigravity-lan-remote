@@ -1,21 +1,48 @@
 import { createInterface } from 'node:readline';
 import { postIpc } from '../hooks/pre-tool-use.mjs';
+import { openRemotePanel, setRemoteMode } from '../hooks/panel.mjs';
 import { validateQuestion } from '../sidecars/lan-bridge/src/questions.mjs';
 
-const tool = {
-  name: 'ask_remote_user',
-  description: 'Ask a paired remote user to choose an option or enter an answer.',
-  inputSchema: {
-    type: 'object',
-    required: ['question', 'options'],
-    properties: {
-      question: { type: 'string' },
-      options: { type: 'array', items: { type: 'string' } },
-      allowFreeText: { type: 'boolean' },
-      timeoutSec: { type: 'number', exclusiveMinimum: 0 },
+const tools = [
+  {
+    name: 'ask_remote_user',
+    description: 'Ask a paired remote user to choose an option or enter an answer.',
+    inputSchema: {
+      type: 'object',
+      required: ['question', 'options'],
+      properties: {
+        question: { type: 'string' },
+        options: { type: 'array', items: { type: 'string' } },
+        allowFreeText: { type: 'boolean' },
+        timeoutSec: { type: 'number', exclusiveMinimum: 0 },
+      },
     },
   },
-};
+  {
+    name: 'open_remote_panel',
+    description:
+      'Ensure the shared LAN Remote Bridge is running, open its local Web UI control panel in the browser, and return live connection status (and optional 6-digit pairing code).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        openBrowser: { type: 'boolean', description: 'Open the local control panel in the default browser (default true).' },
+        startPairing: { type: 'boolean', description: 'Start a 6-digit pairing session and include the code/URI in the response (default false).' },
+      },
+    },
+  },
+  {
+    name: 'set_remote_mode',
+    description: 'Switch LAN Remote Bridge between "remote" (away mode: mobile approvals & Bark pushes) and "desk" (local Mac mode).',
+    inputSchema: {
+      type: 'object',
+      required: ['mode'],
+      properties: {
+        mode: { type: 'string', enum: ['remote', 'desk'] },
+        deferPending: { type: 'boolean' },
+      },
+    },
+  },
+];
 function rpcError(code, message) {
   return Object.assign(Error(message), { code });
 }
@@ -27,33 +54,64 @@ async function dispatch({ method, params }) {
       return {
         protocolVersion: supported.includes(requested) ? requested : supported[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'antigravity-lan-remote', version: '0.1.1' },
+        serverInfo: { name: 'antigravity-lan-remote', version: '0.2.0' },
       };
     }
     case 'tools/list':
-      return { tools: [tool] };
+      return { tools };
     case 'tools/call': {
-      if (params?.name !== tool.name) throw rpcError(-32602, 'Unknown tool');
-      const input = params.arguments;
-      try {
-        validateQuestion(input);
-      } catch {
-        throw rpcError(-32602, 'Invalid question arguments');
+      const name = params?.name;
+      const input = params?.arguments ?? {};
+      if (name === 'ask_remote_user') {
+        try {
+          validateQuestion(input);
+        } catch {
+          throw rpcError(-32602, 'Invalid question arguments');
+        }
+        let answer;
+        try {
+          answer = await postIpc(
+            '/internal/mcp/question',
+            input,
+            Math.min(2147483647, (input.timeoutSec ?? 120) * 1000 + 2000)
+          );
+        } catch {
+          answer = {
+            status: 'unavailable',
+            message: 'LAN Remote Bridge is not running; ask user in desktop chat.',
+          };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer };
       }
-      let answer;
-      try {
-        answer = await postIpc(
-          '/internal/mcp/question',
-          input,
-          Math.min(2147483647, (input.timeoutSec ?? 120) * 1000 + 2000)
-        );
-      } catch {
-        answer = {
-          status: 'unavailable',
-          message: 'LAN Remote Bridge is not running; ask user in desktop chat.',
-        };
+      if (name === 'open_remote_panel') {
+        if (!input || typeof input !== 'object' || Array.isArray(input)) {
+          throw rpcError(-32602, 'Expected arguments object');
+        }
+        const openBrowser = input.openBrowser === undefined ? true : Boolean(input.openBrowser);
+        const startPairing = Boolean(input.startPairing);
+        let result;
+        try {
+          result = await openRemotePanel({ openBrowser, startPairing });
+        } catch (err) {
+          result = { ok: false, status: 'unavailable', message: err.message };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
       }
-      return { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer };
+      if (name === 'set_remote_mode') {
+        const mode = input?.mode;
+        if (mode !== 'remote' && mode !== 'desk') {
+          throw rpcError(-32602, 'mode must be "remote" or "desk"');
+        }
+        const deferPending = input.deferPending === undefined ? true : Boolean(input.deferPending);
+        let result;
+        try {
+          result = await setRemoteMode(mode, { deferPending });
+        } catch (err) {
+          result = { ok: false, status: 'unavailable', message: err.message };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+      }
+      throw rpcError(-32602, 'Unknown tool');
     }
     default:
       throw rpcError(-32601, 'Method not found');

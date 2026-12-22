@@ -128,6 +128,7 @@ public enum AgentProvider: String, Codable, Sendable, Equatable, Hashable, CaseI
     case antigravity
     case codex
     case deepseek
+    case claude
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -348,6 +349,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
     public var activeConversationCount: Int
     public var codexAvailable: Bool?
     public var deepseekAvailable: Bool?
+    public var claudeAvailable: Bool?
 
     public init(
         mode: RemoteMode,
@@ -357,7 +359,8 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         pendingApprovalCount: Int,
         activeConversationCount: Int,
         codexAvailable: Bool? = nil,
-        deepseekAvailable: Bool? = nil
+        deepseekAvailable: Bool? = nil,
+        claudeAvailable: Bool? = nil
     ) {
         self.mode = mode
         self.hostName = hostName
@@ -367,6 +370,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         self.activeConversationCount = activeConversationCount
         self.codexAvailable = codexAvailable
         self.deepseekAvailable = deepseekAvailable
+        self.claudeAvailable = claudeAvailable
     }
 }
 
@@ -798,6 +802,7 @@ public struct AvailableModels: Codable, Sendable, Equatable {
     public var antigravity: [ModelOption]
     public var codex: [ModelOption]
     public var deepseek: [ModelOption]?
+    public var claude: [ModelOption]?
 
     public var effectiveDeepSeek: [ModelOption] {
         if let deepseek, !deepseek.isEmpty { return deepseek }
@@ -807,11 +812,21 @@ public struct AvailableModels: Codable, Sendable, Equatable {
         ]
     }
 
-    public init(fetchedAt: String? = nil, antigravity: [ModelOption] = [], codex: [ModelOption] = [], deepseek: [ModelOption]? = nil) {
+    public var effectiveClaude: [ModelOption] {
+        if let claude, !claude.isEmpty { return claude }
+        return [
+            ModelOption(id: "opus", label: "Claude Opus"),
+            ModelOption(id: "sonnet", label: "Claude Sonnet"),
+            ModelOption(id: "haiku", label: "Claude Haiku"),
+        ]
+    }
+
+    public init(fetchedAt: String? = nil, antigravity: [ModelOption] = [], codex: [ModelOption] = [], deepseek: [ModelOption]? = nil, claude: [ModelOption]? = nil) {
         self.fetchedAt = fetchedAt
         self.antigravity = antigravity
         self.codex = codex
         self.deepseek = deepseek
+        self.claude = claude
     }
 }
 

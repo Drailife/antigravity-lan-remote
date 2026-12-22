@@ -8,6 +8,7 @@ import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
 import { Codex, unavailable, validateOptions } from './codex.mjs';
 import { DeepSeekHarness } from './deepseek.mjs';
+import { ClaudeCode, unavailable as claudeUnavailable } from './claude.mjs';
 
 const agentExec = promisify(execFile);
 const roles = ['user', 'assistant', 'tool', 'system'];
@@ -270,6 +271,9 @@ export class Conversations {
     if (options.deepseek !== false &&
         (options.brainDir === undefined || options.dshDir != null || options.deepseek === true))
       this.deepseek = new DeepSeekHarness({ ...options, emit, archivedIds: this.archivedIds });
+    if (options.claude !== false &&
+        (options.brainDir === undefined || options.claudeDir != null || options.claude === true))
+      this.claude = new ClaudeCode({ ...options, emit, archivedIds: this.archivedIds });
     Object.assign(this, { brainDir, emit, exec, lsAddress, csrfToken, fetchImpl });
     this.summaries = new Map();
     this.tails = new Map();
@@ -329,8 +333,11 @@ export class Conversations {
   get deepseekAvailable() {
     return Boolean(this.deepseek?.bin);
   }
+  get claudeAvailable() {
+    return Boolean(this.claude?.bin);
+  }
   update(id, patch) {
-    if (!id || id.startsWith('codex:') || id.startsWith('dsh:') || this.archivedIds?.has(id)) return;
+    if (!id || id.startsWith('codex:') || id.startsWith('dsh:') || id.startsWith('claude:') || this.archivedIds?.has(id)) return;
     const prev = this.summaries.get(id);
     const next = {
       id,
@@ -362,6 +369,8 @@ export class Conversations {
   observe(hook, runState, preview) {
     const id = hook.conversationId;
     if (!id) return;
+    if (id.startsWith('claude:')) return this.claude?.observe(hook, runState, preview);
+    if (id.startsWith('codex:')) return this.codex?.observe(hook, runState, preview);
     const summary = this.summaries.get(id);
     return this.update(id, {
       runState,
@@ -376,6 +385,8 @@ export class Conversations {
     });
   }
   setPending(id, count) {
+    if (typeof id === 'string' && id.startsWith('claude:')) return this.claude?.setPending(id, count);
+    if (typeof id === 'string' && id.startsWith('codex:')) return this.codex?.setPending(id, count);
     this.update(id, { pendingApprovalCount: count });
   }
   list(limit = 20) {
@@ -383,6 +394,7 @@ export class Conversations {
       ...this.summaries.values(),
       ...(this.codex?.summaries.values() ?? []),
       ...(this.deepseek?.summaries.values() ?? []),
+      ...(this.claude?.summaries.values() ?? []),
     ]
       .filter((c) => !this.archivedIds.has(c.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -391,18 +403,23 @@ export class Conversations {
   transcript(id, after, limit = 50) {
     const codex = id.startsWith('codex:');
     const dsh = id.startsWith('dsh:');
+    const claude = id.startsWith('claude:');
     const sourceSummaries = codex
       ? this.codex?.summaries
       : dsh
         ? this.deepseek?.summaries
-        : this.summaries;
+        : claude
+          ? this.claude?.summaries
+          : this.summaries;
     if (!sourceSummaries?.has(id))
       throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
     const items = (codex
       ? this.codex.transcripts.get(id)
       : dsh
         ? this.deepseek.transcripts.get(id)
-        : this.tails.get(id)?.items) ?? [];
+        : claude
+          ? this.claude.transcripts.get(id)
+          : this.tails.get(id)?.items) ?? [];
     const start = after
       ? items.findIndex((i) => i.id === after) + 1
       : Math.max(0, items.length - limit);
@@ -412,6 +429,7 @@ export class Conversations {
     this.scan();
     this.codex?.start();
     this.deepseek?.start();
+    this.claude?.start();
     const changed = () => {
       if (this.debounce) return;
       this.debounce = setTimeout(() => {
@@ -437,6 +455,7 @@ export class Conversations {
   close() {
     this.codex?.close();
     this.deepseek?.close();
+    this.claude?.close();
     for (const child of this.agyChildren) child.kill('SIGTERM');
     clearInterval(this.poll);
     clearTimeout(this.debounce);
@@ -446,6 +465,7 @@ export class Conversations {
   scan() {
     this.codex?.scan();
     this.deepseek?.scan();
+    this.claude?.scan();
     this.scanBrain();
   }
   scanBrain() {
@@ -523,7 +543,7 @@ export class Conversations {
     }
   }
   async refresh(id) {
-    if (id?.startsWith('codex:')) return;
+    if (id?.startsWith('codex:') || id?.startsWith('dsh:') || id?.startsWith('claude:')) return;
     if (!this.lsAddress || !this.csrfToken) return;
     const base = this.lsAddress.includes('://') ? this.lsAddress : 'http://' + this.lsAddress;
     const method = id ? 'GetConversation' : 'ListConversations';
@@ -799,7 +819,18 @@ export class Conversations {
       { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
       { id: 'deepseek-flash', label: 'DeepSeek V4.1 Flash' },
     ];
-    const value = { fetchedAt: new Date().toISOString(), antigravity, codex: codexModels, deepseek: deepseekModels };
+    const claudeModels = [
+      { id: 'opus', label: 'Claude Opus' },
+      { id: 'sonnet', label: 'Claude Sonnet' },
+      { id: 'haiku', label: 'Claude Haiku' },
+    ];
+    const value = {
+      fetchedAt: new Date().toISOString(),
+      antigravity,
+      codex: codexModels,
+      deepseek: deepseekModels,
+      claude: claudeModels,
+    };
     this.modelsCache = { at: now, value };
     return value;
   }
@@ -829,6 +860,7 @@ export class Conversations {
       ...this.summaries.values(),
       ...(this.codex?.summaries.values() ?? []),
       ...(this.deepseek?.summaries.values() ?? []),
+      ...(this.claude?.summaries.values() ?? []),
     ]) {
       if (s.projectPath) record(s.projectPath, s.updatedAt, 1);
     }
@@ -917,6 +949,8 @@ export class Conversations {
     scanSkillsDir(join(home, '.gemini', 'config', 'skills'), 'antigravity');
     // 3. Codex skills
     scanSkillsDir(join(home, '.codex', 'skills'), 'codex');
+    // 4. Claude Code skills
+    scanSkillsDir(join(home, '.claude', 'skills'), 'claude');
 
     const skills = [...byName.values()].sort((a, b) => {
       const ai = featuredOrder.indexOf(a.name);
@@ -957,6 +991,10 @@ export class Conversations {
     if (id.startsWith('dsh:')) {
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
       return this.deepseek.sendMessage(id, finalText, model);
+    }
+    if (id.startsWith('claude:')) {
+      if (!this.claude) throw claudeUnavailable();
+      return this.claude.sendMessage(id, finalText, model, options);
     }
     if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
       if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
@@ -1007,6 +1045,10 @@ export class Conversations {
     return { ok: true, conversationId: id };
   }
   cancelConversation(id) {
+    if (typeof id === 'string' && id.startsWith('claude:')) {
+      if (!this.claude) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started Claude tasks can be cancelled');
+      return this.claude.cancel(id);
+    }
     if (typeof id === 'string' && id.startsWith('dsh:')) {
       if (!this.deepseek) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started DeepSeek tasks can be cancelled');
       return this.deepseek.cancel(id);
@@ -1023,6 +1065,10 @@ export class Conversations {
     if (id.startsWith('dsh:')) {
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
       return this.deepseek.deleteConversation(id);
+    }
+    if (id.startsWith('claude:')) {
+      if (!this.claude) throw claudeUnavailable();
+      return this.claude.deleteConversation(id);
     }
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
     const summary = this.summaries.get(id);
@@ -1076,6 +1122,13 @@ export class Conversations {
       this.persistArchived();
       return result;
     }
+    if (id.startsWith('claude:')) {
+      if (!this.claude) throw claudeUnavailable();
+      const result = this.claude.archiveConversation(id);
+      this.archivedIds.add(id);
+      this.persistArchived();
+      return result;
+    }
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
     const summary = this.summaries.get(id);
     if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
@@ -1099,7 +1152,7 @@ export class Conversations {
   async createConversation(prompt, title, options = {}) {
     if (typeof prompt !== 'string' || !prompt.trim()) throw invalid('Expected a prompt');
     const { provider = 'antigravity' } = options;
-    if (!['antigravity', 'codex', 'deepseek'].includes(provider)) throw invalid('Invalid provider');
+    if (!['antigravity', 'codex', 'deepseek', 'claude'].includes(provider)) throw invalid('Invalid provider');
     validateOptions(options);
     const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : undefined;
     const target = typeof options.target === 'string' ? options.target : undefined;
@@ -1113,6 +1166,11 @@ export class Conversations {
       if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
       return this.deepseek.createConversation(prompt, title, options);
+    }
+    if (provider === 'claude') {
+      if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
+      if (!this.claude) throw claudeUnavailable();
+      return this.claude.createConversation(prompt, title, options);
     }
     if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
       if (target === 'desktop') {

@@ -1,6 +1,6 @@
 # 通信协议规范（PROTOCOL.md）
 
-本文档定义 Mac Sidecar（`lan-bridge`）与 iOS / watchOS 客户端之间的 **HTTP REST API** 与 **WebSocket 实时协议**（Protocol Version `1`）。所有字段均使用 **camelCase**，时间戳统一使用 **ISO 8601 UTC 字符串**（如 `2026-12-08T07:10:00.000Z`）。
+本文档定义 Mac 上的共享桥接服务（`lan-bridge`）与 iOS / watchOS 客户端之间的 **HTTP REST API** 与 **WebSocket 实时协议**（Protocol Version `1`）。所有字段均使用 **camelCase**，时间戳统一使用 **ISO 8601 UTC 字符串**（如 `2026-12-08T07:10:00.000Z`）。
 
 ---
 
@@ -14,6 +14,8 @@
   X-Client-Platform: ios | watchos | web
   X-Protocol-Version: 1
   ```
+- 支持 DeepSeek Harness 与 Claude Code 会话的客户端在 HTTP 请求和 WebSocket 握手中发送 `X-Client-Capabilities: deepseek,claude`。服务端按逗号拆分能力标记，忽略大小写和标记两侧的空白。
+- 缺少 `claude` 标记时，`GET /api/v1/conversations` 和 WebSocket `snapshot` 的会话列表会过滤 Claude Code 会话，WebSocket 也会过滤其 `conversation.updated`、`conversation.deleted`、`transcript.delta` 和 `task.stopped` 事件。`deepseek` 标记同样控制对应的 DeepSeek Harness 会话和事件。本地管理端视为支持两种能力。
 - **统一错误响应格式**：
   ```json
   {
@@ -97,6 +99,8 @@ stateDiagram-v2
 ```
 
 - `runState`：`"idle"` | `"running"` | `"cancelling"` | `"waiting_approval"`
+- `provider` 可为 `"antigravity"`、`"codex"`、`"deepseek"` 或 `"claude"`。旧版记录省略此字段时，客户端按 Antigravity 处理。
+- Claude Code 会话使用 `provider: "claude"`，`id` 格式为 `claude:<sessionUuid>`。审批、消息和会话事件通过 `conversationId` 引用同一个 ID。
 
 ### 2.4 `TranscriptItem`
 
@@ -133,7 +137,8 @@ stateDiagram-v2
 
 | 方法与路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/status` | Bearer | 返回当前模式（`remote` \| `desk`）、在线设备数、待审批数量、活跃会话数 |
+| `GET /api/v1/status` | Bearer | 返回当前模式（`remote` \| `desk`）、在线设备数、待审批数量、活跃会话数及布尔值 `claudeAvailable` |
+| `GET /api/v1/local/overview` | 仅本机管理端 | 返回桥接概况、会话快照及布尔值 `claudeAvailable` |
 | `PUT /api/v1/mode` | Bearer | 切换模式：`{ "mode": "remote" \| "desk" }`。切到 `desk` 时，所有待审批可选择自动 `deferred_to_mac` |
 | `GET /api/v1/approvals?status=pending` | Bearer | 拉取审批列表（支持 `pending` / `recent`） |
 | `POST /api/v1/approvals/:id/decision` | Bearer | 提交审批决定：`{ "decision": "allow" \| "deny" \| "ask", "reason": "optional", "rememberRule": false }` |
@@ -143,14 +148,30 @@ stateDiagram-v2
 | `PUT /api/v1/notifications` | Bearer | 更新离线推送配置 |
 | `POST /api/v1/notifications/test` | Bearer | 立即触发一条 Bark 测试推送并返回 `{ "ok": true \| false, "error"?: "..." }` |
 
+`claudeAvailable` 表示桥接服务是否找到 `claude` CLI。状态接口返回该字段时无需能力标记，旧版桥接服务可能省略该字段。
+
 ### 3.3 会话管理与发消息
 
 | 方法与路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/conversations?limit=20` | Bearer | 列出最近会话（按 `updatedAt` 倒序） |
 | `GET /api/v1/conversations/:id/transcript?afterEventId=&limit=50` | Bearer | 拉取会话增量/历史精简记录 |
-| `POST /api/v1/conversations/:id/messages` | Bearer | 向已有会话追加消息：`{ "text": "继续修第二个测试" }`（底层调用 `agentapi send-message`） |
-| `POST /api/v1/conversations` | Bearer | 创建新会话并开始执行：`{ "prompt": "检查 git status", "title": "optional" }`（底层调用 `agentapi new-conversation`） |
+| `POST /api/v1/conversations/:id/messages` | Bearer | 向已有会话追加消息，请求体包含 `text`。Claude Code 会话按 ID 恢复执行。 |
+| `POST /api/v1/conversations` | Bearer | 创建新会话并开始执行。请求体包含 `prompt`，可选 `title` 和 `provider`，默认创建 Antigravity 会话。 |
+| `GET /api/v1/models` | Bearer | 按 provider 返回模型列表。`claude` 是由 `{ id, label }` 对象组成的数组，当前模型 ID 为 `opus`、`sonnet` 和 `haiku`。无需能力标记。 |
+
+创建 Claude Code 会话时指定 `provider: "claude"`，可选 `cwd`、`model` 和 `permissionMode`。
+
+```json
+{
+  "prompt": "检查 git status",
+  "provider": "claude",
+  "model": "sonnet",
+  "permissionMode": "plan"
+}
+```
+
+`permissionMode` 允许 `default | acceptEdits | plan | dontAsk`，省略时默认为 `acceptEdits`。无效模式返回 `400`，缺少 Claude Code CLI 时返回 `503 CLAUDE_UNAVAILABLE`。创建成功后返回 `ok: true`、`provider: "claude"` 和形如 `claude:<sessionUuid>` 的 `conversationId`。
 
 ### 3.4 远程问答（Phase 4 MCP 联动）
 
@@ -203,9 +224,16 @@ stateDiagram-v2
 
 ## 5. 内部 IPC 协议（仅 `127.0.0.1`，供 Hook / MCP 调用）
 
-Header 必须携带 `X-Bridge-IPC-Secret: <ipcSecret>`（读取自 `runtime.json`）：
+内部请求发往 `http://127.0.0.1:<ipcPort>`，并携带 `X-Bridge-IPC-Secret: <ipcSecret>`。`ipcPort` 和 `ipcSecret` 从 `runtime.json` 读取。
 
-- `POST /internal/hooks/pre-tool-use`：接收 Antigravity `PreToolUse` stdin JSON，同步挂起直到规则命中、客户端决策或软超时，返回 `{"decision": "allow"|"deny"|"ask", "reason": "..."}`。
-- `POST /internal/hooks/post-tool-use`：接收 `PostToolUse` stdin JSON，立即返回 `204`。
-- `POST /internal/hooks/stop`：接收 `Stop` stdin JSON，立即返回 `204`。
+- `POST /internal/ping` 接收空 JSON 对象 `{}`，存活时返回 `200` 及包含 `ok: true`、`pid`、`bridgeId`、`lanPort`、`webUiPort`、`remoteProxyPort`、`tlsEnabled` 和 `startedAt` 的 JSON。插件用它探测并复用共享的单实例 `lan-bridge`。
+- `POST /internal/hooks/pre-tool-use` 接收 `provider`、`conversationId`、`cwd`、`workspacePaths` 和 `toolCall: { name, args }`，同步等待规则命中、客户端决策或软超时。宿主提供非空字符串时，可选字段 `permissionMode`（如 `acceptEdits`、`bypassPermissions`）和 `approvalPolicy`（如 `never`、`on-request`）用于传递原生权限设置。返回 HTTP `200` 及 `{"decision": "allow"|"deny"|"ask"|"passthrough", "reason": "..."}`。
+- `POST /internal/hooks/post-tool-use` 接收 `provider`、`conversationId`、`cwd`、`toolCall: { name, args }` 和可选的 `error`，返回 `204 No Content`。
+- `POST /internal/hooks/stop` 接收 `provider`、`conversationId`、`cwd`、`terminationReason`、`fullyIdle` 及可选的 `summary` 和 `error`，返回 `204 No Content`。
 - `POST /internal/mcp/question`（Phase 4）：挂起等待手机/手表回答选择题并返回答案 JSON。
+
+原生 Hook 的 `provider` 为 `"claude"` 或 `"codex"` 时，`conversationId` 分别使用 `claude:<session_id>` 或 `codex:<session_id>`。Antigravity Hook 可发送 `provider: "antigravity"` 或省略该字段，这两种写法都适用 `respectHostTurboMode`。
+
+`allow` 表示明确批准，`deny` 表示明确拒绝。`passthrough` 表示交由宿主原生权限系统处理。Claude Code 和 Codex 在适用宿主绕过权限规则、Desk 模式、客户端离线、审批超时或中止、或切换到 Desk 模式释放待审批请求时，可收到 `passthrough`，其 Hook 输出 `{}`。Antigravity Hook 收到 `passthrough` 时会按 `ask` 处理，超时也回退为 `ask`。
+
+`ask` 表示请求交回 Mac 确认，用于远程客户端明确选择在 Mac 上处理，或 Antigravity 需要桌面确认时。Claude Code 将其转为原生 Hook 的 `permissionDecision: "ask"`。Codex 将 `ask` 及 IPC 失败回退为 `{}`，只用 `hookSpecificOutput` 表达 `allow` 和 `deny`。Codex 插件当前注册 `SessionStart`、`PostToolUse` 和 `Stop`。

@@ -993,7 +993,7 @@ private func quotaWindowShortLabel(_ window: String) -> String {
 }
 
 private func matchingQuotaGroups(for provider: AgentProvider, modelText: String, usage: QuotaUsage?) -> [QuotaGroup] {
-    guard provider != .deepseek, let groups = usage?.groups, !groups.isEmpty else { return [] }
+    guard provider != .deepseek && provider != .claude, let groups = usage?.groups, !groups.isEmpty else { return [] }
     let lower = modelText.lowercased()
     if provider == .codex {
         return groups.filter { $0.name.lowercased().contains("codex") }
@@ -1098,7 +1098,7 @@ struct CompactQuotaBar: View {
     }
 
     var body: some View {
-        if providerFilter != "deepseek" {
+        if providerFilter != "deepseek" && providerFilter != "claude" {
             VStack(spacing: 0) {
                 if providerFilter != "codex" {
                     agyRow

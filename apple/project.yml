@@ -39,6 +39,7 @@ targets:
     dependencies:
       - package: AntigravityRemoteShared
         product: AntigravityRemoteShared
+    scheme: {}
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
