@@ -336,6 +336,7 @@ export class Conversations {
       ...paths.flatMap((d) => names.map((n) => join(d, n))),
       ...(process.platform === 'win32'
         ? [
+            join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'agy', 'bin', 'agy.exe'),
             join(homedir(), '.local', 'bin', 'agy.exe'),
             join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Programs', 'Antigravity', 'bin', 'agy.exe'),
           ]
