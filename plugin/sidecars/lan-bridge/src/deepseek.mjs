@@ -231,7 +231,11 @@ function parseDshRow(row, tail, mtime, stops) {
       break;
     }
     case 'user/message': {
-      const rawText = extractTextFromContent(row.data?.content);
+      const sourceKind = row.data?.source?.kind;
+      if (sourceKind && sourceKind !== 'user') break;
+      const rawText = extractTextFromContent(row.data?.content)
+        .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder\s*>/gi, '')
+        .trim();
       const text = redact(rawText).trim();
       if (!text) break;
       const images = extractImages(text);

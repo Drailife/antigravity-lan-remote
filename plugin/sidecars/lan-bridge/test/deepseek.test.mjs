@@ -33,7 +33,13 @@ test('DeepSeekHarness decodes concatenated multi-frame zstd sessions, titles, to
           type: 'user/message',
           seq: 2,
           time: 1797821101100,
-          data: { content: [{ type: 'text', text: '帮我检查一下日志' }] },
+          data: { content: [{ type: 'text', text: '帮我检查一下日志' }], source: { kind: 'user' } },
+        },
+        {
+          type: 'user/message',
+          seq: 21,
+          time: 1797821101150,
+          data: { content: [{ type: 'text', text: '<system-reminder>\nCurrent working directory...\n</system-reminder>' }], source: { kind: 'system' } },
         },
         { type: 'session/title', seq: 3, time: 1797821101200, data: { title: '检查项目日志' } },
       ],
@@ -63,7 +69,7 @@ test('DeepSeekHarness decodes concatenated multi-frame zstd sessions, titles, to
     ]);
 
     const { lines } = readSessionFrames(file, 0);
-    assert.equal(lines.length, 7);
+    assert.equal(lines.length, 8);
 
     const dsh = new DeepSeekHarness({ dshDir: dir, dshBin: null });
     dsh.scan();
