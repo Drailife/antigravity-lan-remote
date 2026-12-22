@@ -594,36 +594,81 @@ private struct GlobalConnectionStrip: View {
         }
     }
 
+    private func cleanName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "未命名主机" }
+        return trimmed.hasSuffix(".local") ? String(trimmed.dropLast(6)) : trimmed
+    }
+
     private var displayHostName: String {
         let raw = store.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return "未配对 Mac" }
-        return raw.hasSuffix(".local") ? String(raw.dropLast(6)) : raw
+        guard !raw.isEmpty else { return "未配对设备" }
+        return cleanName(raw)
+    }
+
+    private var pillLabel: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Text(displayHostName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Text("· \(store.connectionChannelLabel)")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+            if store.rules?.autoApproveSafe == true {
+                Image(systemName: "bolt.shield.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.indigo)
+            }
+            if !store.savedProfiles.isEmpty {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color(.secondarySystemGroupedBackground).opacity(0.85), in: Capsule())
     }
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                Text(displayHostName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text("· \(store.connectionChannelLabel)")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                if store.rules?.autoApproveSafe == true {
-                    Image(systemName: "bolt.shield.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.indigo)
-                }
+        if store.savedProfiles.isEmpty {
+            Button(action: onTap) {
+                pillLabel
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(.secondarySystemGroupedBackground).opacity(0.85), in: Capsule())
+            .buttonStyle(.plain)
+        } else {
+            Menu {
+                Section("切换已绑定设备") {
+                    ForEach(store.savedProfiles) { profile in
+                        let isActive = store.activeProfile?.id == profile.id
+                        Button {
+                            if !isActive {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                store.connect(profile: profile)
+                            }
+                        } label: {
+                            HStack {
+                                Text(cleanName(profile.hostName))
+                                if isActive {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button(action: onTap) {
+                    Label("设备与网络设置…", systemImage: "gearshape")
+                }
+            } label: {
+                pillLabel
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -1457,6 +1502,8 @@ struct ConversationDetailView: View {
     let conversation: ConversationSummary
     @State private var selectedModel = ""
     @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
+    @State private var showCameraPicker = false
     @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
     @State private var scrollToBottomTrigger = 0
@@ -1889,11 +1936,20 @@ struct ConversationDetailView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 8) {
-                    PhotosPicker(
-                        selection: $photoPickerItems,
-                        maxSelectionCount: max(1, 4 - pendingImages.count),
-                        matching: .images
-                    ) {
+                    Menu {
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            Button {
+                                showCameraPicker = true
+                            } label: {
+                                Label("拍照上传", systemImage: "camera")
+                            }
+                        }
+                        Button {
+                            showPhotoPicker = true
+                        } label: {
+                            Label("从相册选择", systemImage: "photo.on.rectangle")
+                        }
+                    } label: {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 19))
                             .foregroundStyle(.indigo)
@@ -1901,6 +1957,12 @@ struct ConversationDetailView: View {
                             .background(Color.indigo.opacity(0.1), in: Circle())
                     }
                     .disabled(isSending || pendingImages.count >= 4)
+                    .photosPicker(
+                        isPresented: $showPhotoPicker,
+                        selection: $photoPickerItems,
+                        maxSelectionCount: max(1, 4 - pendingImages.count),
+                        matching: .images
+                    )
                     .onChange(of: photoPickerItems) { _, newItems in
                         guard !newItems.isEmpty else { return }
                         let picked = newItems
@@ -2027,6 +2089,16 @@ struct ConversationDetailView: View {
                 insertSkillPrefix(skillName)
             }
             .presentationDetents([.medium, .large])
+        }
+        .fullScreenCover(isPresented: $showCameraPicker) {
+            CameraImagePicker { captured in
+                showCameraPicker = false
+                guard let captured,
+                      let jpeg = captured.jpegData(compressionQuality: 0.9),
+                      let compressed = PendingDraftImage.compress(jpeg) else { return }
+                draftStore.appendImages([compressed], hostId: hostId, conversationId: conversation.id, maxCount: 4)
+            }
+            .ignoresSafeArea()
         }
         .fullScreenCover(item: $previewingPendingImage) { target in
             LocalFullScreenImageViewer(
@@ -2649,5 +2721,43 @@ struct TranscriptItemRow: View, @MainActor Equatable {
             return .purple
         }
         return .indigo
+    }
+}
+
+private struct CameraImagePicker: UIViewControllerRepresentable {
+    let onPicked: (UIImage?) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPicked: onPicked)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.cameraCaptureMode = .photo
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let onPicked: (UIImage?) -> Void
+
+        init(onPicked: @escaping (UIImage?) -> Void) {
+            self.onPicked = onPicked
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            let image = info[.originalImage] as? UIImage
+            onPicked(image)
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onPicked(nil)
+        }
     }
 }
