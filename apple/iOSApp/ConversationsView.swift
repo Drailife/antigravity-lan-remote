@@ -2490,22 +2490,6 @@ struct TranscriptItemRow: View, @MainActor Equatable {
         lhs.item == rhs.item
     }
 
-    private var isLongMessage: Bool {
-        item.kind == .text && item.text.count > 2200
-    }
-
-    private var displayText: String {
-        if isLongMessage && !isExpanded {
-            let prefix = String(item.text.prefix(1800))
-            if let lastNewline = prefix.lastIndex(of: "\n"),
-               prefix.distance(from: prefix.startIndex, to: lastNewline) > 1000 {
-                return String(prefix[..<lastNewline]) + "\n…"
-            }
-            return prefix + "\n…"
-        }
-        return item.text
-    }
-
     var body: some View {
         switch item.kind {
         case .toolCall, .toolResult, .status:
@@ -2579,6 +2563,9 @@ struct TranscriptItemRow: View, @MainActor Equatable {
 
         case .text:
             let hasImages = !(item.images?.isEmpty ?? true)
+            let preview = messagePreview(item.text)
+            let isLongMessage = preview.endIndex != item.text.endIndex
+            let displayText = isLongMessage && !isExpanded ? String(preview) + "\n…" : item.text
             let trimmedDisplay = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasVisibleText = !trimmedDisplay.isEmpty && !(hasImages && trimmedDisplay == "[图片]")
             if item.role == .user {
@@ -2636,7 +2623,7 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                                 MarkdownMessageView(text: displayText, isUser: false)
                                     .equatable()
                                 if isLongMessage {
-                                    Button(isExpanded ? "收起" : "展开全文（共 \(item.text.count) 字）") {
+                                    Button(isExpanded ? "收起" : "展开全文") {
                                         isExpanded.toggle()
                                     }
                                     .font(.caption2.bold())

@@ -33,6 +33,7 @@ private final class MarkdownParseCache {
     private var previewCache: [Int: String] = [:]
 
     func preview(for text: String) -> String {
+        let text = String(text.prefix(512))
         let key = text.hashValue
         if let hit = previewCache[key] { return hit }
         let stripped = Self.computePreview(text)
