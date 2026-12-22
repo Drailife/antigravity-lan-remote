@@ -11,7 +11,7 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Conversations } from '../src/conversations.mjs';
 import { Bridge } from '../src/server.mjs';
-import { findCodexBin } from '../src/codex.mjs';
+import { Codex, findCodexBin } from '../src/codex.mjs';
 
 const raw = 'thread_1234';
 const id = 'codex:' + raw;
@@ -551,4 +551,22 @@ test('remote listener rejects non-loopback bind host; cancel rejects exited chil
   writeFileSync(path, jsonl(meta(raw), user, done, start));
   c.scan();
   assert.ok(!events.some((e) => e.type === 'task.stopped'));
+});
+
+test('桌面连接缺失拒绝新建和续聊，CLI 仍可显式选择', async t => {
+  const { dir } = fixture(t);
+  const c = new Codex({ codexDir: dir, codexBin: false, emit: () => {} });
+  t.after(() => c.close());
+  const calls = [];
+  c.launch = (...args) => { calls.push(args); return { ok: true }; };
+  assert.throws(() => c.createConversation('你好', '', { target: 'desktop' }), { code: 'CODEX_DESKTOP_UNAVAILABLE' });
+  c.summaries.set(id, { projectPath: dir });
+  c.desktopIds.add(id);
+  await assert.rejects(c.sendMessage(id, '继续'), { code: 'CODEX_DESKTOP_UNAVAILABLE' });
+  assert.equal(calls.length, 0);
+  c.createConversation('你好', '', { target: 'cli' });
+  assert.equal(calls.length, 1);
+  c.hasDaemonSocket = () => true;
+  c.createConversation('你好', '', { target: 'desktop' });
+  assert.ok(calls[1][0].includes('--remote'));
 });

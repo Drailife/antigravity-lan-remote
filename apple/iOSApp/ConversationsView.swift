@@ -261,7 +261,7 @@ struct ConversationsView: View {
                         emptyTitle,
                         systemImage: searchText.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass",
                         description: Text(searchText.isEmpty
-                                          ? "连接 Mac 后会自动同步 Antigravity、Codex 与 DeepSeek 会话，或点击右上角 + 发起新任务。"
+                                          ? "连接电脑后会自动同步 Antigravity、Codex 与 DeepSeek 会话，或点击右上角 + 发起新任务。"
                                           : "换个关键词试试，或清空搜索条件。")
                     )
                 } else {
@@ -663,7 +663,7 @@ private struct DeleteConversationSheet: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("永久删除会话")
                                 .font(.headline)
-                            Text("此操作会直接删除 Mac 本地的会话记录与历史上下文，无法恢复。")
+                            Text("此操作会直接删除 电脑本地的会话记录与历史上下文，无法恢复。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -720,7 +720,7 @@ private struct DeleteConversationSheet: View {
                                     onDeleted()
                                     dismiss()
                                 } else {
-                                    self.errorMessage = store.lastError ?? "归档失败，请检查 Mac 连接状态。"
+                                    self.errorMessage = store.lastError ?? "归档失败，请检查 电脑连接状态。"
                                 }
                             }
                         } label: {
@@ -750,7 +750,7 @@ private struct DeleteConversationSheet: View {
                                 onDeleted()
                                 dismiss()
                             } else {
-                                errorMessage = store.lastError ?? "删除失败，请检查 Mac 连接状态。"
+                                errorMessage = store.lastError ?? "删除失败，请检查 电脑连接状态。"
                             }
                         }
                     }
@@ -847,7 +847,7 @@ private struct NewConversationSheet: View {
                     HStack {
                         Image(systemName: "folder.fill")
                             .foregroundStyle(.blue)
-                        TextField("选择或输入 Mac 文件夹路径", text: $cwd)
+                        TextField("选择或输入 电脑文件夹路径", text: $cwd)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .font(.subheadline)
@@ -895,7 +895,7 @@ private struct NewConversationSheet: View {
                         Button {
                             showFolderPicker = true
                         } label: {
-                            Label("浏览全部 Mac 文件夹（\(store.workspaces.count)）", systemImage: "folder.badge.gearshape")
+                            Label("浏览全部 电脑文件夹（\(store.workspaces.count)）", systemImage: "folder.badge.gearshape")
                                 .font(.subheadline)
                         }
                     }
@@ -1022,7 +1022,7 @@ private struct NewConversationSheet: View {
     private var modeHint: String {
         switch (provider, target) {
         case (.antigravity, .desktop):
-            "通过 Antigravity 桌面端发起新会话，会在 Mac 桌面端同步显示并支持持续双向追问。"
+            "通过 Antigravity 桌面端发起新会话，会在 电脑桌面端同步显示并支持持续双向追问。"
         case (.antigravity, .cli):
             "通过官方 agy CLI 在指定文件夹内独立运行，关闭桌面端时也可用。"
         case (.codex, .desktop):
@@ -1078,7 +1078,7 @@ private struct NewConversationSheet: View {
                     onCreated(targetConv)
                 }
             } else {
-                createError = store.lastError ?? "发起任务失败，请检查 Mac 端连接。"
+                createError = store.lastError ?? "发起任务失败，请检查 电脑端连接。"
             }
         }
     }
@@ -1757,8 +1757,8 @@ struct ConversationDetailView: View {
                             .accessibilityHint("截取当前手机应用画面并加入草稿")
                             .disabled(isSending)
 
-                            ConversationShortcut(title: "Mac 截屏", icon: "desktopcomputer") {
-                                draftStore.setText("请截取当前 Mac 屏幕画面，并用 Markdown 图片语法 ![截屏](/绝对路径.png) 输出给我查看。",
+                            ConversationShortcut(title: "电脑截屏", icon: "desktopcomputer") {
+                                draftStore.setText("请截取当前连接电脑的屏幕画面，并用 Markdown 图片语法输出截图，图片地址使用该电脑上截图文件的完整绝对路径。",
                                                    hostId: hostId, conversationId: conversation.id)
                             }
 
@@ -2225,8 +2225,8 @@ private struct ConversationRunningBanner: View {
         }
         if live.runState == .waitingApproval { return "Antigravity 正在等待审批…" }
         switch live.effectiveProvider {
-        case .codex: return "Codex 正在 Mac 上执行…"
-        case .deepseek: return "DeepSeek 正在 Mac 上执行…"
+        case .codex: return "Codex 正在 电脑上执行…"
+        case .deepseek: return "DeepSeek 正在 电脑上执行…"
         case .antigravity: return "Antigravity 正在思考与执行…"
         }
     }

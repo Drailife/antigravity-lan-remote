@@ -610,7 +610,9 @@ export class Codex {
 
   createConversation(prompt, title, { cwd, model, sandbox = 'workspace-write', target } = {}) {
     const work = resolve(cwd ?? (directory(this.defaultCwd) ? this.defaultCwd : homedir()));
-    if (target === 'desktop' && this.hasDaemonSocket()) {
+    if (target === 'desktop' && !this.hasDaemonSocket())
+      throw new BridgeError(503, 'CODEX_DESKTOP_UNAVAILABLE', '无法连接此电脑的 Codex 桌面服务；未切换为 CLI，请检查桌面服务或明确选择 CLI 新建会话');
+    if (target === 'desktop') {
       const fullPrompt = cwd ? `[工作目录: ${work}]\n\n${prompt}` : prompt;
       const args = [
         'exec', '--remote', 'unix://', '--json', '--color', 'never',
@@ -639,7 +641,9 @@ export class Codex {
     const cwd = directory(session.projectPath) ? session.projectPath : homedir();
     // For Codex Desktop / app-server threads, always resume through the running local daemon
     // (`--remote unix://`) so we don't collide with the daemon's active thread writer lock.
-    if (this.desktopIds.has(id) && this.hasDaemonSocket() && this.bin && !this.closed) {
+    if (this.desktopIds.has(id) && !this.hasDaemonSocket())
+      throw new BridgeError(503, 'CODEX_DESKTOP_UNAVAILABLE', '无法连接此电脑的 Codex 桌面服务，消息未发送；请检查桌面服务连接');
+    if (this.desktopIds.has(id) && this.bin && !this.closed) {
       const remoteArgs = [
         'exec', '--remote', 'unix://', '--json', '--color', 'never',
         ...modelArgs(this.dir, model, true), 'resume', raw, '-',

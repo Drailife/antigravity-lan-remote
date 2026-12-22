@@ -252,3 +252,7 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 ### 主机额度
 
 `GET /api/v1/usage?refresh=1` 强制刷新。响应的 `groups` 保留可用引擎的额度。可选字符串 `agyError` 单独说明 Antigravity 查询失败原因，即使 Codex 有数据也会返回。全部不可用时保留旧字段 `error`。客户端应仅在 Antigravity 视图显示 `agyError`。
+
+### Codex 桌面连接不可用
+
+显式选择桌面端新建，或向已识别的桌面会话续聊时，若桥接无法连接桌面控制套接字，返回 HTTP 503、`CODEX_DESKTOP_UNAVAILABLE`，不启动独立 CLI。用户可明确选择 CLI 新建独立会话。此规则同样适用于当前桥接尚未适配的 Windows 桌面连接方式。

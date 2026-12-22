@@ -86,7 +86,7 @@ struct SettingsView: View {
                     Button {
                         showPairingSheet = true
                     } label: {
-                        Label("添加 / 配对 Mac", systemImage: "qrcode.viewfinder")
+                        Label("添加 / 配对电脑", systemImage: "qrcode.viewfinder")
                     }
                 }
 
@@ -144,7 +144,7 @@ struct SettingsView: View {
                 }
 
                 Section("局域网与远程说明") {
-                    Text("纯局域网无 APNs 模式下，iPhone 退入后台约 30 秒后系统可能挂起 WebSocket。外出脱离 Wi-Fi 时可点击 Mac 右侧网络图标配置公网 VPS（HTTPS/WSS）或 Tailscale 私网备用地址；在公共 Wi-Fi 下建议选择「仅远程 VPS」防止明文探测局域网。")
+                    Text("纯局域网无 APNs 模式下，iPhone 退入后台约 30 秒后系统可能挂起 WebSocket。外出脱离 Wi-Fi 时可点击 设备右侧网络图标配置公网 VPS（HTTPS/WSS）或 Tailscale 私网备用地址；在公共 Wi-Fi 下建议选择「仅远程 VPS」防止明文探测局域网。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -250,7 +250,7 @@ struct HostNetworkSettingsSheet: View {
                 } header: {
                     Text("远程公网服务器（HTTPS / WSS）")
                 } footer: {
-                    Text("远程通道强制使用 HTTPS/WSS，并在 Mac 端运行于隔离远程端口，仅允许已配对设备凭证访问。留空公网地址可关闭远程通道。")
+                    Text("远程通道强制使用 HTTPS/WSS，并在 电脑端运行于隔离远程端口，仅允许已配对设备凭证访问。留空公网地址可关闭远程通道。")
                 }
 
                 Section {
@@ -271,8 +271,8 @@ struct HostNetworkSettingsSheet: View {
                     Text("局域网传输安全（LAN TLS）")
                 } footer: {
                     Text(profile.useTLS
-                         ? "局域网通信已强制使用 HTTPS/WSS 并校验 Mac 专属证书指纹，公共 Wi-Fi 无法劫持或窃取凭证。"
-                         : "连接远程 HTTPS 后会自动同步 Mac 的局域网证书指纹并升级加密。")
+                         ? "局域网通信已强制使用 HTTPS/WSS 并校验 电脑专属证书指纹，公共 Wi-Fi 无法劫持或窃取凭证。"
+                         : "连接远程 HTTPS 后会自动同步 电脑的局域网证书指纹并升级加密。")
                 }
 
                 Section {
@@ -464,7 +464,7 @@ struct PairingSheetView: View {
                     Button {
                         showQRScanner = true
                     } label: {
-                        Label("扫描 Mac 端二维码", systemImage: "qrcode.viewfinder")
+                        Label("扫描 电脑端二维码", systemImage: "qrcode.viewfinder")
                     }
                 }
 
@@ -472,7 +472,7 @@ struct PairingSheetView: View {
                     if discovery.discoveredBridges.isEmpty {
                         HStack {
                             ProgressView()
-                            Text("正在扫描局域网中的 Mac…")
+                            Text("正在扫描局域网中的电脑…")
                                 .foregroundStyle(.secondary)
                         }
                     } else {
@@ -493,7 +493,7 @@ struct PairingSheetView: View {
                 }
 
                 Section("手动输入 / 核对参数") {
-                    TextField("Mac IP 或 Tailscale IP", text: $host)
+                    TextField("电脑 IP 或 Tailscale IP", text: $host)
                         .autocorrectionDisabled()
                     TextField("端口（默认 18765）", text: $portText)
                         .keyboardType(.numberPad)
@@ -511,7 +511,7 @@ struct PairingSheetView: View {
                     }
                 }
             }
-            .navigationTitle("配对 Mac")
+            .navigationTitle("配对电脑")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -537,7 +537,7 @@ struct PairingSheetView: View {
                             tlsFingerprint = tls
                         }
                     } else {
-                        errorMessage = "无法识别配对二维码，请扫描 Mac 端 LAN Remote 二维码。"
+                        errorMessage = "无法识别配对二维码，请扫描 电脑端 LAN Remote 二维码。"
                     }
                 }
             }
@@ -644,7 +644,7 @@ struct RulesEditorView: View {
                     )
                     Task {
                         let ok = await store.saveRules(updated)
-                        statusMessage = ok ? "规则已同步到 Mac。" : (store.lastError ?? "保存失败")
+                        statusMessage = ok ? "规则已同步到电脑。" : (store.lastError ?? "保存失败")
                     }
                 }
             }
@@ -759,7 +759,7 @@ struct BarkSettingsView: View {
                 Button("保存") {
                     Task {
                         let ok = await saveCurrentSettings()
-                        if ok { statusMessage = "Bark 推送配置已同步到 Mac。" }
+                        if ok { statusMessage = "Bark 推送配置已同步到电脑。" }
                     }
                 }
             }

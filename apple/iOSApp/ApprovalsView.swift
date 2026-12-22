@@ -39,7 +39,7 @@ struct ApprovalsView: View {
                         ContentUnavailableView(
                             "暂无待审批操作",
                             systemImage: "checkmark.seal",
-                            description: Text(store.mode == .remote ? "当前处于离开模式，高危或写操作将实时推送到此处。" : "当前处于在桌模式，审批会直接回到 Mac 桌面。")
+                            description: Text(store.mode == .remote ? "当前处于离开模式，高危或写操作将实时推送到此处。" : "当前处于在桌模式，审批会直接回到 电脑桌面。")
                         )
                     } else {
                         ForEach(store.pendingApprovals) { approval in
@@ -65,7 +65,7 @@ struct ApprovalsView: View {
                                         _ = await store.decide(
                                             approvalId: approval.id,
                                             decision: .ask,
-                                            reason: "Deferred to Mac from iPhone"
+                                            reason: "Deferred to desktop from iPhone"
                                         )
                                     }
                                 }
@@ -135,7 +135,7 @@ struct ApprovalsView: View {
                     .fill(connectionColor)
                     .frame(width: 10, height: 10)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(store.hostName.isEmpty ? "未配对 Mac" : store.hostName)
+                    Text(store.hostName.isEmpty ? "未配对电脑" : store.hostName)
                         .font(.headline)
                     Text(connectionDescription)
                         .font(.caption)
@@ -192,11 +192,11 @@ struct ApprovalsView: View {
         case let .connected(endpoint):
             return "\(store.connectionChannelLabel) 已连接 · \(endpoint)"
         case .connecting:
-            return "正在连接 Mac Bridge…"
+            return "正在连接电脑 Bridge…"
         case let .reconnecting(attempt):
             return "重连中（第 \(attempt) 次）…"
         case .disconnected:
-            return store.activeProfile == nil ? "前往「设置」配对 Mac" : "已断开连接"
+            return store.activeProfile == nil ? "前往「设置」配对电脑" : "已断开连接"
         }
     }
 }
@@ -284,7 +284,7 @@ struct ApprovalCardView: View {
                     Button {
                         onDefer()
                     } label: {
-                        Text("Mac")
+                        Text("电脑")
                     }
                     .buttonStyle(.bordered)
                 }
