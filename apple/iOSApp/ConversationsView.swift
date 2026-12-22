@@ -1461,18 +1461,24 @@ private struct SkillPickerSheet: View {
 
 // MARK: - Conversation Detail View
 
-private struct QuickPromptChip: Identifiable {
-    let id: String
-    let label: String
+private struct ConversationShortcut: View {
+    let title: String
     let icon: String
-    let prompt: String
-}
+    let action: () -> Void
 
-private let defaultQuickPrompts: [QuickPromptChip] = [
-    QuickPromptChip(id: "continue", label: "继续", icon: "play.fill", prompt: "继续完成当前任务。"),
-    QuickPromptChip(id: "summary", label: "总结进度", icon: "list.bullet.clipboard", prompt: "简要总结已完成内容、当前进度和下一步计划。"),
-    QuickPromptChip(id: "screenshot", label: "截屏看看", icon: "camera.viewfinder", prompt: "请截取当前 Mac 屏幕画面，并用 Markdown 图片语法 ![截屏](/绝对路径.png) 输出给我查看。"),
-]
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                .foregroundStyle(.primary)
+        }
+        .buttonStyle(.plain)
+    }
+}
 
 private struct PendingImagePreviewTarget: Identifiable {
     let id: UUID
@@ -1486,6 +1492,7 @@ struct ConversationDetailView: View {
     @State private var selectedModel = ""
     @State private var photoPickerItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
+    @State private var screenshotsOnly = false
     @State private var showCameraPicker = false
     @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
@@ -1740,23 +1747,26 @@ struct ConversationDetailView: View {
                     let quotaAccent: Color = conversation.effectiveProvider == .codex ? .mint : .indigo
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(defaultQuickPrompts) { chip in
-                                Button {
-                                    draftStore.setText(chip.prompt, hostId: hostId, conversationId: conversation.id)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: chip.icon)
-                                            .font(.system(size: 10))
-                                        Text(chip.label)
-                                            .font(.caption2.weight(.medium))
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
-                                    .foregroundStyle(.primary)
+                            ConversationShortcut(title: "截取本屏", icon: "iphone") {
+                                guard let image = PendingDraftImage.captureAppWindow() else {
+                                    actionError = "无法截取当前画面，请使用系统截屏后点「插入截图」"
+                                    return
                                 }
-                                .buttonStyle(.plain)
+                                actionError = nil
+                                draftStore.appendImages([image], hostId: hostId, conversationId: conversation.id, maxCount: 4)
+                            }
+                            .accessibilityHint("截取当前手机应用画面并加入草稿")
+                            .disabled(isSending)
+
+                            ConversationShortcut(title: "插入截图", icon: "photo.badge.plus") {
+                                screenshotsOnly = true
+                                showPhotoPicker = true
+                            }
+                            .disabled(isSending)
+
+                            ConversationShortcut(title: "Mac 截屏", icon: "desktopcomputer") {
+                                draftStore.setText("请截取当前 Mac 屏幕画面，并用 Markdown 图片语法 ![截屏](/绝对路径.png) 输出给我查看。",
+                                                   hostId: hostId, conversationId: conversation.id)
                             }
 
                             Button {
@@ -1986,6 +1996,13 @@ struct ConversationDetailView: View {
                             }
                         }
                         Button {
+                            screenshotsOnly = true
+                            showPhotoPicker = true
+                        } label: {
+                            Label("插入手机截图", systemImage: "iphone")
+                        }
+                        Button {
+                            screenshotsOnly = false
                             showPhotoPicker = true
                         } label: {
                             Label("从相册选择", systemImage: "photo.on.rectangle")
@@ -2002,7 +2019,7 @@ struct ConversationDetailView: View {
                         isPresented: $showPhotoPicker,
                         selection: $photoPickerItems,
                         maxSelectionCount: max(1, 4 - pendingImages.count),
-                        matching: .images
+                        matching: screenshotsOnly ? .screenshots : .images
                     )
                     .onChange(of: photoPickerItems) { _, newItems in
                         guard !newItems.isEmpty else { return }
@@ -2017,6 +2034,9 @@ struct ConversationDetailView: View {
                                    let compressed = PendingDraftImage.compress(data) {
                                     loaded.append(compressed)
                                 }
+                            }
+                            if loaded.count < picked.count && targetHost == hostId && targetConv == conversation.id {
+                                actionError = "部分图片加载失败，请重新选择"
                             }
                             draftStore.appendImages(loaded, hostId: targetHost, conversationId: targetConv, maxCount: 4)
                         }

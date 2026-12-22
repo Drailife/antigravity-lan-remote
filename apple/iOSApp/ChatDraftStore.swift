@@ -19,6 +19,27 @@ struct PendingDraftImage: Identifiable {
 
     static func compress(_ rawData: Data, maxDimension: CGFloat = 1800) -> PendingDraftImage? {
         guard let image = UIImage(data: rawData) else { return nil }
+        return compress(image, maxDimension: maxDimension)
+    }
+
+    @MainActor
+    static func captureAppWindow() -> PendingDraftImage? {
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })?.keyWindow,
+              !window.bounds.isEmpty else { return nil }
+        let bounds = window.bounds
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = true
+        format.scale = min(window.traitCollection.displayScale, 1800 / max(bounds.width, bounds.height))
+        var captured = false
+        let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in
+            captured = window.drawHierarchy(in: bounds, afterScreenUpdates: false)
+        }
+        return captured ? compress(image, maxDimension: 1800) : nil
+    }
+
+    private static func compress(_ image: UIImage, maxDimension: CGFloat) -> PendingDraftImage? {
         let size = image.size
         let longest = max(size.width, size.height)
         let finalImage: UIImage
