@@ -327,27 +327,32 @@ private struct CodeBlockCard: View {
 
 // MARK: - Authenticated Image Thumbnails & Native Full-Screen Viewer
 
+private struct SelectedMediaPreview: Identifiable {
+    let id = UUID()
+    let path: String
+    let previewImage: UIImage
+}
+
 struct AuthenticatedImageGrid: View {
     let images: [TranscriptImage]
     let store: ApprovalStore
-    @State private var selectedImage: UIImage?
+    @State private var selectedPreview: SelectedMediaPreview?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(images) { img in
                 AuthenticatedImageThumbnail(path: img.path, store: store) { uiImage in
-                    selectedImage = uiImage
+                    selectedPreview = SelectedMediaPreview(path: img.path, previewImage: uiImage)
                 }
             }
         }
-        .fullScreenCover(isPresented: Binding(
-            get: { selectedImage != nil },
-            set: { if !$0 { selectedImage = nil } }
-        )) {
-            if let uiImage = selectedImage {
-                FullScreenImageViewer(image: uiImage) {
-                    selectedImage = nil
-                }
+        .fullScreenCover(item: $selectedPreview) { item in
+            FullScreenImageViewer(
+                path: item.path,
+                previewImage: item.previewImage,
+                store: store
+            ) {
+                selectedPreview = nil
             }
         }
     }
@@ -412,7 +417,7 @@ private struct AuthenticatedImageThumbnail: View {
             }
         }
         .task(id: path) {
-            if let data = await store.loadMedia(path: path), let decoded = UIImage(data: data) {
+            if let data = await store.loadMedia(path: path, thumbnail: true), let decoded = UIImage(data: data) {
                 uiImage = decoded
             } else {
                 failed = true
@@ -422,13 +427,21 @@ private struct AuthenticatedImageThumbnail: View {
 }
 
 private struct FullScreenImageViewer: View {
-    let image: UIImage
+    let path: String
+    let previewImage: UIImage
+    let store: ApprovalStore
     let onDismiss: () -> Void
 
+    @State private var displayImage: UIImage?
+    @State private var isLoadingHD = true
     @State private var showControls = true
     @State private var isZoomed = false
     @State private var dragOffset: CGSize = .zero
     @State private var showShareSheet = false
+
+    private var activeImage: UIImage {
+        displayImage ?? previewImage
+    }
 
     private var dismissProgress: CGFloat {
         min(1, max(0, abs(dragOffset.height) / 260))
@@ -441,7 +454,7 @@ private struct FullScreenImageViewer: View {
                 .ignoresSafeArea()
 
             ZoomableImageScrollView(
-                image: image,
+                image: activeImage,
                 isZoomed: $isZoomed,
                 onSingleTap: {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -490,12 +503,23 @@ private struct FullScreenImageViewer: View {
 
                         Spacer()
 
-                        Text("\(Int(image.size.width * image.scale)) × \(Int(image.size.height * image.scale))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
+                        HStack(spacing: 6) {
+                            if isLoadingHD {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white)
+                                Text("加载原图…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.9))
+                            } else {
+                                Text("原图 · \(Int(activeImage.size.width * activeImage.scale)) × \(Int(activeImage.size.height * activeImage.scale))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
 
                         Spacer()
 
@@ -526,10 +550,59 @@ private struct FullScreenImageViewer: View {
             }
         }
         .statusBarHidden(!showControls)
+        .task(id: path) {
+            isLoadingHD = true
+            if let hdData = await store.loadMedia(path: path, thumbnail: false),
+               let hdImage = UIImage(data: hdData) {
+                displayImage = hdImage
+            }
+            isLoadingHD = false
+        }
         .sheet(isPresented: $showShareSheet) {
-            ImageShareSheet(items: [image])
+            ImageShareSheet(items: [activeImage])
                 .presentationDetents([.medium, .large])
         }
+    }
+}
+
+private final class ZoomableHostingScrollView: UIScrollView {
+    let imageView = UIImageView()
+    private var lastBoundsSize: CGSize = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = true
+        addSubview(imageView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.size != .zero else { return }
+        if bounds.size != lastBoundsSize {
+            lastBoundsSize = bounds.size
+            zoomScale = 1.0
+            imageView.frame = CGRect(origin: .zero, size: bounds.size)
+            contentSize = bounds.size
+            centerImageView()
+        } else if zoomScale <= minimumZoomScale + 0.01 && imageView.frame.size != bounds.size {
+            imageView.frame = CGRect(origin: .zero, size: bounds.size)
+            contentSize = bounds.size
+            centerImageView()
+        }
+    }
+
+    func centerImageView() {
+        let offsetX = max((bounds.width - contentSize.width) * 0.5, 0)
+        let offsetY = max((bounds.height - contentSize.height) * 0.5, 0)
+        imageView.center = CGPoint(
+            x: contentSize.width * 0.5 + offsetX,
+            y: contentSize.height * 0.5 + offsetY
+        )
     }
 }
 
@@ -542,8 +615,8 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
         Coordinator(isZoomed: $isZoomed, onSingleTap: onSingleTap)
     }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = UIScrollView()
+    func makeUIView(context: Context) -> ZoomableHostingScrollView {
+        let scrollView = ZoomableHostingScrollView()
         scrollView.delegate = context.coordinator
         scrollView.minimumZoomScale = 1.0
         scrollView.maximumZoomScale = 6.0
@@ -552,12 +625,7 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
         scrollView.showsVerticalScrollIndicator = false
         scrollView.backgroundColor = .clear
         scrollView.contentInsetAdjustmentBehavior = .never
-
-        let imageView = UIImageView(image: image)
-        imageView.contentMode = .scaleAspectFit
-        imageView.isUserInteractionEnabled = true
-        scrollView.addSubview(imageView)
-        context.coordinator.imageView = imageView
+        scrollView.imageView.image = image
         context.coordinator.scrollView = scrollView
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
@@ -572,23 +640,21 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
         return scrollView
     }
 
-    func updateUIView(_ scrollView: UIScrollView, context: Context) {
-        guard let imageView = context.coordinator.imageView else { return }
-        if imageView.image !== image {
-            imageView.image = image
-            scrollView.zoomScale = 1.0
-        }
-        if scrollView.bounds.size != .zero && scrollView.zoomScale <= 1.01 {
-            imageView.frame = CGRect(origin: .zero, size: scrollView.bounds.size)
-            scrollView.contentSize = scrollView.bounds.size
+    func updateUIView(_ scrollView: ZoomableHostingScrollView, context: Context) {
+        if scrollView.imageView.image !== image {
+            scrollView.imageView.image = image
+            if scrollView.zoomScale <= 1.01 && scrollView.bounds.size != .zero {
+                scrollView.imageView.frame = CGRect(origin: .zero, size: scrollView.bounds.size)
+                scrollView.contentSize = scrollView.bounds.size
+                scrollView.centerImageView()
+            }
         }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         @Binding var isZoomed: Bool
         let onSingleTap: () -> Void
-        weak var imageView: UIImageView?
-        weak var scrollView: UIScrollView?
+        weak var scrollView: ZoomableHostingScrollView?
 
         init(isZoomed: Binding<Bool>, onSingleTap: @escaping () -> Void) {
             self._isZoomed = isZoomed
@@ -596,7 +662,7 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
+            (scrollView as? ZoomableHostingScrollView)?.imageView
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
@@ -604,13 +670,7 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
             if isZoomed != zoomed {
                 DispatchQueue.main.async { self.isZoomed = zoomed }
             }
-            guard let imageView else { return }
-            let offsetX = max((scrollView.bounds.width - scrollView.contentSize.width) * 0.5, 0)
-            let offsetY = max((scrollView.bounds.height - scrollView.contentSize.height) * 0.5, 0)
-            imageView.center = CGPoint(
-                x: scrollView.contentSize.width * 0.5 + offsetX,
-                y: scrollView.contentSize.height * 0.5 + offsetY
-            )
+            (scrollView as? ZoomableHostingScrollView)?.centerImageView()
         }
 
         @objc func handleSingleTap() {
@@ -618,11 +678,11 @@ private struct ZoomableImageScrollView: UIViewRepresentable {
         }
 
         @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
-            guard let scrollView, let imageView else { return }
+            guard let scrollView else { return }
             if scrollView.zoomScale > 1.05 {
                 scrollView.setZoomScale(1.0, animated: true)
             } else {
-                let point = recognizer.location(in: imageView)
+                let point = recognizer.location(in: scrollView.imageView)
                 let targetScale: CGFloat = 2.8
                 let w = scrollView.bounds.width / targetScale
                 let h = scrollView.bounds.height / targetScale

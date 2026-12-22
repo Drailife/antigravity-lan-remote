@@ -368,12 +368,14 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return await saveRules(current)
     }
 
-    public func loadMedia(path: String) async -> Data? {
-        if let cached = mediaCache[path] { return cached }
+    public func loadMedia(path: String, thumbnail: Bool = false) async -> Data? {
+        let key = (thumbnail ? "thumb:" : "full:") + path
+        if let cached = mediaCache[key] { return cached }
+        if thumbnail, let fullCached = mediaCache["full:" + path] { return fullCached }
         guard let bridge = client else { return nil }
-        guard let bytes = try? await bridge.fetchMedia(path: path), client === bridge else { return nil }
-        if mediaCache.count > 40 { mediaCache.removeAll(keepingCapacity: true) }
-        mediaCache[path] = bytes
+        guard let bytes = try? await bridge.fetchMedia(path: path, thumbnail: thumbnail), client === bridge else { return nil }
+        if mediaCache.count > 60 { mediaCache.removeAll(keepingCapacity: true) }
+        mediaCache[key] = bytes
         return bytes
     }
 
@@ -382,8 +384,9 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         do {
             let uploaded = try await bridge.uploadMedia(data: data, mimeType: mimeType, conversationId: conversationId)
             guard client === bridge else { return nil }
-            if mediaCache.count > 40 { mediaCache.removeAll(keepingCapacity: true) }
-            mediaCache[uploaded.path] = data
+            if mediaCache.count > 60 { mediaCache.removeAll(keepingCapacity: true) }
+            mediaCache["full:" + uploaded.path] = data
+            mediaCache["thumb:" + uploaded.path] = data
             return TranscriptImage(path: uploaded.path, mimeType: uploaded.mimeType)
         } catch {
             lastError = error.localizedDescription

@@ -1,9 +1,11 @@
 import http from 'node:http';
 import https from 'node:https';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { join, relative, isAbsolute } from 'node:path';
+import { promisify } from 'node:util';
 import {
   Auth,
   BridgeError,
@@ -23,6 +25,8 @@ import { loadTls } from './tls.mjs';
 import { Peer, protocols, upgrade } from './ws-server.mjs';
 import { dataDirectory, runtimeFile } from '../../../hooks/pre-tool-use.mjs';
 
+const execFileAsync = promisify(execFile);
+const thumbCacheDir = join(tmpdir(), 'agy-remote-thumbs');
 const notFound = () => new BridgeError(404, 'NOT_FOUND', 'Unknown endpoint');
 const forbidden = () =>
   new BridgeError(403, 'FORBIDDEN_NETWORK', 'Request is outside the permitted network or origin');
@@ -327,7 +331,7 @@ export class Bridge {
       // A device can be revoked while its request body is arriving.
       const actor = auth();
       if (!local && route === 'GET media') {
-        return this.serveMedia(res, url.searchParams.get('path'));
+        return await this.serveMedia(res, url.searchParams.get('path'), url.searchParams.get('variant'));
       }
       if (isMediaUpload) {
         return json(res, 200, this.saveUploadedMedia(body));
@@ -338,7 +342,7 @@ export class Bridge {
       json(res, err instanceof BridgeError ? err.status : 500, errorBody(err));
     }
   }
-  serveMedia(res, rawPath) {
+  async serveMedia(res, rawPath, variant) {
     if (!rawPath || typeof rawPath !== 'string' || !rawPath.startsWith('/')) {
       throw invalid('Invalid media path');
     }
@@ -378,6 +382,37 @@ export class Bridge {
       throw notFound();
     }
     if (!st.isFile() || st.size > 15 * 1024 * 1024) throw invalid('Media file unavailable or too large');
+    if (variant === 'thumb' && extMatch[1] !== 'gif' && st.size > 150 * 1024 && process.platform === 'darwin') {
+      try {
+        mkdirSync(thumbCacheDir, { recursive: true, mode: 0o700 });
+        const key = createHash('sha256')
+          .update(`${real}:${st.size}:${st.mtimeMs}`)
+          .digest('hex')
+          .slice(0, 24);
+        const thumbPath = join(thumbCacheDir, `${key}.jpg`);
+        let thumbExists = false;
+        try {
+          thumbExists = statSync(thumbPath).isFile();
+        } catch {}
+        if (!thumbExists) {
+          await execFileAsync(
+            '/usr/bin/sips',
+            ['-Z', '960', '-s', 'format', 'jpeg', '-s', 'formatOptions', '76', real, '--out', thumbPath],
+            { timeout: 10000 }
+          );
+        }
+        const thumbBytes = readFileSync(thumbPath);
+        res.writeHead(200, {
+          'content-type': 'image/jpeg',
+          'content-length': thumbBytes.length,
+          'cache-control': 'private, max-age=86400',
+          'x-content-type-options': 'nosniff',
+        });
+        return res.end(thumbBytes);
+      } catch {
+        /* Fall back to original image if sips fails. */
+      }
+    }
     const mimeMap = {
       png: 'image/png',
       jpg: 'image/jpeg',

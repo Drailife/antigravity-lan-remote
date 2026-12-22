@@ -285,8 +285,10 @@ public actor LanBridgeClient {
         public let size: Int
     }
 
-    public func fetchMedia(path: String) async throws -> Data {
-        try await data("GET", ["media"], query: [.init(name: "path", value: path)])
+    public func fetchMedia(path: String, thumbnail: Bool = false) async throws -> Data {
+        var query = [URLQueryItem(name: "path", value: path)]
+        if thumbnail { query.append(.init(name: "variant", value: "thumb")) }
+        return try await data("GET", ["media"], query: query)
     }
 
     public func uploadMedia(data imageData: Data, mimeType: String = "image/jpeg", conversationId: String? = nil) async throws -> UploadedMedia {
