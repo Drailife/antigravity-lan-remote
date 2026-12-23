@@ -291,3 +291,25 @@ private let thread = "codex:thread_1234"
         try await client.openDesktopSession(id: "codex:branch_5678", fork: true)
     }
 }
+
+@Test func desktopProjectsMatchRootsAndSendExplicitSelection() async throws {
+    let http = MockHTTP { request in
+        if request.url?.path == "/api/v1/codex-projects" {
+            #expect(request.httpMethod == "GET")
+            return (200, #"{"projects":[{"id":"a","name":"A","roots":["/work","C:\\Work"]},{"id":"b","name":"B","roots":["/work"]},{"id":"c","name":"C","roots":["/work/sub"]}]}"#)
+        }
+        #expect(request.url?.path == "/api/v1/conversations")
+        let body = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
+        #expect(body["codexProject"] == "id:b")
+        #expect(body["cwd"] == "/work")
+        return (200, #"{"conversationId":"codex:created"}"#)
+    }
+    let client = LanBridgeClient(profile: testProfile, httpTransport: http)
+    let projects = try await client.fetchCodexProjects()
+    #expect(CodexProject.matching(projects, cwd: "/work/").map(\.id) == ["a", "b"])
+    #expect(CodexProject.matching(projects, cwd: "/work/sub/test").map(\.id) == ["c"])
+    #expect(CodexProject.matching(projects, cwd: "/workspace").isEmpty)
+    #expect(CodexProject.matching(projects, cwd: #"\\?\c:\WORK\demo"#).map(\.id) == ["a"])
+    let id = try await client.createConversation(prompt: "x", provider: .codex, cwd: "/work", target: "desktop", codexProject: "id:b")
+    #expect(id == "codex:created")
+}

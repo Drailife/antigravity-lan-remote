@@ -264,15 +264,23 @@ public actor LanBridgeClient {
         return result
     }
 
+    public func fetchCodexProjects() async throws -> [CodexProject] {
+        struct Response: Decodable { let projects: [CodexProject] }
+        let response: Response = try await get(["codex-projects"])
+        return response.projects
+    }
+
     @discardableResult
     public func createConversation(prompt: String, title: String? = nil, provider: AgentProvider? = nil,
                                    cwd: String? = nil, sandbox: String? = nil,
-                                   model: String? = nil, target: String? = nil) async throws -> String? {
+                                   model: String? = nil, target: String? = nil,
+                                   codexProject: String? = nil) async throws -> String? {
         struct Created: Decodable { let conversationId: String? }
         var body = ["prompt": prompt]
         body["title"] = title
         body["provider"] = provider?.rawValue
         body["cwd"] = cwd
+        body["codexProject"] = codexProject
         body["sandbox"] = sandbox
         if let model, !model.isEmpty { body["model"] = model }
         if let target, !target.isEmpty { body["target"] = target }

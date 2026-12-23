@@ -612,10 +612,17 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return result.ok
     }
 
+    public func fetchCodexProjects() async -> [CodexProject]? {
+        guard let bridge = client else { return nil }
+        let projects = try? await bridge.fetchCodexProjects()
+        guard client === bridge, !Task.isCancelled else { return nil }
+        return projects
+    }
+
     public func createConversationAndReturnId(
         prompt: String, title: String? = nil, provider: AgentProvider? = nil,
         cwd: String? = nil, sandbox: String? = nil,
-        model: String? = nil, target: String? = nil
+        model: String? = nil, target: String? = nil, codexProject: String? = nil
     ) async -> (ok: Bool, conversationId: String?) {
         guard let bridge = client else { return (false, nil) }
         var createdId: String?
@@ -627,7 +634,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 cwd: cwd,
                 sandbox: sandbox,
                 model: model,
-                target: target
+                target: target,
+                codexProject: codexProject
             )
         }) { id in
             createdId = id

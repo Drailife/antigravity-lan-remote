@@ -893,6 +893,77 @@ private struct NewConversationSheet: View {
     @State private var isCreating = false
     @State private var createError: String?
 
+    @State private var projects: [CodexProject]?
+    @State private var projectChoice: String?
+    @State private var loadingProjects = false
+    @State private var projectRefresh = 0
+    @State private var showProjects = false
+
+    private var usesDesktopProjects: Bool { provider == .codex && target == .desktop }
+    private var projectMatches: [CodexProject] { CodexProject.matching(projects ?? [], cwd: cwd) }
+
+    private var projectSelection: String? {
+        guard usesDesktopProjects, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if let projectChoice { return projectChoice }
+        let matches = projectMatches
+        if matches.count == 1 { return "id:" + matches[0].id }
+        return projects != nil && matches.isEmpty ? "folder" : nil
+    }
+
+    private var folderBinding: Binding<String> {
+        Binding(get: { cwd }, set: { path in
+            if path != cwd { projectChoice = nil }
+            cwd = path
+        })
+    }
+
+    @ViewBuilder private var projectControls: some View {
+        if let projects {
+            if !projects.isEmpty {
+                Button {
+                    showProjects = true
+                } label: {
+                    Label("选择桌面项目", systemImage: "folder.badge.gearshape")
+                }
+            }
+            if !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let matches = projectMatches
+                Picker("归入项目", selection: Binding(
+                    get: { projectSelection ?? "" },
+                    set: { projectChoice = $0.isEmpty ? nil : $0 }
+                )) {
+                    if matches.count > 1 { Text("请选择项目").tag("") }
+                    ForEach(matches) { project in
+                        Text(project.name).tag("id:" + project.id)
+                    }
+                    Text("仅使用文件夹").tag("folder")
+                    if matches.isEmpty {
+                        Text("新建桌面项目").tag("create")
+                    }
+                }
+                .pickerStyle(.menu)
+                if projectSelection == "create" {
+                    Text("发起时将在 Codex 桌面创建「\(ConversationSummary.folderLabel(cwd))」项目。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if matches.count > 1 && projectSelection == nil {
+                    Text("多个项目共用这个文件夹，请选择归属。")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if projectSelection == "folder" {
+                    Text("会话使用此目录，在桌面「最近」中显示。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } else if loadingProjects {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("正在读取桌面项目…").font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            Button("未读取到桌面项目，点此重试") { projectRefresh += 1 }
+                .font(.caption)
+        }
+    }
+
     private var modelOptions: [ModelOption] {
         switch provider {
         case .codex: store.availableModels.codex.filter { target == .cli || !$0.id.hasSuffix(":fast") }
@@ -955,16 +1026,17 @@ private struct NewConversationSheet: View {
                 }
 
                 Section("工作文件夹") {
+                    if usesDesktopProjects { projectControls }
                     HStack {
                         Image(systemName: "folder.fill")
                             .foregroundStyle(.blue)
-                        TextField("选择或输入 电脑文件夹路径", text: $cwd)
+                        TextField("选择或输入电脑文件夹路径", text: folderBinding)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .font(.subheadline)
                         if !cwd.isEmpty {
                             Button {
-                                cwd = ""
+                                folderBinding.wrappedValue = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.tertiary)
@@ -979,7 +1051,7 @@ private struct NewConversationSheet: View {
                                 ForEach(quickFolders) { folder in
                                     let isSelected = cwd == folder.path
                                     Button {
-                                        cwd = folder.path
+                                        folderBinding.wrappedValue = folder.path
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: isSelected ? "checkmark.circle.fill" : "folder")
@@ -1092,7 +1164,23 @@ private struct NewConversationSheet: View {
                     }
                 }
             }
+            .disabled(isCreating)
             .navigationTitle("新建会话")
+            .task(id: "\(store.activeProfile?.id ?? "")/\(usesDesktopProjects)/\(projectRefresh)") {
+                projects = nil
+                projectChoice = nil
+                loadingProjects = usesDesktopProjects
+                guard usesDesktopProjects else { return }
+                let result = await store.fetchCodexProjects()
+                guard !Task.isCancelled else { return }
+                projects = result
+                loadingProjects = false
+            }
+            .onChange(of: store.activeProfile?.id) { _, _ in
+                cwd = ""
+                projects = nil
+                projectChoice = nil
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1117,8 +1205,17 @@ private struct NewConversationSheet: View {
                     cwd = first.path
                 }
             }
+            .sheet(isPresented: $showProjects) {
+                NavigationStack {
+                    DesktopProjectPicker(projects: projects ?? []) { project, root in
+                        cwd = root
+                        projectChoice = "id:" + project.id
+                        createError = nil
+                    }
+                }
+            }
             .sheet(isPresented: $showFolderPicker) {
-                FolderPickerSheet(workspaces: store.workspaces, selectedPath: $cwd)
+                FolderPickerSheet(workspaces: store.workspaces, selectedPath: folderBinding)
             }
             .sheet(isPresented: $showSkillPicker) {
                 SkillPickerSheet(store: store, provider: provider) { skill in
@@ -1152,10 +1249,17 @@ private struct NewConversationSheet: View {
         guard !trimmedPrompt.isEmpty else { return }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if usesDesktopProjects && projectMatches.count > 1 && projectSelection == nil {
+            createError = "多个项目共用此目录，请选择归属或仅使用文件夹。"
+            return
+        }
+        let selection = projectSelection
+        let host = store.activeProfile?.id
         isCreating = true
         createError = nil
         ModelPreferenceStore.setLastModel(selectedModel, forProvider: provider)
         Task {
+            guard host == store.activeProfile?.id else { isCreating = false; return }
             let result = await store.createConversationAndReturnId(
                 prompt: trimmedPrompt,
                 title: trimmedTitle.isEmpty ? nil : trimmedTitle,
@@ -1163,9 +1267,11 @@ private struct NewConversationSheet: View {
                 cwd: trimmedCwd.isEmpty ? nil : trimmedCwd,
                 sandbox: provider == .codex ? sandbox : nil,
                 model: selectedModel.isEmpty ? nil : selectedModel,
-                target: provider == .claude ? "cli" : target.rawValue
+                target: provider == .claude ? "cli" : target.rawValue,
+                codexProject: selection
             )
             isCreating = false
+            guard host == store.activeProfile?.id else { return }
             if result.ok {
                 let targetConv: ConversationSummary?
                 if let newId = result.conversationId {
@@ -1191,9 +1297,50 @@ private struct NewConversationSheet: View {
                     onCreated(targetConv)
                 }
             } else {
+                if selection == "create" { projectRefresh += 1 }
                 createError = store.lastError ?? "发起任务失败，请检查 电脑端连接。"
             }
         }
+    }
+}
+
+private struct DesktopProjectPicker: View {
+    let projects: [CodexProject]
+    let choose: (CodexProject, String) -> Void
+    @State private var search = ""
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List {
+            ForEach(projects) { project in
+                ForEach(project.roots, id: \.self) { root in
+                    if search.isEmpty || project.name.localizedCaseInsensitiveContains(search)
+                        || root.localizedCaseInsensitiveContains(search) {
+                        Button {
+                            choose(project, root)
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(project.name, systemImage: "folder")
+                                    .foregroundStyle(.primary)
+                                Text(root)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(3)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Codex 桌面项目")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("取消") { dismiss() }
+            }
+        }
+        .searchable(text: $search, prompt: "搜索项目或文件夹")
     }
 }
 
