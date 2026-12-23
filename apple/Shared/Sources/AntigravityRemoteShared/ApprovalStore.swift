@@ -691,6 +691,18 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return result
     }
 
+    public func openDesktopSession(id: String, fork: Bool) async -> ConversationSummary? {
+        guard let bridge = client else { return nil }
+        var target: ConversationSummary?
+        _ = await perform(bridge, { try await bridge.openDesktopSession(id: id, fork: fork) }) { row in
+            target = row
+            if fork && !conversations.contains(where: { $0.id == row.id }) {
+                conversations.insert(row, at: 0)
+            }
+        }
+        return target
+    }
+
     public func cancelConversation(id: String, expectedTurnId: String? = nil) async -> Bool {
         guard let bridge = client else { return false }
         return await perform(bridge, { try await bridge.cancelConversation(id: id, expectedTurnId: expectedTurnId) }) { _ in }

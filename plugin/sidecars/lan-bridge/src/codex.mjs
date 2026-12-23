@@ -9,6 +9,7 @@ import { basename, delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { BridgeError, invalid } from './auth.mjs';
+import { openDesktopThread } from './steer.mjs';
 import { redact } from './approvals.mjs';
 
 export function windowsCodexBins(root, arch = process.arch) {
@@ -188,6 +189,15 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
     tail.sessionId = p.session_id;
     tail.source = p.source;
     tail.originator = p.originator;
+    if (typeof p.forked_from_id === 'string' && p.forked_from_id !== raw) {
+      tail.forkedFrom = p.forked_from_id;
+      // 新版 Codex 的分支可能只有父线程引用，第一条追问前没有本地消息。
+      tail.branchNotice = {
+        id: 'cdx_branch_' + raw, conversationId: tail.id, role: 'system', kind: 'text',
+        text: '分支会话已创建。上下文由 Codex 继承，完整历史请查看原会话。',
+        timestamp: mtime.toISOString(),
+      };
+    }
     if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
   } else if (row.type === 'turn_context') {
     if (typeof p.cwd === 'string' && p.cwd.trim()) tail.cwd = p.cwd;
@@ -300,6 +310,7 @@ export class Codex {
     this.summaries = new Map();
     this.transcripts = new Map();
     this.desktopIds = new Set();
+    this.opening = new Set();
     this.rateLimits = new Map();
     this.collabLogDir =
       options.collabLogDir !== undefined
@@ -493,6 +504,7 @@ export class Codex {
     const matching = [];
     for (const t of this.tails.values()) {
       if (t.id !== id || t.filtered) continue;
+      if (t.branchNotice) matching.push({mtimeMs: 0, list: [t.branchNotice]});
       const list = t.items.length ? t.items : (t.fallbackItems ?? []);
       if (list.length) matching.push({ mtimeMs: t.mtimeMs ?? 0, list });
     }
@@ -584,7 +596,7 @@ export class Codex {
         internalCollabPromptRe.test(effectiveFirstUser));
     if (source === 'subagent' || title === 'Guardian review' || isInternalCollab ||
         (sessionId && raw !== sessionId && firstUser === undefined) ||
-        (lastText === undefined && !prev)) {
+        (lastText === undefined && !prev && !tail.forkedFrom)) {
       tail.filtered = true;
       if (source === 'subagent' || title === 'Guardian review' || isInternalCollab) tail.items.length = 0;
       this.forget(id, path);
@@ -612,7 +624,7 @@ export class Codex {
     const cleanTitle = title ? (stripWorkDirPrefix(title) || title) : undefined;
     const cleanFirstUser = effectiveFirstUser ? (stripWorkDirPrefix(effectiveFirstUser) || effectiveFirstUser) : undefined;
     const summary = this.update(id, {
-      title: cleanTitle || prev?.title || cleanFirstUser || firstLine(latestMergedText ?? '') || id,
+      title: cleanTitle || prev?.title || (tail.forkedFrom ? '分支 · ' + (this.titles.get(tail.forkedFrom) || cleanFirstUser || 'Codex') : '') || cleanFirstUser || firstLine(latestMergedText ?? '') || id,
       codexTurnId: isDesktop || this.desktopIds.has(id) ? tail.turnId : undefined,
       projectPath: tail.overrideCwd || tail.cwd || prev?.projectPath || '',
       lastMessagePreview: latestMergedText?.slice(0, 240) ?? prev?.lastMessagePreview ?? '',
@@ -667,6 +679,28 @@ export class Codex {
     return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
   }
 
+  async openDesktopSession(id, action) {
+    if (!['resume', 'fork'].includes(action) || !/^codex:[a-zA-Z0-9_][a-zA-Z0-9_-]{7,79}$/.test(id))
+      throw invalid('无效的桌面会话请求');
+    const source = this.summaries.get(id);
+    if (!source || !this.desktopIds.has(id)) throw invalid('仅支持现有 Codex 桌面会话');
+    if (this.closed || !this.hasDaemonSocket()) throw unavailable('无法连接 Codex 桌面服务');
+    if (this.opening.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', '正在打开会话');
+    this.opening.add(id);
+    try {
+      const raw = await openDesktopThread(join(this.dir, 'app-server-control', 'app-server-control.sock'),
+        id.slice(6), action === 'fork', process.platform === 'win32' ? this.bin : undefined);
+      if (action === 'resume') return this.summaries.get(id) ?? source;
+      const key = 'codex:' + raw;
+      this.desktopIds.add(key);
+      return this.update(key, {
+        title: '分支 · ' + source.title, projectPath: source.projectPath, updatedAt: new Date().toISOString(),
+      });
+    } finally {
+      this.opening.delete(id);
+    }
+  }
+
   async sendMessage(id, text, model) {
     const raw = id.slice(6);
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
@@ -678,8 +712,7 @@ export class Codex {
     if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
     if (this.activeRuns.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', 'Conversation is busy');
     const cwd = directory(session.projectPath) ? session.projectPath : homedir();
-    // For Codex Desktop / app-server threads, always resume through the running local daemon
-    // (`--remote unix://`) so we don't collide with the daemon's active thread writer lock.
+    // 同一守护进程可复用线程，其他桌面进程独占时由用户决定是否分支。
     if (this.desktopIds.has(id) && !this.hasDaemonSocket())
       throw new BridgeError(503, 'CODEX_DESKTOP_UNAVAILABLE', '无法连接此电脑的 Codex 桌面服务，消息未发送；请检查桌面服务连接');
     if (this.desktopIds.has(id) && this.bin && !this.closed) {
@@ -794,6 +827,7 @@ export class Codex {
     this.children.add(child);
     const run = { child, cancelled: false };
     const resume = Boolean(id);
+    const desktopResume = resume && args.includes('--remote');
     const lines = createInterface({ input: child.stdout });
     let stderr = '';
     child.stderr.setEncoding('utf8');
@@ -818,11 +852,20 @@ export class Codex {
       };
       const started = () => doneResolve({ ok: true, conversationId: id, provider: 'codex' });
       const timeout = setTimeout(() => {
-        if (resume) started();
+        if (desktopResume) doneReject(new BridgeError(504, 'CODEX_RESUME_TIMEOUT', '未确认桌面发送结果，请刷新会话后再决定是否重发'));
+        else if (resume) started();
         else doneResolve({ ok: true, provider: 'codex', pending: true });
-      }, resume ? 150 : this.startTimeoutMs);
+      }, resume && !desktopResume ? 150 : this.startTimeoutMs);
 
       if (resume) {
+        // 桌面恢复在握手后仍可能因写入锁失败，等到确认原线程再清空手机草稿。
+        if (desktopResume) lines.on('line', line => {
+          const msg = parse(line);
+          if (msg?.type === 'thread.started' && msg.thread_id === id.slice(6)) {
+            clearTimeout(timeout);
+            started();
+          }
+        });
         this.activeRuns.set(id, run);
         this.update(id, { runState: 'running', updatedAt: new Date().toISOString() });
       } else {
@@ -850,9 +893,12 @@ export class Codex {
       child.once('close', (code, signal) => {
         clearTimeout(timeout);
         this.children.delete(child);
-        const error = redact(stderr.trim() || 'Codex exited: ' + (signal ?? code)).slice(0, 500);
+        const locked = desktopResume && /already has an active writer/i.test(stderr);
+        const error = locked ? '桌面独占此会话，请在右上角选择分支续聊' :
+          redact(stderr.trim() || 'Codex exited: ' + (signal ?? code)).slice(0, 500);
         const failedBeforeStart = !id && settled && code !== 0 && !run.cancelled;
-        if (!id || code !== 0 && !run.cancelled) doneReject(unavailable(error));
+        if (locked) doneReject(new BridgeError(409, 'CODEX_WRITER_BUSY', error));
+        else if (!id || code !== 0 && !run.cancelled) doneReject(unavailable(error));
         else started();
         if (failedBeforeStart && !this.closed) {
           this.emit('task.stopped', {

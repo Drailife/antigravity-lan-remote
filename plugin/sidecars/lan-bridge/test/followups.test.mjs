@@ -164,3 +164,32 @@ test('桌面接管校验轮次、等待中断完成、拒绝重复请求和并�
   assert.equal(interrupts,2);
   assert.equal(sends,1);
 });
+
+test('连接原线程遇到独占不自动分支，显式 fork 必须返回不同 ID', async t => {
+  const {openDesktopThread} = await import('../src/steer.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'fork-'));
+  const path = join(dir, 'test.sock');
+  const server = createServer();
+  t.after(() => { server.close(); rmSync(dir,{recursive:true,force:true}); });
+  let forks = 0;
+  server.on('upgrade', (req,socket) => {
+    upgrade(req,socket);
+    const peer = new Peer(socket, line => {
+      const {method,params,id} = JSON.parse(line);
+      if (method === 'initialized') return;
+      if (method === 'initialize') return peer.send(JSON.stringify({id,result:{}}));
+      assert.deepEqual(params,{threadId:'thread_123',excludeTurns:true});
+      if (method === 'thread/resume')
+        return peer.send(JSON.stringify({id,error:{message:'thread already has an active writer'}}));
+      assert.equal(method,'thread/fork');
+      const target = ++forks === 1 ? 'thread_123' : 'thread_456';
+      peer.send(JSON.stringify({id,result:{thread:{id:target}}}));
+    },()=>{});
+  });
+  server.listen(path);
+  await once(server,'listening');
+  await assert.rejects(openDesktopThread(path,'thread_123',false),{code:'CODEX_WRITER_BUSY'});
+  assert.equal(forks,0);
+  await assert.rejects(openDesktopThread(path,'thread_123',true),{code:'THREAD_OPEN_FAILED'});
+  assert.equal(await openDesktopThread(path,'thread_123',true),'thread_456');
+});

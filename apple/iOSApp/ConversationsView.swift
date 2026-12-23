@@ -1614,6 +1614,10 @@ struct ConversationDetailView: View {
     @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
     @State private var confirmRestart = false
+    @State private var branch: ConversationSummary?
+    @State private var confirmBranch = false
+    @State private var openingThread = false
+    @State private var resumed = false
     @State private var confirmTakeover = false
     @State private var takeoverTurn: String?
     private var delivery: FollowupMode? { liveConversation.followupMode }
@@ -1710,6 +1714,32 @@ struct ConversationDetailView: View {
             : "已切换模型为 \(formattedModelDisplayName(id: newModelId, options: modelOptions))"
         store.appendLocalNotice(conversationId: conversation.id, text: noticeText)
         scrollToBottomTrigger += 1
+    }
+
+    private func openDesktopSession(fork: Bool) {
+        guard !openingThread, !isSending else { return }
+        let host = hostId
+        openingThread = true
+        actionError = nil
+        Task {
+            defer { openingThread = false }
+            let result = await store.openDesktopSession(id: conversation.id, fork: fork)
+            guard host == hostId else { return }
+            guard let result else {
+                actionError = store.lastError ?? "未能连接桌面会话"
+                return
+            }
+            if !fork {
+                resumed = true
+                return
+            }
+            let draft = currentDraft
+            if !draftStore.draft(hostId: host, conversationId: result.id).hasContent {
+                draftStore.setText(draft.text, hostId: host, conversationId: result.id)
+                draftStore.appendImages(draft.images, hostId: host, conversationId: result.id)
+            }
+            branch = result
+        }
     }
 
     private func sendDraft(mode: FollowupMode?) {
@@ -2223,7 +2253,7 @@ struct ConversationDetailView: View {
                             .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
                     )
 
-                    let canSend = store.canAttemptSend && currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
+                    let canSend = !openingThread && store.canAttemptSend && currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
                     Button {
                         if delivery == .restart { confirmRestart = true }
                         else { sendDraft(mode: delivery) }
@@ -2256,6 +2286,18 @@ struct ConversationDetailView: View {
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if liveConversation.codexDesktop == true {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button("连接原会话", systemImage: "link") { openDesktopSession(fork: false) }
+                        Button("分支续聊", systemImage: "arrow.triangle.branch") { confirmBranch = true }
+                    } label: {
+                        Image(systemName: openingThread ? "hourglass" : "arrow.triangle.branch")
+                    }
+                    .accessibilityLabel("接管与分支续聊")
+                    .disabled(openingThread || isSending)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     showProjectFiles = true
@@ -2265,6 +2307,20 @@ struct ConversationDetailView: View {
                 }
                 .accessibilityLabel("查看项目文件")
             }
+        }
+        .navigationDestination(item: $branch) { target in
+            AnyView(ConversationDetailView(store: store, draftStore: draftStore, conversation: target))
+        }
+        .alert("已连接原会话", isPresented: $resumed) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("未发送消息，未中断任务。")
+        }
+        .alert("创建分支继续聊？", isPresented: $confirmBranch) {
+            Button("分支续聊") { openDesktopSession(fork: true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("复制已保存的上下文和当前草稿，不自动发送。原任务会继续运行，两个会话可能修改同一目录。")
         }
         .sheet(isPresented: $showProjectFiles) {
             ProjectFilesSheet(store: store, initialPath: conversation.projectPath)

@@ -254,6 +254,16 @@ public actor LanBridgeClient {
         _ = try await data("POST", ["conversations", conversationId, delivery == nil ? "messages" : "followup"], body: BridgeCoding.encoder().encode(body))
     }
 
+    public func openDesktopSession(id: String, fork: Bool) async throws -> ConversationSummary {
+        let body = try BridgeCoding.encoder().encode(["action": fork ? "fork" : "resume"])
+        let response = try await data("POST", ["conversations", id, "desktop-session"], body: body)
+        let result = try BridgeCoding.decoder().decode(ConversationSummary.self, from: response)
+        guard result.codexDesktop == true, result.id.hasPrefix("codex:"), (result.id != id) == fork else {
+            throw BridgeClientError.invalidRequest("目标会话不匹配，请刷新会话列表")
+        }
+        return result
+    }
+
     @discardableResult
     public func createConversation(prompt: String, title: String? = nil, provider: AgentProvider? = nil,
                                    cwd: String? = nil, sandbox: String? = nil,

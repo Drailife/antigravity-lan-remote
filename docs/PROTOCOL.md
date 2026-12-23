@@ -270,6 +270,15 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 
 旧版 `queue` 和 `clear` 请求会被拒绝。Antigravity 桌面任务运行时不接受追加，空闲后需手动发送。
 
+### 连接与分支续聊
+
+已配对客户端调用 `POST /api/v1/conversations/{id}/desktop-session`，仅接受已知 Codex 桌面会话。请求体必须显式指定 `action`，成功返回目标 `ConversationSummary`。
+
+- `{"action":"resume"}` 通过本机 `thread/resume` 连接原线程，返回的 ID 必须和请求一致。不发送消息、不发出停止请求。
+- `{"action":"fork"}` 在用户确认后通过 `thread/fork` 创建继承上下文的新线程。返回不同的 ID，原线程继续保留。手机只复制草稿，用户手动发送。超时请刷新列表核对，重复请求可能创建多个分支。
+
+桌面进程独占写入时恢复请求返回 409 `CODEX_WRITER_BUSY`，不删除锁、不结束进程、不自动分支。桌面续聊等待 CLI 确认线程，超时返回 504 `CODEX_RESUME_TIMEOUT`，客户端应保留草稿并核对实际结果。
+
 ### 停止 Codex 桌面轮次
 
 已配对设备向 `POST /api/v1/conversations/{id}/cancel` 提交 `{"expectedTurnId":"当前轮次 ID"}`。桥接先比对会话摘要，再通过本机 Codex 的 `thread/turns/list` 检查最新一轮确为该 ID 且正在执行。调用 `turn/interrupt` 后须在 5 秒的控制请求期限内确认同一轮变为 `interrupted`，才返回 `cancelled: true`。不带此字段的原有取消流程保持不变。

@@ -261,6 +261,10 @@ function harness(t, extra = {}) {
       input, args, cwd: process.cwd(), home: process.env.CODEX_HOME
     }) + '\\n');
     if (input === 'early') fail();
+    if (input === 'writer-lock') {
+      setTimeout(() => { console.error('thread already has an active writer'); process.exit(1); }, 220);
+      return;
+    }
     if (args[1] !== 'resume') setTimeout(() => {
       console.log('not JSON');
       process.stdout.write('{"type":"thread.');
@@ -602,4 +606,38 @@ test('never-before-seen historical Codex rollout does not replay old task.stoppe
   );
   c.scan();
   assert.equal(events.filter((e) => e.type === 'task.stopped').length, 0);
+});
+
+test('桌面恢复等待真实线程事件，迟到的写入锁错误不得返回发送成功', async t => {
+  const { request, path, c, calls } = harness(t);
+  writeFileSync(path, jsonl(meta(raw,{source:'vscode'}),user,done));
+  c.scan();
+  c.codex.hasDaemonSocket = () => true;
+  const res = await request(messages,{text:'writer-lock'});
+  error(res,409,'CODEX_WRITER_BUSY');
+  assert.equal(calls().length,1);
+  assert.equal(c.codex.activeRuns.size,0);
+});
+
+test('分支接口必须配对并显式选择，不能操作非桌面会话', async t => {
+  const { request, path, c, calls } = harness(t);
+  writeFileSync(path,jsonl(meta(),user,done));
+  c.scan();
+  const url = 'conversations/' + encodeURIComponent(id) + '/desktop-session';
+  assert.equal((await request(url,{action:'fork'},'lan',false)).status,401);
+  assert.equal((await request(url,{action:'fork'})).status,400);
+  c.codex.desktopIds.add(id);
+  assert.equal((await request(url,{action:'force'})).status,400);
+  assert.equal(calls().length,0);
+});
+
+test('仅引用父线程的空分支重启扫描后仍可续聊', t => {
+  const { c, path } = harness(t);
+  writeFileSync(path,jsonl(meta(raw,{source:'vscode',forked_from_id:'parent_123'})));
+  c.scan();
+  assert.equal(c.codex.summaries.get(id).codexDesktop,true);
+  assert.match(c.transcript(id)[0].text,/分支/);
+  appendFileSync(path,jsonl(user,reply));
+  c.scan();
+  assert.equal(c.transcript(id).at(-1).text,'reply');
 });

@@ -14,7 +14,11 @@ export function interrupt(socketPath, threadId, expectedTurnId, proxyBin) {
   return control(socketPath, threadId, expectedTurnId, null, proxyBin, true);
 }
 
-function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping) {
+export function openDesktopThread(socketPath, threadId, fork, proxyBin) {
+  return control(socketPath, threadId, null, null, proxyBin, false, fork ? 'thread/fork' : 'thread/resume');
+}
+
+function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping, threadMethod) {
   return new Promise((resolve, reject) => {
     const key = randomBytes(16).toString('base64');
     const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
@@ -35,8 +39,8 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping)
     }});
     let socket, finished = false;
     let poll;
-    const timer = setTimeout(() => finish(stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试'), stopping ? 5000 : 10000);
-    function finish(error) {
+    const timer = setTimeout(() => finish(threadMethod ? '连接超时，请先刷新会话列表确认结果' : stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试'), stopping ? 5000 : 10000);
+    function finish(error, value, code) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
@@ -44,7 +48,8 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping)
       socket?.destroy();
       req.destroy();
       child?.kill();
-      if (error) reject(new BridgeError(409, stopping ? 'INTERRUPT_FAILED' : 'STEER_FAILED', error));
+      if (error) reject(new BridgeError(409, code ?? (threadMethod ? 'THREAD_OPEN_FAILED' : stopping ? 'INTERRUPT_FAILED' : 'STEER_FAILED'), error));
+      else if (threadMethod) resolve(value);
       else resolve(stopping ? { ok: true, cancelled: true } : { ok: true, steered: true });
     }
     const offline = () => finish('无法连接 Codex 桌面服务');
@@ -65,6 +70,22 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping)
         let msg;
         try { msg = JSON.parse(raw); } catch { return offline(); }
         if (finished || msg.method || msg.id !== requestId) return;
+        if (threadMethod) {
+          if (msg.error) {
+            if (/already has an active writer/i.test(msg.error.message))
+              return finish('桌面独占此会话，可选择分支续聊', null, 'CODEX_WRITER_BUSY');
+            return finish('Codex 未能打开会话，请检查桌面服务和版本');
+          }
+          if (msg.id === 1) {
+            peer.send(JSON.stringify({ method: 'initialized' }));
+            return send(threadMethod, { threadId, excludeTurns: true });
+          }
+          const id = msg.result?.thread?.id;
+          if (typeof id !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_-]{7,79}$/.test(id) ||
+              (threadMethod === 'thread/fork' ? id === threadId : id !== threadId))
+            return finish('未确认目标会话，请刷新列表');
+          return finish(null, id);
+        }
         if (stopping) {
           if (msg.error || !msg.result) return finish('桌面未确认中断，请检查任务状态与 Codex 版本');
           if (msg.id === 1) {

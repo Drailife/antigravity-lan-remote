@@ -663,6 +663,10 @@ export class Bridge {
       }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'archive')
         return this.conversations.archiveConversation(id);
+      if (!admin && parts[0] === 'POST conversations' && parts[2] === 'desktop-session') {
+        if (!this.conversations.codex) throw invalid('Codex 桌面服务不可用');
+        return this.conversations.codex.openDesktopSession(id, body.action);
+      }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'followup') {
         if (!body.delivery) throw invalid('Missing delivery mode');
         return this.conversations.sendMessage(id, body.text, { model: body.model, images: body.images, delivery: body.delivery, expectedTurnId: body.expectedTurnId });

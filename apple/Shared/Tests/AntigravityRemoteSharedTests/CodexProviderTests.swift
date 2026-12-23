@@ -275,3 +275,19 @@ private let thread = "codex:thread_1234"
     item.runState = .idle
     #expect(item.desktopTurn == nil)
 }
+
+@Test func desktopSessionRequiresExplicitForkAndValidatesIdentity() async throws {
+    let http = MockHTTP { req in
+        #expect(req.url?.lastPathComponent == "desktop-session")
+        #expect(req.httpMethod == "POST")
+        let body = try JSONDecoder().decode([String:String].self, from: req.httpBody!)
+        let target = body["action"] == "fork" ? "codex:branch_5678" : thread
+        return (200, #"{"id":"\#(target)","provider":"codex","codexDesktop":true,"title":"Test","runState":"idle","pendingApprovalCount":0,"updatedAt":"2026-12-08T07:10:00Z"}"#)
+    }
+    let client = LanBridgeClient(profile: testProfile, platform: "ios", httpTransport: http)
+    #expect(try await client.openDesktopSession(id: thread, fork: false).id == thread)
+    #expect(try await client.openDesktopSession(id: thread, fork: true).id == "codex:branch_5678")
+    await #expect(throws: BridgeClientError.self) {
+        try await client.openDesktopSession(id: "codex:branch_5678", fork: true)
+    }
+}
