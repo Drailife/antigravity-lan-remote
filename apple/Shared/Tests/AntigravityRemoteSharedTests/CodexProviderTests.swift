@@ -191,3 +191,26 @@ private let thread = "codex:thread_1234"
     store.disconnect()
     #expect(!store.canAttemptSend)
 }
+
+@MainActor @Test func switchingHostClearsPreviousModelChoices() async {
+    let http = MockHTTP { request in
+        if request.url?.path == "/api/v1/models" {
+            return (200, #"{"antigravity":[],"codex":[{"id":"old-host-model","label":"Old host"}]}"#)
+        }
+        if request.url?.path == "/api/v1/workspaces" { return (200, #"{"workspaces":[]}"#) }
+        return (404, "{}")
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, _ in
+        LanBridgeClient(profile: p, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    await store.refreshModelsAndWorkspaces()
+    #expect(store.availableModels.codex.count == 1)
+    var other = testProfile
+    other.id = "other-host"
+    store.connect(profile: other)
+    #expect(store.availableModels.codex.isEmpty)
+    #expect(store.workspaces.isEmpty)
+    #expect(store.quotaUsage == nil)
+    store.disconnect()
+}

@@ -372,6 +372,14 @@ struct ConversationsView: View {
                     .disabled(store.activeProfile == nil)
                 }
             }
+            .task(id: store.activeProfile?.id) {
+                guard store.activeProfile != nil else { return }
+                // 切换设备即发起 HTTP 刷新，不等待实时连接建立。
+                async let stateTask: Void = store.refreshAll()
+                async let quotaTask: Void = store.refreshQuota(force: true)
+                async let metaTask: Void = store.refreshModelsAndWorkspaces(force: true)
+                _ = await (stateTask, quotaTask, metaTask)
+            }
             .task(id: store.connectionState) {
                 if case .connected = store.connectionState {
                     async let quotaTask: Void = store.refreshQuota()

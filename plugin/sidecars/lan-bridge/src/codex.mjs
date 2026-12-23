@@ -600,8 +600,10 @@ export class Codex {
     }
   }
 
-  hasDaemonSocket() {
+  hasDaemonSocket(platform = process.platform) {
     try {
+      // Windows AF_UNIX 端点可被原生 CLI 使用，但 Node stat 可能返回 EACCES。
+      if (platform === 'win32') return readdirSync(join(this.dir, 'app-server-control')).includes('app-server-control.sock');
       return statSync(join(this.dir, 'app-server-control', 'app-server-control.sock')).isSocket();
     } catch {
       return false;

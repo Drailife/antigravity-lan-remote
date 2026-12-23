@@ -570,3 +570,15 @@ test('桌面连接缺失拒绝新建和续聊，CLI 仍可显式选择', async t
   c.createConversation('你好', '', { target: 'desktop' });
   assert.ok(calls[1][0].includes('--remote'));
 });
+
+test('Windows 控制端点通过目录枚举发现，不以 Node stat 的 socket 类型判定', t => {
+  const { dir } = fixture(t);
+  const c = new Codex({ codexDir: dir, codexBin: false, emit: () => {} });
+  t.after(() => c.close());
+  assert.equal(c.hasDaemonSocket('win32'), false);
+  mkdirSync(join(dir, 'app-server-control'));
+  assert.equal(c.hasDaemonSocket('win32'), false);
+  writeFileSync(join(dir, 'app-server-control', 'app-server-control.sock'), '');
+  assert.equal(c.hasDaemonSocket('win32'), true);
+  assert.equal(c.hasDaemonSocket('darwin'), false);
+});

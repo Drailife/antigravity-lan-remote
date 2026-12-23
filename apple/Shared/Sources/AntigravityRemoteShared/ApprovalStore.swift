@@ -206,6 +206,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         notificationSettings = nil
         inFlightApprovalIds = []
         quotaUsage = nil
+        isLoadingQuota = false
+        availableModels = AvailableModels()
         workspaces = []
         mediaCache.removeAll()
         activeTranscriptIds.removeAll()
@@ -629,7 +631,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public func refreshQuota(force: Bool = false) async {
         guard let bridge = client else { return }
         isLoadingQuota = true
-        defer { isLoadingQuota = false }
+        defer { if client === bridge { isLoadingQuota = false } }
         if let usage = try? await bridge.fetchUsage(refresh: force), client === bridge {
             if quotaUsage != usage {
                 quotaUsage = usage
