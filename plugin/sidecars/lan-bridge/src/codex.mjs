@@ -9,7 +9,8 @@ import { basename, delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { BridgeError, invalid } from './auth.mjs';
-import { openDesktopThread } from './steer.mjs';
+import { openDesktopThread, projectSession } from './steer.mjs';
+import { projectPathKey, listProjects, startInProject } from './codex-projects.mjs';
 import { redact } from './approvals.mjs';
 
 export function windowsCodexBins(root, arch = process.arch) {
@@ -484,7 +485,10 @@ export class Codex {
       runState: 'idle', updatedAt: new Date().toISOString(), ...prev, ...patch,
     };
     summary.codexDesktop = this.desktopIds.has(id);
-    if (this.projectRows) Object.assign(summary, desktopGroup(this.projectRows, id.slice(6), summary.projectPath || ''));
+    const assignment = this.threadProjects?.get(id.slice(6));
+    if (assignment) Object.assign(summary, assignment);
+    else if (this.projectRows && summary.desktopProjectId === undefined)
+      Object.assign(summary, desktopGroup(this.projectRows, id.slice(6), summary.projectPath || ''));
     if (summary.pendingApprovalCount > 0) summary.runState = 'waiting_approval';
     this.summaries.set(id, summary);
     if (JSON.stringify(prev) !== JSON.stringify(summary)) this.emit('conversation.updated', summary);
@@ -527,13 +531,17 @@ export class Codex {
     try {
       const db = join(this.dir, 'state_5.sqlite');
       accessSync(db);
-      const sql = `SELECT p.id,p.name,t.id AS thread,NULL AS path FROM projects p
-        JOIN threads t ON t.project_id=p.id WHERE t.archived=0
+      const sql = `SELECT p.id,p.name,t.id AS thread,NULL AS path FROM threads t
+        LEFT JOIN projects p ON t.project_id=p.id WHERE t.archived=0
         UNION ALL SELECT p.id,p.name,NULL,r.path FROM projects p JOIN project_roots r ON p.id=r.project_id
         ORDER BY 4`;
       const stdout = await readProjectRows(db, sql);
       if (this.closed) return;
-      this.projectRows = JSON.parse(stdout || '[]').sort((a,b) => (b.path?.length || 0) - (a.path?.length || 0));
+      const rows = JSON.parse(stdout || '[]');
+      this.threadProjects = new Map(rows.filter(r => r.thread).map(r => [r.thread, {
+        desktopProjectId: r.id ?? '', desktopProjectName: r.name ?? '最近',
+      }]));
+      this.projectRows = rows.filter(r => r.path).sort((a,b) => (b.path?.length || 0) - (a.path?.length || 0));
       for (const id of this.summaries.keys()) this.update(id, {});
     } catch { /* 旧版数据库或无 sqlite3 时保留目录分组 */ }
   }
@@ -659,17 +667,47 @@ export class Codex {
     }
   }
 
-  createConversation(prompt, title, { cwd, model, sandbox = 'workspace-write', target } = {}) {
+  runProjectSession(steps) {
+    if (this.closed || !this.hasDaemonSocket()) throw unavailable();
+    return projectSession(join(this.dir, 'app-server-control', 'app-server-control.sock'),
+      process.platform === 'win32' ? this.bin : undefined, steps);
+  }
+
+  listDesktopProjects() {
+    return this.runProjectSession(listProjects());
+  }
+
+  async startDesktopProject(prompt, title, cwd, choice, model) {
+    // 与桌面续聊共用模型白名单和 Fast 校验，桌面服务负责默认权限。
+    modelArgs(this.dir, model, true);
+    const [, slug, effort] = model?.startsWith('cx:') ? model.split(':') : [null, model];
+    const { thread, project, turn } = await this.runProjectSession(
+      startInProject({ cwd, choice, prompt, model: slug, effort }));
+    const id = 'codex:' + thread.id;
+    this.desktopIds.add(id);
+    const running = turn.status === 'inProgress';
+    this.update(id, {
+      title: redact(title || firstLine(prompt)), projectPath: cwd,
+      desktopProjectId: project?.id ?? '', desktopProjectName: project?.name ?? '最近',
+      lastMessagePreview: redact(prompt).slice(0, 240), updatedAt: new Date().toISOString(),
+      ...(this.summaries.has(id) ? {} : { runState: running ? 'running' : 'idle', codexTurnId: running ? turn.id : undefined }),
+    });
+    return { ok: true, conversationId: id, provider: 'codex' };
+  }
+
+  createConversation(prompt, title, { cwd, model, sandbox = 'workspace-write', target, codexProject } = {}) {
+    if (codexProject !== undefined && (!cwd || target !== 'desktop' || typeof codexProject !== 'string'))
+      throw invalid('桌面项目需要指定工作目录');
     const work = resolve(cwd ?? (directory(this.defaultCwd) ? this.defaultCwd : homedir()));
     if (target === 'desktop' && !this.hasDaemonSocket())
       throw new BridgeError(503, 'CODEX_DESKTOP_UNAVAILABLE', '无法连接此电脑的 Codex 桌面服务；未切换为 CLI，请检查桌面服务或明确选择 CLI 新建会话');
     if (target === 'desktop') {
-      const fullPrompt = cwd ? `[工作目录: ${work}]\n\n${prompt}` : prompt;
+      if (cwd) return this.startDesktopProject(prompt, title, work, codexProject ?? 'auto', model);
       const args = [
         'exec', '--remote', 'unix://', '--json', '--color', 'never',
         ...modelArgs(this.dir, model, true), '-',
       ];
-      return this.launch(args, work, fullPrompt, {
+      return this.launch(args, work, prompt, {
         title: redact(title || firstLine(prompt)),
         markDesktop: true,
       });
@@ -980,12 +1018,6 @@ export async function readProjectRows(db, sql, windows = process.platform === 'w
     } catch { /* 兼容没有 node:sqlite 的旧版 Node */ }
   }
   return (await execFileAsync('sqlite3', ['-readonly','-json',db,sql], options)).stdout;
-}
-
-function projectPathKey(input) {
-  const path = input.replace(/^\\\\\?\\/, '');
-  if (!/^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(path)) return path;
-  return path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
 }
 
 export function desktopGroup(rows, raw, cwd) {

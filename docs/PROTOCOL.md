@@ -250,7 +250,20 @@ stateDiagram-v2
 
 模型列表从本机 models_cache.json 读取可见项，缺失时沿用静态列表。客户端原样回传模型 ID。组合 ID 为 `cx:<模型>:<强度>[:fast]`，Light 对应 low。Fast 仅用于支持该档位的 CLI 会话，会增加用量。桌面端仅传模型和强度，速度继承服务端设置。
 
-Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读查询本机 state_5.sqlite，优先采用线程的项目归属，否则按最长项目根目录匹配。返回 `desktopProjectId` 和 `desktopProjectName`，空 ID 表示「最近」。缺少字段时仍按 projectPath 分组，实际执行目录不变。
+Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读查询本机 state_5.sqlite，以已保存的线程项目归属为准，明确为空时显示「最近」，尚无记录时才按项目根目录匹配。返回 `desktopProjectId` 和 `desktopProjectName`，空 ID 表示「最近」。缺少字段时仍按 projectPath 分组，实际执行目录不变。
+
+### 在 Codex 桌面项目中新建
+
+已配对客户端或本机管理员访问 `GET /api/v1/codex-projects`，返回 `{"projects":[{"id":"...","name":"项目名称","roots":["/work"]}]}`。经本机 Codex 实验性 `project/list` 分页获取，省略没有目录的项目。
+
+`POST /api/v1/conversations` 选择 `provider=codex`、`target=desktop` 且指定 `cwd` 时可传字符串 `codexProject`。
+
+- `auto`（默认）按路径边界选择最长项目根。同一层级多个项目需明确选择，未命中仅使用目录。
+- `id:<项目 ID>` 指定真实项目。工作目录可以是该项目的任意根目录或其子目录。
+- `folder` 仅指定工作目录，不关联桌面项目。
+- `create` 仅在没有匹配项目时调用 `project/create`，使用文件夹名并按路径生成幂等键。创建后会话失败时项目可能已经存在，请刷新再选。
+
+桥接在同一连接内用 `thread/start` 传递工作目录和项目 ID，核对两者后才用 `turn/start` 发送一次首条消息。超时或桌面未确认返回 409 `CODEX_PROJECT_FAILED`，先刷新项目和会话，避免重复发送。未选择目录时仍使用默认桌面新建方式。不会写入桌面数据库或调整历史会话。
 
 ### 技能菜单
 

@@ -641,3 +641,25 @@ test('仅引用父线程的空分支重启扫描后仍可续聊', t => {
   c.scan();
   assert.equal(c.transcript(id).at(-1).text,'reply');
 });
+
+test('桌面项目接口需要配对，新建后立刻使用真实项目，不另起 CLI', async t => {
+  const {request, c, dir, calls} = harness(t);
+  const project = { id:'root', name:'远程控制', roots:[{path:dir}] };
+  c.codex.hasDaemonSocket = () => true;
+  c.codex.runProjectSession = async steps => {
+    assert.equal(steps.next().value.method, 'project/list');
+    const first = steps.next({data:[project]});
+    if (first.done) return first.value;
+    assert.equal(first.value.params.projectId,'root');
+    const thread={id:raw, cwd:dir, projectId:'root'};
+    assert.equal(steps.next({thread}).value.method,'turn/start');
+    return steps.next({turn:{id:'turn_1',status:'inProgress'}}).value;
+  };
+  assert.equal((await request('codex-projects',undefined,'lan',false)).status,401);
+  const list = await request('codex-projects');
+  assert.deepEqual(list.data.projects,[{...project,roots:[dir]}]);
+  assert.deepEqual(await request(create,{...task,target:'desktop',cwd:dir,codexProject:'id:root'}),ok);
+  assert.equal(c.codex.summaries.get(id).desktopProjectId,'root');
+  assert.equal(c.codex.summaries.get(id).codexTurnId,'turn_1');
+  assert.equal(calls().length,0);
+});

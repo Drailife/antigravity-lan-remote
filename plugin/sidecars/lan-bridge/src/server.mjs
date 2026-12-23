@@ -606,6 +606,9 @@ export class Bridge {
       }
     }
     switch (route) {
+      case 'GET codex-projects':
+        if (!this.conversations.codex) throw new BridgeError(503, 'CODEX_UNAVAILABLE', 'Codex 不可用');
+        return { projects: await this.conversations.codex.listDesktopProjects() };
       case 'POST ws-ticket':
         return this.auth.issueWsTicket({ ...actor, ttlMs: admin ? 30000 : 15000 });
       case 'PUT mode': {

@@ -18,7 +18,12 @@ export function openDesktopThread(socketPath, threadId, fork, proxyBin) {
   return control(socketPath, threadId, null, null, proxyBin, false, fork ? 'thread/fork' : 'thread/resume');
 }
 
-function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping, threadMethod) {
+// 项目操作在同一个官方连接内依次执行，先核实新线程，再发送首条消息。
+export function projectSession(socketPath, proxyBin, steps) {
+  return control(socketPath, null, null, null, proxyBin, false, null, steps);
+}
+
+function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping, threadMethod, steps) {
   return new Promise((resolve, reject) => {
     const key = randomBytes(16).toString('base64');
     const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
@@ -40,8 +45,13 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
     let socket, finished = false;
     let poll;
     // Windows 桌面服务可能已创建分支，经过十多秒才通过 CLI 代理返回 ID。
-    const timeoutMs = stopping ? 5000 : threadMethod && proxyBin ? 30000 : 10000;
-    const timer = setTimeout(() => finish(threadMethod ? '连接超时，请先刷新会话列表确认结果' : stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试'), timeoutMs);
+    const timeoutMs = steps ? 40000 : stopping ? 5000 : threadMethod && proxyBin ? 30000 : 10000;
+    const timedOut = steps ? '桌面请求超时，请刷新列表确认结果后再重试'
+      : threadMethod ? '连接超时，请先刷新会话列表确认结果'
+      : stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试';
+    const failure = steps ? 'CODEX_PROJECT_FAILED' : threadMethod ? 'THREAD_OPEN_FAILED'
+      : stopping ? 'INTERRUPT_FAILED' : 'STEER_FAILED';
+    const timer = setTimeout(() => finish(timedOut), timeoutMs);
     function finish(error, value, code) {
       if (finished) return;
       finished = true;
@@ -50,8 +60,8 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
       socket?.destroy();
       req.destroy();
       child?.kill();
-      if (error) reject(new BridgeError(409, code ?? (threadMethod ? 'THREAD_OPEN_FAILED' : stopping ? 'INTERRUPT_FAILED' : 'STEER_FAILED'), error));
-      else if (threadMethod) resolve(value);
+      if (error) reject(new BridgeError(409, code ?? failure, error));
+      else if (threadMethod || steps) resolve(value);
       else resolve(stopping ? { ok: true, cancelled: true } : { ok: true, steered: true });
     }
     const offline = () => finish('无法连接 Codex 桌面服务');
@@ -72,6 +82,25 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
         let msg;
         try { msg = JSON.parse(raw); } catch { return offline(); }
         if (finished || msg.method || msg.id !== requestId) return;
+        if (steps) {
+          if (msg.error || !msg.result) {
+            const reason = {
+              'project/list': '无法读取 Codex 项目，请检查桌面服务版本',
+              'project/create': '创建项目失败，请刷新桌面项目列表',
+              'thread/start': '桌面未能在指定项目或目录新建会话',
+              'turn/start': '桌面未确认发送，请刷新会话后再试',
+            };
+            return finish(reason[pendingMethod] ?? 'Codex 桌面服务初始化失败');
+          }
+          if (msg.id === 1) peer.send(JSON.stringify({ method: 'initialized' }));
+          try {
+            const { done, value } = steps.next(msg.result);
+            if (done) return finish(null, value);
+            return send(value.method, value.params);
+          } catch (err) {
+            return finish(err instanceof BridgeError ? err.message : '无法确认桌面项目，请刷新后重试');
+          }
+        }
         if (threadMethod) {
           if (msg.error) {
             if (/already has an active writer/i.test(msg.error.message))
@@ -116,6 +145,7 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
         else finish('未确认引导结果，请检查当前会话');
       }, offline, true);
       peer.send(JSON.stringify({ id: 1, method: 'initialize', params: {
+        ...(steps ? { capabilities: { experimentalApi: true } } : {}),
         clientInfo: {name:'lan_remote', version:'1.0.0'},
       }}));
       if (head.length) peer.receive(head);
