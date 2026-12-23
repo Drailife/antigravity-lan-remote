@@ -517,6 +517,7 @@ private struct ConversationsTopControls: View {
     @Bindable var store: ApprovalStore
     @Binding var filter: ProviderFilter
     @Binding var selectedTab: Int
+    @AppStorage("serviceStatusExpanded") private var serviceStatusExpanded = false
     let onOpenQuota: (QuotaProviderTab) -> Void
 
     private var pendingActionCount: Int {
@@ -563,8 +564,8 @@ private struct ConversationsTopControls: View {
                 )
             }
 
-            VStack(alignment: .leading, spacing: 7) {
-                Text("发送服务状态").font(.caption.weight(.semibold))
+            DisclosureGroup(isExpanded: $serviceStatusExpanded) {
+                VStack(alignment: .leading, spacing: 7) {
                 if case .connected = store.connectionState {
                     serviceStatus("Antigravity", detail: "已连接电脑 · 桌面服务待验证", unavailable: false)
                     serviceStatus("Codex", detail: store.codexAvailable
@@ -577,7 +578,19 @@ private struct ConversationsTopControls: View {
                     Label("未连接电脑 · 暂不能发送，历史记录仍可查看", systemImage: "wifi.slash")
                         .font(.caption).foregroundStyle(.orange)
                 }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("发送服务状态").font(.caption.weight(.semibold))
+                    Spacer(minLength: 6)
+                    Text(serviceStatusSummary)
+                        .font(.caption2)
+                        .foregroundStyle(hasUnavailableService ? Color.orange : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
             }
+            .tint(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
@@ -590,6 +603,16 @@ private struct ConversationsTopControls: View {
             .pickerStyle(.segmented)
         }
     }
+    private var hasUnavailableService: Bool {
+        guard case .connected = store.connectionState else { return true }
+        return !store.codexAvailable || !store.deepseekAvailable || store.codexDesktopAvailable == false
+    }
+
+    private var serviceStatusSummary: String {
+        guard case .connected = store.connectionState else { return "未连接 · 暂不能发送" }
+        return hasUnavailableService ? "部分服务不可用" : "已连接 · 部分能力待验证"
+    }
+
     private func serviceStatus(_ name: String, detail: String, unavailable: Bool) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: unavailable ? "exclamationmark.triangle.fill" : "info.circle")
