@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
 import { Peer, upgrade } from '../src/ws-server.mjs';
 import { Conversations } from '../src/conversations.mjs';
-import { steer } from '../src/steer.mjs';
+import { openDesktopThread, steer } from '../src/steer.mjs';
 
 test('本地 Codex 引导必须匹配当前轮次，支持较长中文消息', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'steer-'));
@@ -105,12 +105,24 @@ test('官方代理传输握手和引导，进程启动失败时拒绝发送', as
     upgrade(req, socket);
     const peer = new Peer(socket, line => {
       const msg = JSON.parse(line);
+      if (msg.method === 'thread/fork' || msg.method === 'thread/resume') {
+        const id = msg.method === 'thread/fork' ? 'thread_branch' : msg.params.threadId;
+        return peer.send(JSON.stringify({id:msg.id, result:{thread:{id}}}));
+      }
       if (msg.id) peer.send(JSON.stringify({id:msg.id, result:{turnId:msg.params.expectedTurnId}}));
     }, () => {});
   });
   server.listen(path);
   await once(server, 'listening');
+  const timer = t.mock.method(globalThis, 'setTimeout');
   assert.equal((await steer(path, 'test', 'turn', 'hello', bin)).steered, true);
+  assert.equal(timer.mock.calls[0].arguments[1], 10000);
+  for (const fork of [true, false]) {
+    timer.mock.resetCalls();
+    const id = await openDesktopThread(path, 'thread_original', fork, bin);
+    assert.equal(id, fork ? 'thread_branch' : 'thread_original');
+    assert.equal(timer.mock.calls[0].arguments[1], 30000);
+  }
 });
 
 test('桌面接管校验轮次、等待中断完成、拒绝重复请求和并发换轮', async t => {
@@ -166,7 +178,6 @@ test('桌面接管校验轮次、等待中断完成、拒绝重复请求和并�
 });
 
 test('连接原线程遇到独占不自动分支，显式 fork 必须返回不同 ID', async t => {
-  const {openDesktopThread} = await import('../src/steer.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'fork-'));
   const path = join(dir, 'test.sock');
   const server = createServer();

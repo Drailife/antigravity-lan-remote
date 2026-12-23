@@ -39,7 +39,9 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
     }});
     let socket, finished = false;
     let poll;
-    const timer = setTimeout(() => finish(threadMethod ? '连接超时，请先刷新会话列表确认结果' : stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试'), stopping ? 5000 : 10000);
+    // Windows 桌面服务可能已创建分支，经过十多秒才通过 CLI 代理返回 ID。
+    const timeoutMs = stopping ? 5000 : threadMethod && proxyBin ? 30000 : 10000;
+    const timer = setTimeout(() => finish(threadMethod ? '连接超时，请先刷新会话列表确认结果' : stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试'), timeoutMs);
     function finish(error, value, code) {
       if (finished) return;
       finished = true;
