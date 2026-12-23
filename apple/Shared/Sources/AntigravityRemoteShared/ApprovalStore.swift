@@ -569,6 +569,9 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return ok
     }
 
+    // WebSocket 重连和缓存能力检测不能决定 HTTP 请求是否可发送。
+    public var canAttemptSend: Bool { client != nil && activeProfile != nil }
+
     public var connectionChannelLabel: String {
         switch connectionState {
         case let .connected(endpoint):

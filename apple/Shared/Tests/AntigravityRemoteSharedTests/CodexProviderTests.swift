@@ -170,3 +170,24 @@ private let thread = "codex:thread_1234"
     try await LanBridgeClient(profile: testProfile, platform: "ios", httpTransport: mock)
         .sendMessage(conversationId: "c", text: "调整", delivery: .steer)
 }
+
+@MainActor @Test func capabilityHintsDoNotBlockHTTPMessageAttempts() async throws {
+    let http = MockHTTP { request in
+        if request.url?.path == "/api/v1/conversations/c/messages" {
+            return (200, #"{"ok":true}"#)
+        }
+        return (404, "{}")
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, _ in
+        LanBridgeClient(profile: p, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    #expect(!store.canAttemptSend)
+    store.connect(profile: testProfile)
+    // 实时连接尚未建立，旧能力结果也不能拦截独立的 HTTP 发送。
+    store.codexAvailable = false
+    store.codexDesktopAvailable = false
+    #expect(store.canAttemptSend)
+    #expect(await store.sendMessage(conversationId: "c", text: "hello"))
+    store.disconnect()
+    #expect(!store.canAttemptSend)
+}

@@ -5,17 +5,18 @@ import AntigravityRemoteShared
 
 @MainActor
 private func unavailableReason(for conversation: ConversationSummary, store: ApprovalStore) -> String? {
+        guard store.canAttemptSend else { return "请先选择并配对电脑" }
         guard case .connected = store.connectionState else {
-            return "未连接电脑 · 暂不能发送，草稿会保留"
+            return "实时连接未就绪 · 仍可尝试发送，失败保留草稿"
         }
         switch conversation.effectiveProvider {
         case .codex:
-            if !store.codexAvailable { return "Codex 服务不可用 · 请在电脑上检查 CLI 安装" }
+            if !store.codexAvailable { return "尚未检测到 Codex CLI · 可尝试发送并核实结果" }
             if conversation.codexDesktop == true && store.codexDesktopAvailable == false {
-                return "桌面连接不可用 · 可查看记录，请在电脑上检查 Codex 桌面服务"
+                return "尚未检测到桌面连接 · 可尝试发送，失败不会自动切换 CLI"
             }
         case .deepseek:
-            if !store.deepseekAvailable { return "DeepSeek 服务不可用 · 请打开电脑端 Harness 并检查桥接配置" }
+            if !store.deepseekAvailable { return "尚未检测到 DeepSeek CLI · 可尝试发送或检查电脑端" }
         case .antigravity: break
         }
         return nil
@@ -569,13 +570,13 @@ private struct ConversationsTopControls: View {
                 if case .connected = store.connectionState {
                     serviceStatus("Antigravity", detail: "已连接电脑 · 桌面服务待验证", unavailable: false)
                     serviceStatus("Codex", detail: store.codexAvailable
-                        ? (store.codexDesktopAvailable == false ? "CLI 已识别 · 桌面不可用" : (store.codexDesktopAvailable == true ? "CLI / 桌面已识别" : "CLI 已识别 · 桌面待验证"))
-                        : "不可发送 · 未检测到 CLI", unavailable: !store.codexAvailable || store.codexDesktopAvailable == false)
-                    serviceStatus("DeepSeek", detail: store.deepseekAvailable ? "CLI 已识别" : "不可发送 · 请打开电脑端 Harness", unavailable: !store.deepseekAvailable)
-                    Text("已识别不代表登录或网络正常，发送失败时会显示原因。")
+                        ? (store.codexDesktopAvailable == false ? "CLI 已识别 · 桌面未检测到" : (store.codexDesktopAvailable == true ? "CLI / 桌面已识别" : "CLI 已识别 · 桌面待验证"))
+                        : "尚未检测到 CLI", unavailable: !store.codexAvailable || store.codexDesktopAvailable == false)
+                    serviceStatus("DeepSeek", detail: store.deepseekAvailable ? "CLI 已识别" : "尚未检测到 · 请检查电脑端 Harness", unavailable: !store.deepseekAvailable)
+                    Text("检测仅供参考，不拦截发送；实际结果以发送响应为准。")
                         .font(.caption2).foregroundStyle(.secondary)
                 } else {
-                    Label("未连接电脑 · 暂不能发送，历史记录仍可查看", systemImage: "wifi.slash")
+                    Label("实时连接未就绪 · 可尝试发送，失败保留草稿", systemImage: "wifi.slash")
                         .font(.caption).foregroundStyle(.orange)
                 }
                 }
@@ -609,8 +610,8 @@ private struct ConversationsTopControls: View {
     }
 
     private var serviceStatusSummary: String {
-        guard case .connected = store.connectionState else { return "未连接 · 暂不能发送" }
-        return hasUnavailableService ? "部分服务不可用" : "已连接 · 部分能力待验证"
+        guard case .connected = store.connectionState else { return "连接待确认 · 可尝试发送" }
+        return hasUnavailableService ? "部分能力待确认" : "已连接 · 部分能力待验证"
     }
 
     private func serviceStatus(_ name: String, detail: String, unavailable: Bool) -> some View {
@@ -1679,7 +1680,7 @@ struct ConversationDetailView: View {
         let snapshotConv = conversation.id
         let text = currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let imagesToSend = pendingImages
-        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending, sendUnavailableReason == nil else { return }
+        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending, store.canAttemptSend else { return }
         draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
         actionError = nil
         let modelToUse = selectedModel.isEmpty ? nil : selectedModel
@@ -2156,7 +2157,7 @@ struct ConversationDetailView: View {
                             .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
                     )
 
-                    let canSend = sendUnavailableReason == nil && currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
+                    let canSend = store.canAttemptSend && currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
                     Button {
                         if delivery == .restart { confirmRestart = true }
                         else { sendDraft(mode: delivery) }
