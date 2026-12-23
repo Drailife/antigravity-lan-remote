@@ -1,13 +1,49 @@
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { BridgeError, invalid } from './auth.mjs';
-import { steer } from './steer.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { interrupt, steer } from './steer.mjs';
 
 function busy(message) {
   return new BridgeError(409, 'CONVERSATION_BUSY', message);
 }
 
-export async function followup(c, id, text, model, mode) {
+const pendingStops = new WeakMap();
+
+export async function stopDesktop(c, id, expectedTurnId, next) {
+  const pending = pendingStops.get(c.codex) ?? new Set();
+  if (!c.codex || pending.has(id)) throw busy('桌面连接不可用或已有停止请求');
+  pendingStops.set(c.codex, pending);
+  pending.add(id);
+  try {
+    return await interruptAndResume(c.codex, id, expectedTurnId, next);
+  } finally {
+    pending.delete(id);
+  }
+}
+
+async function interruptAndResume(engine, id, expectedTurnId, next) {
+  const row = engine?.summaries.get(id);
+  if (!id.startsWith('codex:') || !row?.codexDesktop || !expectedTurnId ||
+      row.codexTurnId !== expectedTurnId || !['running', 'waiting_approval'].includes(row.runState))
+    throw busy('桌面轮次已变更，请刷新会话');
+  if (!engine.bin || engine.closed) throw busy('桌面连接不可用');
+  const old = engine.activeRuns.get(id);
+  const result = await interrupt(join(engine.dir, 'app-server-control', 'app-server-control.sock'),
+    id.slice(6), expectedTurnId, process.platform === 'win32' ? engine.bin : undefined);
+  if (!next) return { ...result, conversationId: id };
+  // 等待旧的远程 CLI 退出。只允许在原线程空闲时发送一次。
+  for (let i = 0; old && engine.activeRuns.get(id) === old && i < 20; i++) await sleep(100);
+  engine.scan();
+  const current = engine.summaries.get(id);
+  if (engine.closed || engine.activeRuns.has(id) || !current?.codexDesktop ||
+      current.codexTurnId || current.runState !== 'idle' || !engine.desktopIds.has(id))
+    throw busy('已中断，但未确认会话空闲，新消息未发送');
+  return engine.sendMessage(id, next.text, next.model);
+}
+
+export async function followup(c, id, text, model, mode, expectedTurnId) {
+  if (mode === 'takeover') return stopDesktop(c, id, expectedTurnId, { text, model });
   if (!['restart', 'steer'].includes(mode)) throw invalid('不支持此发送方式，请更新客户端');
   const engine = id.startsWith('codex:') ? c.codex : id.startsWith('dsh:') ? c.deepseek : id.startsWith('claude:') ? c.claude : c;
   const row = engine?.summaries.get(id);

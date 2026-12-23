@@ -245,10 +245,11 @@ public actor LanBridgeClient {
         return result.items
     }
 
-    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [String]? = nil, delivery: FollowupMode? = nil) async throws {
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [String]? = nil, delivery: FollowupMode? = nil, expectedTurnId: String? = nil) async throws {
         var body: [String: JSONValue] = ["text": .string(text)]
         if let model, !model.isEmpty { body["model"] = .string(model) }
         if let images, !images.isEmpty { body["images"] = .array(images.map(JSONValue.string)) }
+        if let expectedTurnId { body["expectedTurnId"] = .string(expectedTurnId) }
         if let delivery { body["delivery"] = .string(delivery.rawValue) }
         _ = try await data("POST", ["conversations", conversationId, delivery == nil ? "messages" : "followup"], body: BridgeCoding.encoder().encode(body))
     }
@@ -317,8 +318,9 @@ public actor LanBridgeClient {
         return try BridgeCoding.decoder().decode(UploadedMedia.self, from: response)
     }
 
-    public func cancelConversation(id: String) async throws {
-        _ = try await data("POST", ["conversations", id, "cancel"], body: Data("{}".utf8))
+    public func cancelConversation(id: String, expectedTurnId: String? = nil) async throws {
+        let body = expectedTurnId.map { ["expectedTurnId": $0] } ?? [:]
+        _ = try await data("POST", ["conversations", id, "cancel"], body: BridgeCoding.encoder().encode(body))
     }
 
     public func deleteConversation(id: String) async throws {

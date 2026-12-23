@@ -613,6 +613,7 @@ export class Codex {
     const cleanFirstUser = effectiveFirstUser ? (stripWorkDirPrefix(effectiveFirstUser) || effectiveFirstUser) : undefined;
     const summary = this.update(id, {
       title: cleanTitle || prev?.title || cleanFirstUser || firstLine(latestMergedText ?? '') || id,
+      codexTurnId: isDesktop || this.desktopIds.has(id) ? tail.turnId : undefined,
       projectPath: tail.overrideCwd || tail.cwd || prev?.projectPath || '',
       lastMessagePreview: latestMergedText?.slice(0, 240) ?? prev?.lastMessagePreview ?? '',
       runState: state,

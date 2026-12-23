@@ -253,3 +253,25 @@ private let thread = "codex:thread_1234"
     await store.refreshQuota()
     #expect(store.quotaUsage?.available == true)
 }
+
+@Test func desktopTakeoverIsBoundToVisibleTurn() async throws {
+    var item = try BridgeCoding.decoder().decode(ConversationSummary.self, from: Data(conversationJSON.utf8))
+    item.provider = .codex
+    item.codexDesktop = true
+    item.runState = .running
+    #expect(!item.canStopTask)
+    item.codexTurnId = "t1"
+    #expect(item.canStopTask)
+    let http = MockHTTP { req in
+        let body = try JSONDecoder().decode([String:String].self, from: req.httpBody!)
+        #expect(body["expectedTurnId"] == "t1")
+        if req.url?.lastPathComponent == "followup" { #expect(body["delivery"] == "takeover") }
+        else { #expect(req.url?.lastPathComponent == "cancel") }
+        return (200, #"{"ok":true}"#)
+    }
+    let client = LanBridgeClient(profile: testProfile, platform: "ios", httpTransport: http)
+    try await client.cancelConversation(id: item.id, expectedTurnId: item.desktopTurn)
+    try await client.sendMessage(conversationId: item.id, text: "接管", delivery: .takeover, expectedTurnId: item.desktopTurn)
+    item.runState = .idle
+    #expect(item.desktopTurn == nil)
+}

@@ -7,6 +7,14 @@ import { BridgeError } from './auth.mjs';
 
 // 只连接本机 Codex 控制套接字，不开放新的网络监听端口。
 export function steer(socketPath, threadId, expectedTurnId, text, proxyBin) {
+  return control(socketPath, threadId, expectedTurnId, text, proxyBin, false);
+}
+
+export function interrupt(socketPath, threadId, expectedTurnId, proxyBin) {
+  return control(socketPath, threadId, expectedTurnId, null, proxyBin, true);
+}
+
+function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping) {
   return new Promise((resolve, reject) => {
     const key = randomBytes(16).toString('base64');
     const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
@@ -26,32 +34,61 @@ export function steer(socketPath, threadId, expectedTurnId, text, proxyBin) {
       'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': key,
     }});
     let socket, finished = false;
-    const timer = setTimeout(() => finish('引导请求超时，请先核对会话再重试'), 10000);
+    let poll;
+    const timer = setTimeout(() => finish(stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试'), stopping ? 5000 : 10000);
     function finish(error) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      clearTimeout(poll);
       socket?.destroy();
       req.destroy();
       child?.kill();
-      if (error) reject(new BridgeError(409, 'STEER_FAILED', error));
-      else resolve({ ok: true, steered: true });
+      if (error) reject(new BridgeError(409, stopping ? 'INTERRUPT_FAILED' : 'STEER_FAILED', error));
+      else resolve(stopping ? { ok: true, cancelled: true } : { ok: true, steered: true });
     }
     const offline = () => finish('无法连接 Codex 桌面服务');
     req.on('error', offline).on('close', () => { if (!socket) offline(); }).on('response', offline);
     req.on('upgrade', (streamResponse, stream, head) => {
       socket = stream;
       if (streamResponse.headers['sec-websocket-accept'] !== accept) return offline();
+      let requestId = 1;
+      let pendingMethod = 'initialize';
+      let interruptAccepted = false;
+      const send = (method, params) => {
+        pendingMethod = method;
+        peer.send(JSON.stringify({ id: ++requestId, method, params }));
+      };
+      // 只读取最新一轮的状态，避免加载长对话正文。
+      const latest = () => send('thread/turns/list', { threadId, limit: 1, itemsView: 'notLoaded' });
       const peer = new Peer(stream, raw => {
         let msg;
         try { msg = JSON.parse(raw); } catch { return offline(); }
-        if (msg.method || ![1, 2].includes(msg.id)) return;
+        if (finished || msg.method || msg.id !== requestId) return;
+        if (stopping) {
+          if (msg.error || !msg.result) return finish('桌面未确认中断，请检查任务状态与 Codex 版本');
+          if (msg.id === 1) {
+            peer.send(JSON.stringify({ method: 'initialized' }));
+            return latest();
+          }
+          if (pendingMethod === 'turn/interrupt') {
+            interruptAccepted = true;
+            return latest();
+          }
+          const turn = msg.result.data?.[0];
+          if (turn?.id !== expectedTurnId) return finish('会话轮次已变更，新消息未发送');
+          if (interruptAccepted && turn.status === 'interrupted') return finish();
+          if (turn.status !== 'inProgress') return finish('本轮已结束，请检查会话后重新发送');
+          if (!interruptAccepted) return send('turn/interrupt', { threadId, turnId: expectedTurnId });
+          poll = setTimeout(latest, 150);
+          return;
+        }
         if (msg.error) return finish('Codex 未接受引导，请确认当前轮次仍在运行');
         if (msg.id === 1) {
           peer.send(JSON.stringify({ method: 'initialized' }));
-          peer.send(JSON.stringify({ id: 2, method: 'turn/steer', params: {
+          send('turn/steer', {
             threadId, expectedTurnId, input: [{type: 'text', text, text_elements: []}],
-          }}));
+          });
         } else if (msg.result?.turnId === expectedTurnId) finish();
         else finish('未确认引导结果，请检查当前会话');
       }, offline, true);

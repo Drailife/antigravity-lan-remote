@@ -544,7 +544,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         )
     }
 
-    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = [], delivery: FollowupMode? = nil) async -> Bool {
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = [], delivery: FollowupMode? = nil, expectedTurnId: String? = nil) async -> Bool {
         guard let bridge = client else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !images.isEmpty else { return false }
@@ -554,7 +554,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 conversationId: conversationId,
                 text: trimmed,
                 model: model,
-                images: imagePaths.isEmpty ? nil : imagePaths, delivery: delivery
+                images: imagePaths.isEmpty ? nil : imagePaths, delivery: delivery, expectedTurnId: expectedTurnId
             )
         }) { _ in
             let optimistic = TranscriptItem(
@@ -691,9 +691,9 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return result
     }
 
-    public func cancelConversation(id: String) async -> Bool {
+    public func cancelConversation(id: String, expectedTurnId: String? = nil) async -> Bool {
         guard let bridge = client else { return false }
-        return await perform(bridge, { try await bridge.cancelConversation(id: id) }) { _ in }
+        return await perform(bridge, { try await bridge.cancelConversation(id: id, expectedTurnId: expectedTurnId) }) { _ in }
     }
 
     public func deleteConversation(id: String) async -> Bool {

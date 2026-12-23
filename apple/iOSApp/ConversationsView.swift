@@ -1614,6 +1614,8 @@ struct ConversationDetailView: View {
     @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var actionError: String?
     @State private var confirmRestart = false
+    @State private var confirmTakeover = false
+    @State private var takeoverTurn: String?
     private var delivery: FollowupMode? { liveConversation.followupMode }
     @State private var scrollToBottomTrigger = 0
     @State private var showQuotaSheet = false
@@ -1719,6 +1721,7 @@ struct ConversationDetailView: View {
         draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
         actionError = nil
         let modelToUse = selectedModel.isEmpty ? nil : selectedModel
+        let expectedTurn = mode == .takeover ? takeoverTurn : nil
         Task {
             var uploaded: [TranscriptImage] = []
             for img in imagesToSend {
@@ -1746,7 +1749,7 @@ struct ConversationDetailView: View {
                 conversationId: snapshotConv,
                 text: text,
                 model: modelToUse,
-                images: uploaded, delivery: mode
+                images: uploaded, delivery: mode, expectedTurnId: expectedTurn
             )
             if ok {
                 draftStore.clearSentSnapshot(
@@ -1769,7 +1772,27 @@ struct ConversationDetailView: View {
                 if delivery == .steer {
                     Label("立即引导", systemImage: "arrow.up.circle")
                     Spacer()
-                    Text("沿用当前模型和强度")
+                    if let turn = liveConversation.desktopTurn {
+                        Button("停止并接管", role: .destructive) {
+                            takeoverTurn = turn
+                            confirmTakeover = true
+                        }
+                        .disabled(!currentDraft.hasContent || isSending || !store.canAttemptSend)
+                        .confirmationDialog("中断桌面当前任务，立即在原会话发送草稿？", isPresented: $confirmTakeover, titleVisibility: .visible) {
+                            Button("停止并接管", role: .destructive) {
+                                guard takeoverTurn == liveConversation.desktopTurn else {
+                                    actionError = "轮次已变更，请重新确认"
+                                    return
+                                }
+                                sendDraft(mode: .takeover)
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("已执行的操作不会撤销。未确认中断时将保留草稿。")
+                        }
+                    } else {
+                        Text("沿用当前模型和强度")
+                    }
                 } else if delivery == .restart {
                     Label("停止后继续", systemImage: "arrow.clockwise")
                     Spacer()
@@ -2313,14 +2336,17 @@ private struct ConversationRunningBanner: View {
     @Binding var actionError: String?
     @State private var isCancelling = false
     @State private var confirmStop = false
+    @State private var stopTurn: String?
 
     private func stop() {
         let id = live.id
         guard live.canStopTask, !isCancelling else { return }
+        let expectedTurn = live.desktopTurn
+        guard stopTurn == expectedTurn else { actionError = "轮次已变更，请重新确认"; return }
         isCancelling = true
         actionError = nil
         Task {
-            let ok = await store.cancelConversation(id: id)
+            let ok = await store.cancelConversation(id: id, expectedTurnId: expectedTurn)
             isCancelling = false
             if !ok { actionError = store.lastError ?? "未能停止任务，请刷新后重试" }
         }
@@ -2341,13 +2367,14 @@ private struct ConversationRunningBanner: View {
                 if live.canStopTask {
                     let cooperative = live.effectiveProvider == .antigravity && live.agyStopMode == "request"
                     Button(isCancelling ? "停止中…" : (cooperative ? "请求停止" : "停止"), role: .destructive) {
-                        if cooperative { confirmStop = true } else { stop() }
+                        stopTurn = live.desktopTurn
+                        if cooperative || stopTurn != nil { confirmStop = true } else { stop() }
                     }
-                    .confirmationDialog("请求 Antigravity 停止？", isPresented: $confirmStop, titleVisibility: .visible) {
+                    .confirmationDialog(cooperative ? "请求 Antigravity 停止？" : "中断 Codex 桌面当前任务？", isPresented: $confirmStop, titleVisibility: .visible) {
                         Button("发送停止请求", role: .destructive) { stop() }
                         Button("取消", role: .cancel) {}
                     } message: {
-                        Text("将向当前会话发送停止指令并拒绝待执行的工具。已经开始的操作可能继续，最长等待确认 60 秒。")
+                        Text(cooperative ? "将向当前会话发送停止指令并拒绝待执行的工具。已经开始的操作可能继续，最长等待确认 60 秒。" : "已执行的操作不会撤销。")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)

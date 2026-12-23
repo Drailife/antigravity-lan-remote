@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { redact } from './approvals.mjs';
 import { Codex, modelCatalog, unavailable, validateOptions } from './codex.mjs';
-import { followup } from './followups.mjs';
+import { followup, stopDesktop } from './followups.mjs';
 import { DeepSeekHarness } from './deepseek.mjs';
 import { ClaudeCode, unavailable as claudeUnavailable } from './claude.mjs';
 
@@ -1143,7 +1143,7 @@ export class Conversations {
       throw invalid('Invalid model');
     }
     if (options.delivery !== undefined)
-      return followup(this, id, finalText, model, options.delivery);
+      return followup(this, id, finalText, model, options.delivery, options.expectedTurnId);
     if (id.startsWith('codex:')) {
       if (!this.codex) throw unavailable();
       return this.codex.sendMessage(id, finalText, model);
@@ -1223,7 +1223,8 @@ export class Conversations {
     clearTimeout(request.timeout);
     this.stopRequests.delete(id);
   }
-  cancelConversation(id) {
+  cancelConversation(id, expectedTurnId) {
+    if (expectedTurnId !== undefined) return stopDesktop(this, id, expectedTurnId);
     if (typeof id === 'string' && id.startsWith('claude:')) {
       if (!this.claude) throw new BridgeError(409, 'NOT_CANCELLABLE', 'Only active remote-started Claude tasks can be cancelled');
       return this.claude.cancel(id);

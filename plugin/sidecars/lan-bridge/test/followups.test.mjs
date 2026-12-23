@@ -112,3 +112,55 @@ test('官方代理传输握手和引导，进程启动失败时拒绝发送', as
   await once(server, 'listening');
   assert.equal((await steer(path, 'test', 'turn', 'hello', bin)).steered, true);
 });
+
+test('桌面接管校验轮次、等待中断完成、拒绝重复请求和并发换轮', async t => {
+  const { followup } = await import('../src/followups.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'take-'));
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(join(dir, 'app-server-control'));
+  const path = join(dir, 'app-server-control', 'app-server-control.sock');
+  const server = createServer();
+  t.after(() => { server.close(); rmSync(dir,{recursive:true,force:true}); });
+  const id = 'codex:desktop';
+  let turn = 'current', status = 'interrupted', interrupts = 0, sends = 0;
+  server.on('upgrade', (req, socket) => {
+    upgrade(req,socket);
+    let polls = 0;
+    const peer = new Peer(socket, line => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialized') return;
+      let result = {};
+      if (msg.method === 'thread/turns/list') {
+        assert.equal(msg.params.itemsView, 'notLoaded');
+        result = {data:[{id:turn,status:++polls < 3 ? 'inProgress' : status}]};
+      } else if (msg.method === 'turn/interrupt') {
+        assert.deepEqual(msg.params,{threadId:'desktop',turnId:'current'});
+        interrupts++;
+      } else assert.equal(msg.method,'initialize');
+      peer.send(JSON.stringify({id:msg.id,result}));
+    },()=>{});
+  });
+  server.listen(path);
+  await once(server,'listening');
+  const row = {codexDesktop:true,runState:'running',codexTurnId:'current'};
+  const codex = {
+    dir, bin:'codex', summaries:new Map([[id,row]]), activeRuns:new Map(), desktopIds:new Set([id]),
+    scan(){ this.summaries.set(id,{codexDesktop:true,runState:'idle'}); },
+    sendMessage(key,text){ assert.equal(key,id); assert.equal(text,'next'); sends++; return {ok:true}; },
+  };
+  const take = expected => followup({codex},id,'next',undefined,'takeover',expected);
+  await assert.rejects(take(undefined),{code:'CONVERSATION_BUSY'});
+  turn = 'different';
+  await assert.rejects(take('current'),{code:'INTERRUPT_FAILED'});
+  assert.equal(interrupts,0);
+  turn = 'current';
+  status = 'completed';
+  await assert.rejects(take('current'),{code:'INTERRUPT_FAILED'});
+  assert.equal(sends,0);
+  status = 'interrupted';
+  const first = take('current');
+  await assert.rejects(take('current'),{code:'CONVERSATION_BUSY'});
+  assert.deepEqual(await first,{ok:true});
+  assert.equal(interrupts,2);
+  assert.equal(sends,1);
+});

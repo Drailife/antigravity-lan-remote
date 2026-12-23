@@ -265,9 +265,16 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 已配对设备调用 `POST /api/v1/conversations/{id}/followup`。`text`、`images` 和 `model` 与发送消息接口一致。必填字段 `delivery` 仅支持以下值。
 
 - `steer` 向 Codex Desktop 当前轮次发送 `turn/steer`，使用 `expectedTurnId` 校验轮次，沿用当前模型。
+- `takeover` 用于 Codex Desktop。必须传入用户确认时的 `expectedTurnId`，取自会话摘要可选字段 `codexTurnId`。先按下文中断，再检查原线程空闲且旧客户端已退出，最后通过桌面服务在原线程发送一次。成功表示已启动续聊，不保证模型回复。中断与续聊是两次操作，不具备原子性。
 - `restart` 仅用于桥接持有的独立任务。终止旧进程，在本次请求内等待退出，确认会话空闲后直接发送一次。等待超过 5 秒或状态异常则报错，不再投递。
 
 旧版 `queue` 和 `clear` 请求会被拒绝。Antigravity 桌面任务运行时不接受追加，空闲后需手动发送。
+
+### 停止 Codex 桌面轮次
+
+已配对设备向 `POST /api/v1/conversations/{id}/cancel` 提交 `{"expectedTurnId":"当前轮次 ID"}`。桥接先比对会话摘要，再通过本机 Codex 的 `thread/turns/list` 检查最新一轮确为该 ID 且正在执行。调用 `turn/interrupt` 后须在 5 秒的控制请求期限内确认同一轮变为 `interrupted`，才返回 `cancelled: true`。不带此字段的原有取消流程保持不变。
+
+中断和接管共用每会话互斥检查。轮次不符、重复操作、服务不支持或未确认结果时返回 409，不自动重试。中断已生效但续聊失败时请先刷新核对状态。该操作不锁定桌面，也不会回滚已经执行的命令。
 
 ### 停止 Antigravity 任务
 
