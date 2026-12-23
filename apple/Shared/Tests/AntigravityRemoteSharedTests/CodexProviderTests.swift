@@ -214,3 +214,42 @@ private let thread = "codex:thread_1234"
     #expect(store.quotaUsage == nil)
     store.disconnect()
 }
+
+@MainActor @Test func overlappingHostRefreshesShareRequestsAndDiscardOldFiles() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    let http = MockHTTP { request in
+        for await _ in gate.stream { break }
+        switch request.url?.path {
+        case "/api/v1/usage": return (200, #"{"available":true,"groups":[]}"#)
+        case "/api/v1/models": return (200, #"{"antigravity":[],"codex":[]}"#)
+        case "/api/v1/workspaces": return (200, #"{"workspaces":[]}"#)
+        case "/api/v1/files/list": return (200, #"{"path":"/","name":"old","entries":[],"maxFileBytes":100}"#)
+        default: return (404, "{}")
+        }
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { profile, _ in
+        LanBridgeClient(profile: profile, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    defer { gate.continuation.finish(); store.disconnect() }
+    let first = Task { await store.refreshQuota(force: true) }
+    let second = Task { await store.refreshQuota() }
+    let models = Task { await store.refreshModelsAndWorkspaces(force: true) }
+    let duplicate = Task { await store.refreshModelsAndWorkspaces() }
+    let files = Task { try await store.fetchProjectFiles(path: "/") }
+    try await eventually { await http.requests.count >= 4 }
+    #expect(store.isLoadingQuota)
+    var other = testProfile
+    other.id = "second"
+    store.connect(profile: other)
+    gate.continuation.finish()
+    await first.value
+    await second.value
+    await models.value
+    await duplicate.value
+    await #expect(throws: CancellationError.self) { try await files.value }
+    #expect(await http.requests.count == 4)
+    #expect(!store.isLoadingQuota && store.quotaUsage == nil)
+    await store.refreshQuota()
+    #expect(store.quotaUsage?.available == true)
+}

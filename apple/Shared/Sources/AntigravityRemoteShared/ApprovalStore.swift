@@ -72,6 +72,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     @ObservationIgnored private var stops: [String: TaskStoppedPayload] = [:]
     @ObservationIgnored private var activeTranscriptIds: Set<String> = []
     @ObservationIgnored private var mediaCache: [String: Data] = [:]
+    @ObservationIgnored private var quotaRefresh: Task<Void, Never>?
+    @ObservationIgnored private var metadataRefresh: Task<Void, Never>?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var notificationSaveRevision = 0
     @ObservationIgnored private var lastSnapshot: ComplicationSnapshot?
@@ -186,6 +188,10 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     }
 
     private func reset() {
+        quotaRefresh?.cancel()
+        quotaRefresh = nil
+        metadataRefresh?.cancel()
+        metadataRefresh = nil
         streamTask?.cancel()
         streamTask = nil
         if let old = client { Task { await old.disconnect() } }
@@ -468,7 +474,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             mediaCache["thumb:" + uploaded.path] = data
             return TranscriptImage(path: uploaded.path, mimeType: uploaded.mimeType)
         } catch {
-            lastError = error.localizedDescription
+            if client === bridge { lastError = error.localizedDescription }
             return nil
         }
     }
@@ -634,23 +640,34 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func refreshQuota(force: Bool = false) async {
         guard let bridge = client else { return }
+        // 切换设备与 WebSocket 重连可能同时触发，复用同一台电脑的进行中请求。
+        if let quotaRefresh { return await quotaRefresh.value }
         isLoadingQuota = true
-        defer { if client === bridge { isLoadingQuota = false } }
-        if let usage = try? await bridge.fetchUsage(refresh: force), client === bridge {
-            if quotaUsage != usage {
-                quotaUsage = usage
-            }
+        let task = Task { [weak self] in
+            let usage = try? await bridge.fetchUsage(refresh: force)
+            guard let self, self.client === bridge, !Task.isCancelled else { return }
+            if let usage, self.quotaUsage != usage { self.quotaUsage = usage }
+            self.isLoadingQuota = false
+            self.quotaRefresh = nil
         }
+        quotaRefresh = task
+        await task.value
     }
 
     public func refreshModelsAndWorkspaces(force: Bool = false) async {
         guard let bridge = client else { return }
-        async let modelsTask = try? bridge.fetchModels(refresh: force)
-        async let workspacesTask = try? bridge.fetchWorkspaces()
-        let (models, folders) = await (modelsTask, workspacesTask)
-        guard client === bridge else { return }
-        if let models { availableModels = models }
-        if let folders { workspaces = folders }
+        if let metadataRefresh { return await metadataRefresh.value }
+        let task = Task { [weak self] in
+            async let modelsTask = try? bridge.fetchModels(refresh: force)
+            async let workspacesTask = try? bridge.fetchWorkspaces()
+            let (models, folders) = await (modelsTask, workspacesTask)
+            guard let self, self.client === bridge, !Task.isCancelled else { return }
+            if let models { self.availableModels = models }
+            if let folders { self.workspaces = folders }
+            self.metadataRefresh = nil
+        }
+        metadataRefresh = task
+        await task.value
     }
 
     public func fetchSkills(provider: AgentProvider, refresh: Bool = false) async throws -> [SkillOption] {
@@ -662,12 +679,16 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func fetchProjectFiles(path: String) async throws -> ProjectDirectoryListing {
         guard let bridge = client else { throw BridgeClientError.network("未连接到电脑") }
-        return try await bridge.fetchProjectFiles(path: path)
+        let result = try await bridge.fetchProjectFiles(path: path)
+        guard client === bridge else { throw CancellationError() }
+        return result
     }
 
     public func readProjectTextFile(path: String) async throws -> ProjectTextFile {
         guard let bridge = client else { throw BridgeClientError.network("未连接到电脑") }
-        return try await bridge.readProjectTextFile(path: path)
+        let result = try await bridge.readProjectTextFile(path: path)
+        guard client === bridge else { throw CancellationError() }
+        return result
     }
 
     public func cancelConversation(id: String) async -> Bool {
