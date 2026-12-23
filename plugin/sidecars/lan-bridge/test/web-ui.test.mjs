@@ -379,3 +379,20 @@ test('网页项目分组优先使用桌面归属，兼容 Windows 路径与不�
   assert.equal(modelChoices(models,'codex',false).length,2);
   assert.equal(modelChoices(models,'deepseek',true)[0].id,'deepseek-v4-pro');
 });
+
+test('模型按目录归并，强度与 Fast 只使用对应模式已声明的 ID', t => {
+  t.after(() => { delete globalThis.__agyRemote; });
+  new Script(read('js/api.js')).runInThisContext();
+  const {modelChoices, modelFamilies} = globalThis.__agyRemote.api;
+  const models = {codex:[
+    {id:'cx:a:low',label:'A (Light)'}, 'cx:a:low:fast','cx:a:high','cx:b:max','plain',
+  ], antigravity:['gemini-neon-low','gemini-neon-high','pro'],deepseek:['deepseek-low']};
+  const families = (p, desktop=false) => modelFamilies(modelChoices(models,p,desktop),p);
+  const cli = families('codex');
+  assert.deepEqual(cli.map(x=>x.name),['A','b','plain']);
+  assert.deepEqual(cli[0].levels.get('low'), {normal:'cx:a:low',fast:'cx:a:low:fast'});
+  assert.equal(cli[0].levels.get('high').fast,undefined);
+  assert.equal(families('codex',true)[0].levels.get('low').fast,undefined);
+  assert.equal(families('antigravity')[0].levels.get('high').normal,'gemini-neon-high');
+  assert.equal(families('deepseek')[0].name,'deepseek-low');
+});

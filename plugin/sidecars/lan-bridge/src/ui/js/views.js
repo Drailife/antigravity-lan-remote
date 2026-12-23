@@ -1,5 +1,5 @@
 (() => {
-const { projectGroups, modelChoices, clearAndAppend, el, formatCountdown, formatPairingCode, formatRelativeTime, providerMeta } =
+const { projectGroups, modelChoices, modelFamilies, clearAndAppend, el, formatCountdown, formatPairingCode, formatRelativeTime, providerMeta } =
   globalThis.__agyRemote.api;
 
 const byId = (id) => document.getElementById(id);
@@ -219,7 +219,10 @@ function renderSessions(state) {
   const toggle = byId('toggle-projects');
   if (toggle) {
     toggle.hidden = !groups.length || Boolean(query);
-    toggle.textContent = groups.every(g => state.collapsed.has(g.key)) ? '全部展开' : '全部折叠';
+    const expand = groups.every(g => state.collapsed.has(g.key));
+    toggle.title = expand ? '全部展开' : '全部折叠';
+    toggle.setAttribute('aria-label', toggle.title);
+    toggle.querySelector('path').setAttribute('d', expand ? 'm7 9 5-5 5 5M7 15l5 5 5-5' : 'm7 4 5 5 5-5M7 20l5-5 5 5');
   }
   const nodes = !state.grouped ? rows.map(sessionRow) : groups.map(({ key, name, rows }) => {
     const expanded = Boolean(query) || !state.collapsed.has(key);
@@ -381,20 +384,35 @@ function renderPicker(state, reply = false) {
   const key = reply ? 'replyModel' : 'newModel';
   const options = modelChoices(state.models, provider, reply ? row?.codexDesktop !== false : state.target === 'desktop');
   const fallback = reply ? '沿用会话模型' : '跟随电脑设置';
-  const current = options.find(item => item.id === state[key]);
-  if (!current) state[key] = '';
-  const choices = el('div', {className:'model-choices'});
-  const show = (q = '') => clearAndAppend(choices, [{id:'',label:fallback}, ...options]
-    .filter(item => (item.label || item.id).toLowerCase().includes(q.trim().toLowerCase()))
-    .map(item => el('button', {type:'button', className:'btn btn-sm', ariaPressed:item.id===state[key],
-      onClick:()=>{ state[key]=item.id; renderPicker(state,reply); }}, item.label || item.id)));
+  const families = modelFamilies(options, provider);
+  const current = families.find(f => [...f.levels.values()].some(v => v.normal === state[key] || v.fast === state[key]));
+  const levels = current ? [...current.levels] : [];
+  const [level, variants] = levels.find(([,v]) => v.normal === state[key] || v.fast === state[key]) || [];
+  const fast = Boolean(variants?.fast && variants.fast === state[key]);
+  function choose(id) {
+    state[key] = id;
+    renderPicker(state, reply);
+  }
+  function selectFamily(family) {
+    const v = family.levels.get(level) || family.levels.get('medium') || family.levels.values().next().value;
+    choose((fast && v.fast) || v.normal || v.fast);
+  }
+  const option = (name, selected, onClick) =>
+    el('button', {type:'button', className:'btn btn-sm', ariaPressed:selected, onClick}, name);
   const details = el('details', {className:'model-picker'},
-    el('summary', {}, '模型 · ', current?.label || current?.id || fallback,
-      el('span',{className:'muted'}, state.modelsLoading ? ' · 加载中' : ' · '+options.length+' 可选')),
-    options.length > 8 ? el('input',{type:'search',placeholder:'搜索模型或强度',ariaLabel:'搜索模型',onInput:e=>show(e.target.value)}) : null,
-    choices);
-  details.addEventListener('toggle',()=>{ if (details.open) show(); });
-  clearAndAppend(host, details);
+    el('summary', {}, el('span',{className:'muted'},'模型'), el('strong',{},current?.name || fallback),
+      state.modelsLoading ? '加载中…' : null),
+    el('div', {className:'model-choices'}, option(fallback, !current, ()=>choose('')),
+      families.map(f => option(f.name, f===current, ()=>selectFamily(f)))));
+  const labels = {low:provider === 'codex' ? 'Light' : 'Low',medium:'Medium',high:'High',xhigh:'XHigh',max:'Max',ultra:'Ultra',persistent:'Persistent'};
+  const strength = level && el('div', {className:'effort', role:'group',ariaLabel:'推理强度'},
+    el('span',{className:'muted'},'强度'), el('div',{},levels.map(([name,v]) =>
+      option(labels[name] || name, name === level, ()=>choose((fast && v.fast) || v.normal || v.fast)))));
+  const speed = variants?.normal && variants.fast && el('label',{className:'speed-row'},
+    el('strong',{},'Fast'), el('span',{className:'muted'},'消耗更多额度'),
+    el('input',{type:'checkbox',switch:true,role:'switch',checked:fast,ariaLabel:'Fast',onChange:()=>choose(fast ? variants.normal : variants.fast)}));
+  clearAndAppend(host, details, strength || null, speed);
+
 }
 
 function renderNewConvOptions(state) {
@@ -407,8 +425,7 @@ function renderNewConvOptions(state) {
   targets.hidden = !['antigravity','codex'].includes(provider);
   clearAndAppend(targets, ['desktop','cli'].map(id => el('button', {type:'button', className:'btn btn-sm seg-btn',
     ariaPressed:id===state.target,dataset:{newTarget:id}}, id==='desktop'?'桌面':'CLI')));
-  const hint = provider !== 'antigravity' && !state[provider+'Available'] ? '尚未检测到该引擎，仍可尝试发送。' :
-    provider === 'codex' && state.target === 'desktop' ? '使用桌面连接，Fast 仅适用于 CLI。' : '';
+  const hint = provider !== 'antigravity' && !state[provider+'Available'] ? '尚未检测到该引擎，仍可尝试发送。' : '';
   text('new-hint', hint);
   hidden('new-hint', !hint);
   renderPicker(state);

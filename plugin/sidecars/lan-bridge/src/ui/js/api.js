@@ -30,6 +30,23 @@ function modelChoices(models, provider, desktop) {
     .filter(item => !(provider === 'codex' && desktop && item.id.endsWith(':fast')));
 }
 
+// 保留服务返回的原始 ID，选择器只组合目录中实际存在的选项。
+function modelFamilies(options, provider) {
+  const families = new Map();
+  for (const {id, label} of options) {
+    const match = provider === 'codex' ? /^cx:([^:]+):([^:]+)(:fast)?$/.exec(id) :
+      provider === 'antigravity' ? /^(.+)-(low|medium|high|xhigh|max|ultra)$/.exec(id) : null;
+    const key = match ? 'family:' + match[1] : id;
+    const name = match ? (label && label !== id ? label : match[1]).replace(/\s*\((?:light|low|medium|high|xhigh|max|ultra|persistent)(?: · Fast)?\)$/i, '') : label || id;
+    if (!families.has(key)) families.set(key, {name, levels: new Map()});
+    const levels = families.get(key).levels;
+    const level = match?.[2] || '';
+    if (!levels.has(level)) levels.set(level, {});
+    levels.get(level)[match?.[3] ? 'fast' : 'normal'] = id;
+  }
+  return [...families.values()];
+}
+
 function createInitialState() {
   const location = globalThis.window?.location;
   const isPluginPane = location?.protocol === 'plugin:';
@@ -238,7 +255,7 @@ function buildBarkPayload({ enabled, endpoint, group, sound, onStop, onApproval,
 
 globalThis.__agyRemote = Object.assign(globalThis.__agyRemote || {}, {
   api: {
-    createInitialState, projectGroups, modelChoices,
+    createInitialState, projectGroups, modelChoices, modelFamilies,
     storageGet,
     storageSet,
     storageRemove,

@@ -118,16 +118,24 @@
                 <button class="filter-pill" type="button" data-provider="claude" aria-pressed="false">Claude</button>
                 <button class="filter-pill" type="button" data-provider="deepseek" aria-pressed="false">DeepSeek</button>
               </div>
-              <input id="sessions-search" type="search" aria-label="搜索会话" placeholder="搜索标题、目录或消息…">
-            </div>
-            <div class="actions view-tools">
-              <button type="button" class="btn btn-sm seg-btn" id="view-project">项目分组</button>
-              <button type="button" class="btn btn-sm seg-btn" id="view-time">时间排序</button>
-              <button type="button" class="btn btn-sm" id="toggle-projects">全部折叠</button>
+              <div class="search-tools">
+                <input id="sessions-search" type="search" aria-label="搜索会话" placeholder="搜索会话或项目">
+                <div class="view-tools" role="group" aria-label="会话视图">
+                  <button type="button" id="view-project" aria-label="项目分组" title="项目分组">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M3 10h18"/></svg><span>项目</span>
+                  </button>
+                  <button type="button" id="view-time" aria-label="时间排序" title="时间排序">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>时间</span>
+                  </button>
+                </div>
+                <button type="button" id="toggle-projects" aria-label="全部折叠" title="全部折叠">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 4 5 5 5-5M7 20l5-5 5 5"/></svg>
+                </button>
+              </div>
             </div>
             <details id="quota-panel" class="quota-panel">
-              <summary>剩余额度 <span id="quota-brief" class="muted"></span></summary>
-              <div id="quota-lines" class="stack"></div>
+              <summary><span class="quota-title">剩余额度</span><span id="quota-brief"></span></summary>
+              <div id="quota-lines"></div>
               <button class="btn btn-sm" type="button" id="refresh-quota">刷新额度</button>
             </details>
             <div id="sessions-list" class="stack"></div>

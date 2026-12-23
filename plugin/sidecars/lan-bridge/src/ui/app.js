@@ -563,17 +563,28 @@ async function loadUsage(force = false) {
     const data = await usageRequest;
     const groups = data.groups || [];
     const codex = g => g.buckets.some(b => b.id?.startsWith('codex-'));
-    const label = b => (b.window === 'weekly' ? '本周' : b.window || b.name) + ' ' + b.remainingPercent + '%';
     const cx = groups.find(codex);
-    const agy = groups.find(g => !codex(g) && g.buckets.length);
-    brief.textContent = [cx && 'Codex ' + cx.buckets.map(label).join(' · '),
-      agy && agy.name + ' ' + label(agy.buckets[0])].filter(Boolean).join('  /  ') || '暂无数据';
+    const period = b => ({weekly:'每周','5h':'5 小时'})[b.window] || b.window || b.name;
+    const reset = b => {
+      const date = new Date(b.resetTime);
+      return b.resetTime && Number.isFinite(date.getTime()) ?
+        date.toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) + ' 重置' :
+        b.description || '重置时间未知';
+    };
+    const cards = [];
     lines.replaceChildren();
     for (const g of groups) {
-      lines.append(el('div',{},el('strong',{}, (codex(g)?'Codex':'AGY')+' · '+g.name),
-        g.description ? el('p',{className:'muted'},g.description) : null,
-        g.buckets.map(b => el('p',{},label(b), b.description ? ' · '+b.description : ''))));
+      const name = g.name.replace(/ models$/i,'').replace('Claude and GPT','Claude / GPT');
+      const buckets = [...g.buckets].sort((a,b)=>Number(a.window==='weekly')-Number(b.window==='weekly'));
+      if (!buckets.length) continue;
+      const title = codex(g) ? name : 'AGY · ' + name;
+      cards.push(el('span',{className:'quota-group',dataset:{engine:codex(g)?'codex':'agy'}},
+        el('strong',{},title), buckets.map(b => el('span',{className:'quota-meter',title:reset(b)},
+          el('span',{},period(b)), el('progress',{max:100,value:b.remainingPercent,ariaLabel:title+' '+period(b)}),
+          el('b',{},b.remainingPercent+'%'), el('small',{},reset(b))))));
+      if (g.description) lines.append(el('p',{},title+' · '+g.description));
     }
+    brief.replaceChildren(...(cards.length ? cards : ['暂无数据']));
     if (!cx) lines.append(el('p',{},'Codex 暂无会话上报的额度数据'));
     if (data.agyError) lines.append(el('p',{},'AGY · '+data.agyError));
     lines.append(el('p',{className:'muted'},'DeepSeek 和 Claude Code 暂未接入额度查询。'));
@@ -794,9 +805,15 @@ function bindUi() {
       event.preventDefault();
       button.closest('dialog').close();
     } else if (data.newProvider || data.newTarget) {
-      if (data.newProvider) state.newProvider = data.newProvider;
-      if (data.newTarget) state.target = data.newTarget;
-      state.newModel = '';
+      if (data.newProvider && data.newProvider !== state.newProvider) {
+        state.newProvider = data.newProvider;
+        state.newModel = '';
+      }
+      if (data.newTarget) {
+        state.target = data.newTarget;
+        if (state.target === 'desktop' && state.newProvider === 'codex')
+          state.newModel = state.newModel.replace(/:fast$/, '');
+      }
       renderNewConvOptions(state);
     } else if (button.id === 'refresh-quota') void loadUsage(true);
     else if (['view-project','view-time','toggle-projects'].includes(button.id) || data.projectKey) {
