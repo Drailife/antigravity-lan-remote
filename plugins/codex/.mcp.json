@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "lan-remote": {
+      "command": "/bin/sh",
+      "args": ["./hooks/run-hook.sh", "mcp"],
+      "cwd": "."
+    }
+  }
+}

@@ -1,15 +1,17 @@
 # Antigravity Remote (`antigravity-lan-remote`)
 
-一款让你在 **iPhone** 上随时查看、控制并审批 Mac 上 **Antigravity**、**OpenAI Codex**（桌面端 & CLI）与 **DeepSeek Harness (`dsh`)** 任务的远程客户端与桥接系统，支持 **局域网 HTTPS/WSS 证书指纹锁定直连** 与 **自建公网 VPS 加密反向隧道**。
+一款让你在 **iPhone** 上随时查看和控制 Mac 上 **Antigravity**、**Claude Code**、**OpenAI Codex**（桌面端 & CLI）与 **DeepSeek Harness (`dsh`)** 任务的远程客户端与桥接系统，支持 **局域网 HTTPS/WSS 证书指纹锁定直连** 与 **自建公网 VPS 加密反向隧道**。
 
 > [!NOTE]
-> 本项目在原版局域网远程控制基础上深度增强，新增了 Codex 桌面端/CLI 与 DeepSeek Harness (`dsh`) 三引擎支持、自建 VPS 公网加密通道、局域网 TLS 自动指纹锁定、图文收发与全屏缩放、双引擎额度监控与会话内查询、高危审批安全放行、会话归档/删除、草稿持久化与 Bark 离线推送等完整体验。
+> 本项目在原版局域网远程控制基础上增加了 Claude Code、Codex 桌面端/CLI 与 DeepSeek Harness (`dsh`) 支持，以及自建 VPS 公网加密通道、局域网 TLS 自动指纹锁定、图文收发与全屏缩放、双引擎额度监控与会话内查询、高危审批安全放行、会话归档/删除、草稿持久化与 Bark 离线推送。
 
 ---
 
 ## 核心特性
 
-- **三引擎统一管理**：同时接管 Mac 上的 **Antigravity**（Desktop + CLI）、**OpenAI Codex**（Desktop App + CLI）与 **DeepSeek Harness (`dsh`)**（原生增量解析多帧 Zstd 会话日志，支持新建/追问/停止/归档/删除），支持按桌面项目分组、置顶与搜索，自动过滤内部子会话。iPhone 的「最近」和「其他会话」始终排在置顶会话之后、普通项目之前。
+- **多引擎统一管理**：按项目文件夹查看、置顶及搜索 **Antigravity**（Desktop + CLI）、**Claude Code**、**OpenAI Codex**（Desktop App + CLI）和 **DeepSeek Harness (`dsh`)** 的会话，自动过滤内部子会话。
+- **Claude Code 远程控制**：从 iPhone 新建会话、选择模型、向会话追问或停止从手机启动的任务（REST API `POST /api/v1/conversations` 另支持 `permissionMode` 白名单）。安装 Claude Code 原生插件后，工具审批可通过已配对设备处理。
+- **按设备管理 Agent**：在设置中分别配置每台电脑的可见引擎、默认引擎和启动方式，隐藏时保留历史。支持按桌面项目分组，「最近」和「其他会话」排在普通项目之前。
 - **全链路加密通信**：
   - **局域网（LAN）**：支持 `AGY_REMOTE_TLS=1` 自动签发持久化 P-256 证书，iOS 端锁定 SHA-256 证书指纹（HTTPS/WSS），防公共 Wi-Fi 窃听与劫持；
   - **公网远程（可选）**：通过自有 VPS（Caddy 自动申请 HTTPS 证书 + 受限 SSH 反向隧道 + 隔离回环端口 `127.0.0.1:18766` + `X-Remote-Proxy-Secret` 校验）实现无域名、跨外网安全访问；通过 VPS HTTPS 认证后还可自动同步并锁定 Mac 的局域网证书指纹。
@@ -27,15 +29,16 @@
 
 ## 系统架构
 
+Antigravity、Claude Code 和 Codex 是三个彼此独立的原生插件，共享一个单实例 `lan-bridge` 守护进程。启动任一已安装插件的宿主会话即可启动或复用该进程。DeepSeek Harness 由同一桥接服务通过 `dsh` CLI 和会话日志接入。设备在同一台 Mac 上配对一次即可访问各引擎。
+
 ```text
-iPhone (Antigravity Remote iOS App)
-  ├── [同局域网] ── HTTPS / WSS (SHA-256 证书指纹锁定) ───────────▶ Mac LAN Bridge (:18765)
-  └── [外网/蜂窝] ─ HTTPS / WSS (VPS Caddy + Let's Encrypt)
-                        └── SSH Ed25519 反向隧道 (无 Shell) ─────▶ Mac Remote Listener (127.0.0.1:18766)
-                                                                        ├── Antigravity Relay Sidecar (agentapi)
-                                                                        ├── Codex Daemon / CLI (unix:// & rollout)
-                                                                        ├── DeepSeek Harness (dsh headless & zstd sessions)
-                                                                        └── Lifecycle Hooks / MCP / Bark Push
+iPhone ── LAN HTTPS/WSS ──────────────┐
+       └─ VPS + SSH 反向隧道（可选）──┤
+                                     ▼
+                            lan-bridge（单实例）◀── Antigravity 原生插件
+                                     ▲         ◀── Claude Code 原生插件
+                                     │         ◀── Codex 原生插件
+                                     └──────────── DeepSeek Harness（CLI 和会话日志）
 ```
 
 ---
@@ -44,33 +47,43 @@ iPhone (Antigravity Remote iOS App)
 
 ### 1. 环境准备
 
-- **Mac**：macOS 14+，已安装 Node.js 20+、Xcode 16+、[`xcodegen`](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），以及 Antigravity 和/或 Codex CLI。
+- **Mac**：macOS 14+、Node.js 20+、Python 3.9+（运行 `scripts/install-native-plugins.sh` 安装 `--codex` 或默认 `--all` 需 Python 3.11+ 以校验 TOML），以及要使用的宿主（Antigravity、Claude Code CLI 或 Codex CLI）。自行编译 iOS App 还需 Xcode 16+ 和 [`xcodegen`](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）。
 - **iPhone**：iOS 17+（开启「开发者模式」）。
 
 ### 2. 运行自动化测试（验证环境）
 
 ```bash
-# Mac 端 Sidecar、Hooks、MCP 与 Codex 桥接测试（78 项，零外部 npm 依赖）
+# Mac 端桥接、Hooks 与 MCP 测试（零外部 npm 依赖）
 ./plugin/hooks/run-node.sh --test ./plugin/sidecars/lan-bridge/test/*.test.mjs
 
-# Apple Shared SwiftPM 单元测试（43 项，Swift 6）
-cd apple/Shared && swift test
+# Apple Shared SwiftPM 单元测试（Swift 6）
+(cd apple/Shared && swift test)
 ```
 
 ### 3. 安装并启动 Mac 端服务
 
-```bash
-# 安装插件至 ~/.gemini/config/plugins/antigravity-lan-remote 并安全合并配置
-./scripts/install-plugin.sh --symlink
+在仓库根目录运行安装脚本。省略宿主选项时默认安装全部三个插件。
 
-# 如需卸载：
-./scripts/uninstall-plugin.sh
+```bash
+# 预览全部插件的安装操作
+./scripts/install-native-plugins.sh --all --dry-run
+
+# 安装全部插件
+./scripts/install-native-plugins.sh --all
+
+# 仅安装 Claude Code 插件
+./scripts/install-native-plugins.sh --claude
+
+# 仅卸载 Claude Code 插件
+./scripts/install-native-plugins.sh --claude --uninstall
 ```
+
+使用 `--antigravity` 或 `--codex` 可选装对应插件，使用 `--home <dir>` 可在指定的家目录中测试安装。安装脚本修改已有配置前会创建带时间戳的备份。安装后重新启动所选宿主并打开一个会话，即可启动或复用 `lan-bridge`。
 
 **推荐开启局域网 HTTPS/WSS 加密（防公共 Wi-Fi 明文风险）**：
 在启动 `lan-bridge` 时设置环境变量 `AGY_REMOTE_TLS=1`（或在你的 `LaunchAgent` plist 中加入 `<key>AGY_REMOTE_TLS</key><string>1</string>`），桥接服务会自动生成并持久化 `tls-identity.json`，并在配对二维码中携带 SHA-256 证书指纹。
 
-启动后，在 Antigravity 右侧打开 **LAN Remote** 面板（或浏览器访问 `https://127.0.0.1:18765` / `http://127.0.0.1:18765`），点击 **添加设备** 即可显示配对二维码与 6 位动态配对码。
+启动后，通过浏览器访问 `https://127.0.0.1:18765` 或 `http://127.0.0.1:18765`，点击 **添加设备** 即可显示配对二维码与 6 位动态配对码。也可以在 Antigravity 右侧打开 **LAN Remote** 面板。
 
 ### 4. 编译并安装 iOS App
 
@@ -196,6 +209,7 @@ Windows 桥接优先使用 npm 包内原生 `codex.exe` 和 Node 内置只读 SQ
 | [`docs/PRD.md`](./docs/PRD.md) | 产品需求、使用场景与过滤策略 |
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | Mac 插件 / Sidecar / Hooks / `agentapi` / MCP 架构 |
 | [`docs/PROTOCOL.md`](./docs/PROTOCOL.md) | REST API、WebSocket 事件与审批状态机协议 |
+| [`docs/CLAUDE_AND_NATIVE_PLUGINS_SPEC.md`](./docs/CLAUDE_AND_NATIVE_PLUGINS_SPEC.md) | Claude Code、Codex 原生插件与共享桥接进程规范 |
 | [`docs/VPS_REMOTE_SPEC.md`](./docs/VPS_REMOTE_SPEC.md) | 公网 VPS 反向隧道隔离端口与安全规范 |
 | [`docs/IOS_WATCH_SPEC.md`](./docs/IOS_WATCH_SPEC.md) | iOS / watchOS 客户端设计与交互规范 |
 
@@ -205,10 +219,13 @@ Windows 桥接优先使用 npm 包内原生 `codex.exe` 和 Node 内置只读 SQ
 antigravity-lan-remote/
 ├── README.md
 ├── docs/                            # 架构、协议、VPS 远程与移动端设计文档
-├── scripts/                         # Mac 插件安装/卸载脚本
+├── scripts/                         # install-native-plugins.sh 等安装/卸载脚本
 ├── plugin/                          # Antigravity 插件本体（Sidecar + Hooks + MCP）
 │   ├── hooks/                       # pre-tool-use / post-tool-use / stop
-│   └── sidecars/lan-bridge/         # Node 桥接服务（LAN/Remote/Codex/Bark/TLS）
+│   └── sidecars/lan-bridge/          # 单实例 Node 桥接服务
+├── plugins/
+│   ├── claude-code/                 # Claude Code 原生插件
+│   └── codex/                       # Codex 原生插件
 └── apple/                           # iOS + watchOS 工程（SwiftUI + SwiftPM / XcodeGen）
     ├── project.yml                  # 通用 XcodeGen 工程描述（不含个人签名）
     ├── Local.xcconfig.example       # 本地签名配置模板（复制为 Local.xcconfig 使用）

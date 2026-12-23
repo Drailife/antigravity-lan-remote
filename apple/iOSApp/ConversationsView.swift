@@ -17,6 +17,8 @@ private func unavailableReason(for conversation: ConversationSummary, store: App
             }
         case .deepseek:
             if !store.deepseekAvailable { return "尚未检测到 DeepSeek CLI · 可尝试发送或检查电脑端" }
+        case .claude:
+            if !store.claudeAvailable { return "尚未检测到 Claude Code CLI · 仍可尝试发送" }
         case .antigravity: break
         }
         return nil
@@ -27,6 +29,7 @@ private enum ProviderFilter: String, CaseIterable, Identifiable {
     case all
     case antigravity
     case codex
+    case claude
     case deepseek
 
     var id: String { rawValue }
@@ -35,6 +38,7 @@ private enum ProviderFilter: String, CaseIterable, Identifiable {
         case .all: "全部"
         case .antigravity: "AGY"
         case .codex: "Codex"
+        case .claude: "Claude"
         case .deepseek: "DeepSeek"
         }
     }
@@ -220,6 +224,7 @@ struct ConversationsView: View {
             case .all: true
             case .antigravity: conv.effectiveProvider == .antigravity
             case .codex: conv.effectiveProvider == .codex
+            case .claude: conv.effectiveProvider == .claude
             case .deepseek: conv.effectiveProvider == .deepseek
             }
             guard matchesProvider else { return false }
@@ -230,6 +235,7 @@ struct ConversationsView: View {
             if (conv.projectPath ?? "").lowercased().contains(q) { return true }
             let providerName: String = switch conv.effectiveProvider {
             case .codex: "codex"
+            case .claude: "claude code"
             case .deepseek: "deepseek dsh"
             case .antigravity: "antigravity"
             }
@@ -275,6 +281,7 @@ struct ConversationsView: View {
                     } else {
                         switch filter {
                         case .codex: "暂无 Codex 会话"
+                        case .claude: "暂无 Claude Code 会话"
                         case .deepseek: "暂无 DeepSeek 会话"
                         default: "暂无活跃会话"
                         }
@@ -283,7 +290,7 @@ struct ConversationsView: View {
                         emptyTitle,
                         systemImage: searchText.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass",
                         description: Text(searchText.isEmpty
-                                          ? "连接电脑后会自动同步 Antigravity、Codex 与 DeepSeek 会话，或点击右上角 + 发起新任务。"
+                                          ? "连接电脑后会自动同步已启用的 Agent 会话，或点击右上角 + 发起新任务。"
                                           : "换个关键词试试，或清空搜索条件。")
                     )
                 } else {
@@ -591,6 +598,9 @@ private struct ConversationsTopControls: View {
                     if store.agents.enabled.contains(.deepseek) {
                         serviceStatus("DeepSeek", detail: store.deepseekAvailable ? "CLI 已识别" : "尚未检测到 · 请检查电脑端 Harness", unavailable: !store.deepseekAvailable)
                     }
+                    if store.agents.enabled.contains(.claude) {
+                        serviceStatus("Claude Code", detail: store.claudeAvailable ? "CLI 已识别" : "尚未检测到 CLI", unavailable: !store.claudeAvailable)
+                    }
                     Text("检测仅供参考，不拦截发送；实际结果以发送响应为准。")
                         .font(.caption2).foregroundStyle(.secondary)
                 } else {
@@ -625,6 +635,7 @@ private struct ConversationsTopControls: View {
     private var hasUnavailableService: Bool {
         guard case .connected = store.connectionState else { return true }
         return (store.agents.enabled.contains(.codex) && (!store.codexAvailable || store.codexDesktopAvailable == false))
+            || (store.agents.enabled.contains(.claude) && !store.claudeAvailable)
             || (store.agents.enabled.contains(.deepseek) && !store.deepseekAvailable)
     }
 
@@ -772,9 +783,13 @@ private struct DeleteConversationSheet: View {
                             .multilineTextAlignment(.trailing)
                     }
                     LabeledContent("引擎") {
-                        Text(conversation.effectiveProvider == .codex
-                             ? "Codex"
-                             : (conversation.effectiveProvider == .deepseek ? "DeepSeek Harness" : "Antigravity"))
+                        let engineLabel: String = switch conversation.effectiveProvider {
+                        case .codex: "Codex"
+                        case .claude: "Claude Code"
+                        case .deepseek: "DeepSeek Harness"
+                        case .antigravity: "Antigravity"
+                        }
+                        Text(engineLabel)
                     }
                     if let project = conversation.projectPath, !project.isEmpty {
                         LabeledContent("目录") {
@@ -881,6 +896,7 @@ private struct NewConversationSheet: View {
     private var modelOptions: [ModelOption] {
         switch provider {
         case .codex: store.availableModels.codex.filter { target == .cli || !$0.id.hasSuffix(":fast") }
+        case .claude: store.availableModels.effectiveClaude
         case .antigravity: store.availableModels.antigravity
         case .deepseek: store.availableModels.effectiveDeepSeek
         }
@@ -921,7 +937,7 @@ private struct NewConversationSheet: View {
                         if target == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
                     }
 
-                    if provider != .deepseek {
+                    if provider != .deepseek && provider != .claude {
                         Picker("运行方式", selection: $target) {
                             ForEach(SessionTarget.allCases) { item in
                                 Text(item.label).tag(item)
@@ -1126,6 +1142,8 @@ private struct NewConversationSheet: View {
             "通过本机 codex exec 在指定文件夹与沙箱内后台执行，结果实时流式同步。"
         case (.deepseek, _):
             "通过本机 DeepSeek Harness（dsh headless）在所选文件夹直接运行，会话实时同步到桌面端。"
+        case (.claude, _):
+            "通过本机 Claude Code CLI（claude -p）在所选文件夹后台执行，支持多轮追问与远程审批。"
         }
     }
 
@@ -1145,7 +1163,7 @@ private struct NewConversationSheet: View {
                 cwd: trimmedCwd.isEmpty ? nil : trimmedCwd,
                 sandbox: provider == .codex ? sandbox : nil,
                 model: selectedModel.isEmpty ? nil : selectedModel,
-                target: target.rawValue
+                target: provider == .claude ? "cli" : target.rawValue
             )
             isCreating = false
             if result.ok {
@@ -1387,6 +1405,7 @@ struct ConversationRowView: View, @MainActor Equatable {
     private var providerIcon: String {
         switch conversation.effectiveProvider {
         case .codex: "terminal.fill"
+        case .claude: "command.circle.fill"
         case .deepseek: "cpu.fill"
         case .antigravity: "sparkles"
         }
@@ -1395,6 +1414,7 @@ struct ConversationRowView: View, @MainActor Equatable {
     private var providerTint: Color {
         switch conversation.effectiveProvider {
         case .codex: .mint
+        case .claude: .orange
         case .deepseek: .cyan
         case .antigravity: .indigo
         }
@@ -1423,13 +1443,7 @@ private struct SkillPickerSheet: View {
     @State private var failed = false
     @State private var refreshCount = 0
 
-    private var engineName: String {
-        switch provider {
-        case .antigravity: "Antigravity"
-        case .codex: "Codex"
-        case .deepseek: "DeepSeek"
-        }
-    }
+    private var engineName: String { provider.agentName }
 
     private var filteredSkills: [SkillOption] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1661,6 +1675,7 @@ struct ConversationDetailView: View {
     private var modelOptions: [ModelOption] {
         switch conversation.effectiveProvider {
         case .codex: store.availableModels.codex.filter { conversation.codexDesktop == false || !$0.id.hasSuffix(":fast") }
+        case .claude: store.availableModels.effectiveClaude
         case .antigravity: store.availableModels.antigravity
         case .deepseek: store.availableModels.effectiveDeepSeek
         }
@@ -1944,7 +1959,11 @@ struct ConversationDetailView: View {
                 }
 
                 HStack(spacing: 6) {
-                    let modelPillTint: Color = conversation.effectiveProvider == .deepseek ? .cyan : .indigo
+                    let modelPillTint: Color = switch conversation.effectiveProvider {
+                    case .deepseek: .cyan
+                    case .claude: .orange
+                    default: .indigo
+                    }
                     Menu {
                         Button {
                             applyModelSelection("")
@@ -2161,10 +2180,14 @@ struct ConversationDetailView: View {
                         }
                     }
 
+                    let inputPlaceholder: String = switch conversation.effectiveProvider {
+                    case .codex: "向 Codex 发送追问…"
+                    case .claude: "向 Claude Code 发送追问…"
+                    case .deepseek: "向 DeepSeek 发送追问…"
+                    case .antigravity: "向 Antigravity 发送追问…"
+                    }
                     TextField(
-                        conversation.effectiveProvider == .codex
-                            ? "向 Codex 发送追问…"
-                            : (conversation.effectiveProvider == .deepseek ? "向 DeepSeek 发送追问…" : "向 Antigravity 发送追问…"),
+                        inputPlaceholder,
                         text: draftTextBinding,
                         axis: .vertical
                     )
@@ -2257,7 +2280,7 @@ struct ConversationDetailView: View {
                 usage: store.quotaUsage,
                 isLoading: store.isLoadingQuota,
                 agents: store.agents,
-                initialTab: conversation.effectiveProvider == .codex ? .codex : (conversation.effectiveProvider == .deepseek ? .deepseek : .antigravity),
+                initialTab: QuotaProviderTab(rawValue: conversation.effectiveProvider.rawValue) ?? .antigravity,
                 onRefresh: {
                     Task { await store.refreshQuota(force: true) }
                 }
@@ -2341,6 +2364,7 @@ private struct ConversationRunningBanner: View {
     private var bannerTint: Color {
         switch live.effectiveProvider {
         case .codex: .mint
+        case .claude: .orange
         case .deepseek: .cyan
         case .antigravity: .indigo
         }
@@ -2352,8 +2376,9 @@ private struct ConversationRunningBanner: View {
         }
         if live.runState == .waitingApproval { return "Antigravity 正在等待审批…" }
         switch live.effectiveProvider {
-        case .codex: return "Codex 正在 电脑上执行…"
-        case .deepseek: return "DeepSeek 正在 电脑上执行…"
+        case .codex: return "Codex 正在电脑上执行…"
+        case .deepseek: return "DeepSeek 正在电脑上执行…"
+        case .claude: return "Claude Code 正在电脑上执行…"
         case .antigravity: return "Antigravity 正在思考与执行…"
         }
     }
@@ -2510,9 +2535,13 @@ private struct ConversationTranscriptListView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.mini)
-                                Text(provider == .codex
-                                     ? "Codex 正在执行中…"
-                                     : (provider == .deepseek ? "DeepSeek 正在执行中…" : "Antigravity 正在思考中…"))
+                                let runningHint: String = switch provider {
+                                case .codex: "Codex 正在执行中…"
+                                case .claude: "Claude Code 正在执行中…"
+                                case .deepseek: "DeepSeek 正在执行中…"
+                                case .antigravity: "Antigravity 正在思考中…"
+                                }
+                                Text(runningHint)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

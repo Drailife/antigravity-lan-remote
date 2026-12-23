@@ -17,6 +17,8 @@ import AntigravityRemoteShared
     #expect(profiles[1].agentPreferences == prefs)
     #expect(prefs.defaultProvider == .codex)
     prefs.setEnabled(false, for: .codex)
+    #expect(prefs.enabled == [.deepseek, .claude])
+    prefs.setEnabled(false, for: .claude)
     prefs.setEnabled(false, for: .deepseek)
     #expect(prefs.enabled == [.deepseek])
     #expect(prefs.defaultProvider == .deepseek)

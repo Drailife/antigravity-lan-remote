@@ -916,6 +916,7 @@ enum QuotaProviderTab: String, CaseIterable, Identifiable {
     case antigravity
     case codex
     case deepseek
+    case claude
 
     var id: String { rawValue }
     var label: String {
@@ -923,6 +924,7 @@ enum QuotaProviderTab: String, CaseIterable, Identifiable {
         case .antigravity: "Antigravity"
         case .codex: "Codex"
         case .deepseek: "DeepSeek"
+        case .claude: "Claude Code"
         }
     }
 }
@@ -963,7 +965,7 @@ private func quotaWindowShortLabel(_ window: String) -> String {
 }
 
 private func matchingQuotaGroups(for provider: AgentProvider, modelText: String, usage: QuotaUsage?) -> [QuotaGroup] {
-    guard provider != .deepseek, let groups = usage?.groups, !groups.isEmpty else { return [] }
+    guard provider != .deepseek && provider != .claude, let groups = usage?.groups, !groups.isEmpty else { return [] }
     let lower = modelText.lowercased()
     if provider == .codex {
         return groups.filter { $0.name.lowercased().contains("codex") }
@@ -1074,8 +1076,8 @@ struct CompactQuotaBar: View {
                 Divider().padding(.leading, 32)
             }
             if agents.enabled.contains(.codex) { codexRow }
-            if agents.enabled == [.deepseek] {
-                Text("DeepSeek 暂未接入额度查询").font(.caption).foregroundStyle(.secondary).padding(10)
+            if !agents.enabled.contains(.antigravity) && !agents.enabled.contains(.codex) {
+                Text("当前启用的引擎暂未接入额度查询").font(.caption).foregroundStyle(.secondary).padding(10)
             }
         }
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
@@ -1236,7 +1238,7 @@ struct InChatQuotaPanel: View {
                 Image(systemName: provider == .codex ? "terminal.fill" : "sparkles")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(accentColor)
-                Text(provider == .codex ? "Codex 剩余额度" : (provider == .deepseek ? "DeepSeek 额度" : "Antigravity 剩余额度"))
+                Text(provider == .codex ? "Codex 剩余额度" : (provider == .deepseek || provider == .claude ? provider.agentName + " 额度" : "Antigravity 剩余额度"))
                     .font(.caption.bold())
                     .foregroundStyle(.primary)
 
@@ -1253,7 +1255,7 @@ struct InChatQuotaPanel: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(isLoading || provider == .deepseek)
+                .disabled(isLoading || provider == .deepseek || provider == .claude)
 
                 Button("详情", action: onOpenDetail)
                     .font(.caption2.weight(.semibold))
@@ -1274,7 +1276,7 @@ struct InChatQuotaPanel: View {
                         ProgressView()
                             .controlSize(.mini)
                     }
-                    Text(provider == .deepseek ? "暂未接入 DeepSeek 额度查询，请在电脑端查看。" : isLoading ? "正在获取最新额度…" : ((provider == .antigravity ? usage?.antigravityError : usage?.error) ?? "暂无当前引擎额度数据"))
+                    Text(provider == .deepseek || provider == .claude ? "暂未接入 " + provider.agentName + " 额度查询，请在电脑端查看。" : isLoading ? "正在获取最新额度…" : ((provider == .antigravity ? usage?.antigravityError : usage?.error) ?? "暂无当前引擎额度数据"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1478,6 +1480,7 @@ struct QuotaDetailSheet: View {
         case .antigravity: .antigravity
         case .codex: .codex
         case .deepseek: .deepseek
+        case .claude: .claude
         }
         return usage?.groups(for: provider) ?? []
     }
@@ -1544,7 +1547,7 @@ struct QuotaDetailSheet: View {
                     ContentUnavailableView(
                         isLoading ? "正在刷新额度…" : "暂无 \(selectedTab.label) 额度数据",
                         systemImage: "gauge.with.dots.needle.33percent",
-                        description: Text(selectedTab == .deepseek ? "暂未接入 DeepSeek 额度查询，请在电脑端查看。" : (selectedTab == .antigravity ? usage?.antigravityError : usage?.error) ?? "点击右上角刷新按钮获取最新额度。")
+                        description: Text(selectedTab == .deepseek || selectedTab == .claude ? "暂未接入 " + selectedTab.label + " 额度查询，请在电脑端查看。" : (selectedTab == .antigravity ? usage?.antigravityError : usage?.error) ?? "点击右上角刷新按钮获取最新额度。")
                     )
                 }
             }

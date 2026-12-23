@@ -260,6 +260,7 @@ function parseDshRow(row, tail, mtime, stops) {
         error: kind === 'error' ? redact(string(row.data?.reason?.message || 'Turn failed')) : null,
         summary: redact(tail.lastText || '').slice(0, 240),
         seq,
+        timestampMs: Number.isFinite(date.getTime()) ? date.getTime() : mtime.getTime(),
       });
       break;
     }
@@ -346,6 +347,7 @@ export class DeepSeekHarness {
     this.defaultCwd = options.defaultCwd;
     this.maxSessions = options.maxSessions ?? 80;
     this.staleRunningMs = options.staleRunningMs ?? 300000;
+    this.notifyFreshMs = options.notifyFreshMs ?? 120000;
     this.startTimeoutMs = options.startTimeoutMs ?? 15000;
     this.emit = options.emit ?? (() => {});
     this.archivedIds = options.archivedIds ?? new Set();
@@ -453,7 +455,8 @@ export class DeepSeekHarness {
     if (this.archivedIds.has(id)) return;
     this.sessionDirs.set(id, sdir);
     let tail = this.tails.get(filePath);
-    if (!tail || st.size < tail.offset || st.ino !== tail.ino) {
+    const isInitialFileLoad = !tail || st.size < tail.offset || st.ino !== tail.ino;
+    if (isInitialFileLoad) {
       tail = {
         id,
         rawId,
@@ -528,15 +531,18 @@ export class DeepSeekHarness {
     if (added.length && !this.initialScan) {
       this.emit('transcript.delta', { conversationId: id, items: added });
     }
-    if (!this.initialScan) {
-      for (const stop of stops) {
-        this.emit('task.stopped', {
-          conversationId: id,
-          title: summary.title,
-          terminationReason: stop.terminationReason,
-          error: stop.error,
-          summary: stop.summary,
-        });
+    if (!this.initialScan && stops.length) {
+      if (!isInitialFileLoad || this.activeRuns.has(id)) {
+        const latestStop = stops[stops.length - 1];
+        if (latestStop.timestampMs >= Date.now() - this.notifyFreshMs) {
+          this.emit('task.stopped', {
+            conversationId: id,
+            title: summary.title,
+            terminationReason: latestStop.terminationReason,
+            error: latestStop.error,
+            summary: latestStop.summary,
+          });
+        }
       }
     }
   }

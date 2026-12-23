@@ -1,195 +1,261 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Antigravity LAN Remote</title>
-    <link rel="stylesheet" href="/ui/styles.css" />
-  </head>
-  <body>
-    <div id="app" class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <span class="dot" id="conn-dot" data-state="disconnected"></span>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Antigravity LAN Remote</title>
+  <link rel="stylesheet" href="/ui/styles/tokens.css">
+  <link rel="stylesheet" href="/ui/styles/components.css">
+  <link rel="stylesheet" href="/ui/styles.css">
+  <script defer src="/ui/qr.js"></script>
+  <script defer src="/ui/js/api.js"></script>
+  <script defer src="/ui/js/views.js"></script>
+  <script defer src="/ui/app.js"></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <section id="lan-pair-gate" class="card" aria-labelledby="gate-host-name" hidden>
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <rect x="5" y="10" width="14" height="11" rx="2"/>
+        <path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>
+      </svg>
+      <h1 id="gate-host-name">Mac Bridge</h1>
+      <p class="prose-copy">请在 Mac 端打开配对二维码，输入 6 位配对码以授权此设备。</p>
+      <form id="lan-pair-form" class="stack">
+        <label class="field">6 位配对码
+          <input id="lan-pair-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required>
+        </label>
+        <label class="field">设备名称
+          <input id="lan-device-name" type="text" placeholder="iPhone Safari" value="Mobile Safari" required>
+        </label>
+        <p id="lan-pair-error" class="error-text" role="alert" hidden></p>
+        <button class="btn btn-primary" type="submit">配对并连接</button>
+      </form>
+    </section>
+
+    <div id="workspace-frame" class="workspace-frame" hidden>
+      <aside class="rail">
+        <header class="compact-header">
+          <div class="brand">
+            <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 3v3m0 12v3M3 12h3m12 0h3m-9 0 6-6"/>
+              <circle cx="12" cy="12" r="2"/>
+            </svg>
+            <div class="brand-copy">
+              <h1 id="host-title">Antigravity LAN Remote</h1>
+              <span id="conn-status-pill" class="badge conn-status-pill">
+                <span id="conn-dot" class="conn-dot" data-state="connecting" aria-hidden="true"></span>
+                <span id="host-subtitle">正在连接…</span>
+              </span>
+              <span id="tls-badge" class="badge" hidden></span>
+            </div>
+          </div>
+          <div class="rail-footer">
+            <div class="mode-switch" role="group" aria-label="审批模式">
+              <button id="btn-mode-desk" class="btn btn-sm seg-btn" type="button" data-mode="desk" aria-pressed="false">在桌</button>
+              <button id="btn-mode-remote" class="btn btn-sm seg-btn" type="button" data-mode="remote" aria-pressed="true">离开</button>
+            </div>
+            <button id="btn-open-pair-dialog" class="btn btn-primary" type="button" hidden>+ 配对<span class="desktop-only">新设备</span></button>
+            <button id="btn-unpair-self" class="btn" type="button" hidden>退出当前设备</button>
+          </div>
+        </header>
+        <div class="nav-tabs" role="tablist" aria-label="工作区">
+          <button id="tab-inbox" class="nav-btn" type="button" role="tab" data-view="inbox" aria-selected="true" aria-controls="view-inbox">收件箱 <span id="nav-badge-inbox" class="nav-badge" hidden></span></button>
+          <button id="tab-sessions" class="nav-btn" type="button" role="tab" data-view="sessions" aria-selected="false" aria-controls="view-sessions" tabindex="-1">会话 <span id="nav-badge-sessions" class="nav-badge" hidden></span></button>
+          <button id="tab-devices" class="nav-btn" type="button" role="tab" data-view="devices" aria-selected="false" aria-controls="view-devices" tabindex="-1">设备 <span id="nav-badge-devices" class="nav-badge" hidden></span></button>
+          <button id="tab-settings" class="nav-btn" type="button" role="tab" data-view="settings" aria-selected="false" aria-controls="view-settings" tabindex="-1">策略</button>
+        </div>
+      </aside>
+
+      <main class="stage">
+        <header class="stage-header">
           <div>
-            <h1 id="host-title">Antigravity LAN Remote</h1>
-            <p class="subtitle" id="host-subtitle">Connecting to local bridge…</p>
+            <h2 id="stage-title">收件箱与实时状态</h2>
+            <p id="stage-subtitle" class="prose-copy">待审批工具调用、MCP 问答与四引擎运行概览</p>
           </div>
-        </div>
-        <div class="topbar-actions">
-          <div class="mode-switch" role="group" aria-label="Approval Mode">
-            <button id="btn-mode-desk" class="seg-btn" type="button" data-mode="desk">在桌模式</button>
-            <button id="btn-mode-remote" class="seg-btn" type="button" data-mode="remote">离开模式</button>
+          <div class="actions">
+            <button id="btn-refresh-all" class="btn" type="button">刷新</button>
+            <button id="btn-open-new-conv" class="btn btn-primary" type="button">+ 新建任务</button>
           </div>
-        </div>
-      </header>
-
-      <!-- LAN Mobile Pairing Gate (shown only on non-loopback browsers until paired) -->
-      <section id="lan-pair-gate" class="card hidden">
-        <div class="card-head">
-          <h2>配对到 Mac Bridge</h2>
-          <span class="badge badge-info">LAN Web Client</span>
-        </div>
-        <p class="muted">请在 Mac 端 Antigravity 右侧面板点击「添加设备」，输入 6 位动态配对码完成绑定。</p>
-        <form id="lan-pair-form" class="stack">
-          <label class="field">
-            <span>6 位配对码</span>
-            <input id="lan-pair-code" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="123456" required />
-          </label>
-          <label class="field">
-            <span>设备名称</span>
-            <input id="lan-device-name" type="text" placeholder="iPhone Safari" value="Mobile Safari" required />
-          </label>
-          <button class="btn btn-primary" type="submit">配对并连接</button>
-          <p id="lan-pair-error" class="error-text hidden"></p>
-        </form>
-      </section>
-
-      <!-- Main Dashboard -->
-      <main id="dashboard" class="grid">
-        <!-- Status KPI Strip -->
-        <section class="kpi-strip">
-          <div class="kpi">
-            <span class="kpi-label">待审批</span>
-            <strong class="kpi-value" id="kpi-pending">0</strong>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">活跃会话</span>
-            <strong class="kpi-value" id="kpi-conversations">0</strong>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">在线设备</span>
-            <strong class="kpi-value" id="kpi-devices">0</strong>
-          </div>
-        </section>
-
-        <!-- Pending Approvals & Remote Questions -->
-        <section class="card" id="approvals-card">
-          <div class="card-head">
-            <h2>待审批队列</h2>
-            <span class="badge" id="approvals-count-badge">0</span>
-          </div>
-          <div id="approvals-list" class="stack">
-            <p class="empty">当前没有待审批的工具调用。</p>
-          </div>
-        </section>
-
-        <section class="card hidden" id="questions-card">
-          <div class="card-head">
-            <h2>远程问答（MCP）</h2>
-            <span class="badge badge-info" id="questions-count-badge">0</span>
-          </div>
-          <div id="questions-list" class="stack"></div>
-        </section>
-
-        <!-- Mac Admin Pairing & Network (Loopback only) -->
-        <section class="card" id="pairing-card">
-          <div class="card-head">
-            <h2>设备配对与局域网地址</h2>
-            <button id="btn-start-pair" class="btn btn-primary btn-sm" type="button">添加设备</button>
-          </div>
-          <div id="pair-active-box" class="pair-box hidden">
-            <div id="qr-container" class="qr-box" aria-label="Pairing QR Code"></div>
-            <div class="pair-meta">
-              <div class="pair-code" id="pair-code-display">------</div>
-              <p class="muted" id="pair-countdown">有效剩余 120s</p>
-              <code class="mono-small" id="pair-uri-display"></code>
-              <button id="btn-cancel-pair" class="btn btn-ghost btn-sm" type="button">取消配对</button>
+        </header>
+        <div class="stage-content">
+          <section id="view-inbox" class="view-panel" data-view="inbox" role="tabpanel" aria-labelledby="tab-inbox">
+            <div class="kpi-grid">
+              <article class="kpi"><h3>待处理</h3><p id="kpi-pending" class="kpi-value">0</p></article>
+              <article class="kpi"><h3>运行中 / 会话</h3><p id="kpi-sessions" class="kpi-value">0 / 0</p></article>
+              <article class="kpi"><h3>在线 / 已配对设备</h3><p id="kpi-devices" class="kpi-value">0 / 0</p></article>
             </div>
-          </div>
-          <div class="addr-list" id="network-addresses"></div>
-        </section>
-
-        <!-- Conversations -->
-        <section class="card" id="conversations-card">
-          <div class="card-head">
-            <h2>活跃会话</h2>
-            <button id="btn-refresh-convs" class="btn btn-ghost btn-sm" type="button">刷新</button>
-          </div>
-          <div id="conversations-list" class="stack">
-            <p class="empty">暂无会话记录。</p>
-          </div>
-          <form id="new-conv-form" class="inline-form">
-            <input id="new-conv-prompt" type="text" placeholder="输入 Prompt 发起新会话…" />
-            <button class="btn btn-primary btn-sm" type="submit">新建</button>
-          </form>
-        </section>
-
-        <!-- Paired Devices -->
-        <section class="card" id="devices-card">
-          <div class="card-head">
-            <h2>已配对设备</h2>
-            <button id="btn-unpair-self" class="btn btn-ghost btn-sm hidden" type="button">退出当前设备</button>
-          </div>
-          <div id="devices-list" class="stack">
-            <p class="empty">尚未配对任何设备。</p>
-          </div>
-        </section>
-
-        <!-- Bark Push Notifications -->
-        <section class="card" id="bark-card">
-          <div class="card-head">
-            <h2>Bark 离线推送</h2>
-            <div class="approval-actions">
-              <button id="btn-test-bark" class="btn btn-ghost btn-sm" type="button">测试推送</button>
-              <button id="btn-save-bark" class="btn btn-primary btn-sm" type="button">保存</button>
+            <div class="inbox-grid">
+              <div class="stack">
+                <section id="approvals-section" class="card">
+                  <header class="card-head"><h3>待审批</h3><span id="approvals-count-badge" class="badge">0</span></header>
+                  <div id="approvals-list" class="stack"><p class="empty-state">暂无待审批请求</p></div>
+                </section>
+                <section id="questions-section" class="card" hidden>
+                  <header class="card-head"><h3>MCP 问答</h3><span id="questions-count-badge" class="badge">0</span></header>
+                  <div id="questions-list" class="stack"></div>
+                </section>
+              </div>
+              <section id="engines-card" class="card">
+                <h3>引擎与 Bridge 状态</h3>
+                <div id="engines-list" class="stack"></div>
+                <div class="actions">
+                  <button id="btn-quick-new-conv" class="btn btn-primary" type="button">+ 新建任务</button>
+                  <button id="btn-quick-pair" class="btn" type="button" hidden>打开配对二维码</button>
+                </div>
+              </section>
             </div>
-          </div>
-          <div class="stack">
-            <label class="toggle-row">
-              <span>启用 Bark 推送（iPhone 锁屏/手表离线必达）</span>
-              <input id="bark-enabled" type="checkbox" />
-            </label>
-            <label class="field">
-              <span>Bark 推送链接或 Device Key（支持直接粘贴 https://api.day.app/你的Key）</span>
-              <input id="bark-endpoint" type="text" placeholder="https://api.day.app/YourDeviceKey" />
-            </label>
-            <label class="field">
-              <span>分组名称</span>
-              <input id="bark-group" type="text" value="Antigravity" placeholder="Antigravity" />
-            </label>
-            <label class="toggle-row">
-              <span>任务完成 / AI 回复结束时推送</span>
-              <input id="bark-on-stop" type="checkbox" checked />
-            </label>
-            <label class="toggle-row">
-              <span>需要远程审批 / MCP 提问时推送</span>
-              <input id="bark-on-approval" type="checkbox" checked />
-            </label>
-            <p id="bark-status" class="muted"></p>
-          </div>
-        </section>
+          </section>
 
-        <!-- Rules Quick Config -->
-        <section class="card" id="rules-card">
-          <div class="card-head">
-            <h2>审批过滤规则</h2>
-            <button id="btn-save-rules" class="btn btn-primary btn-sm" type="button">保存规则</button>
-          </div>
-          <div class="stack">
-            <label class="toggle-row">
-              <span>跟随 Antigravity Turbo 模式（开启 Turbo 时自动交由电脑执行，不向手机弹窗）</span>
-              <input id="rule-respect-turbo" type="checkbox" checked />
-            </label>
-            <label class="toggle-row">
-              <span>自动放行只读工具（read_file / search_web / update_focus 等）</span>
-              <input id="rule-auto-readonly" type="checkbox" checked />
-            </label>
-            <label class="field">
-              <span>白名单命令正则（每行一条，自动放行）</span>
-              <textarea id="rule-allow-patterns" rows="3" placeholder="^git (status|diff|log)"></textarea>
-            </label>
-            <label class="field">
-              <span>硬拒绝命令正则（每行一条，直接拒绝）</span>
-              <textarea id="rule-deny-patterns" rows="2" placeholder="rm -rf /"></textarea>
-            </label>
-            <p id="rules-status" class="muted"></p>
-          </div>
-        </section>
+          <section id="view-sessions" class="view-panel" data-view="sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
+            <div class="sessions-toolbar">
+              <div id="provider-filters" class="actions" role="group" aria-label="引擎筛选">
+                <button class="filter-pill" type="button" data-provider="all" aria-pressed="true">全部</button>
+                <button class="filter-pill" type="button" data-provider="antigravity" aria-pressed="false">AGY</button>
+                <button class="filter-pill" type="button" data-provider="codex" aria-pressed="false">Codex</button>
+                <button class="filter-pill" type="button" data-provider="claude" aria-pressed="false">Claude</button>
+                <button class="filter-pill" type="button" data-provider="deepseek" aria-pressed="false">DeepSeek</button>
+              </div>
+              <input id="sessions-search" type="search" aria-label="搜索会话" placeholder="搜索标题、目录或消息…">
+              <div class="actions">
+                <button id="btn-refresh-convs" class="btn" type="button">刷新</button>
+                <button id="btn-open-new-conv-inline" class="btn btn-primary" type="button">+ 新建任务</button>
+              </div>
+            </div>
+            <div id="sessions-list" class="stack"></div>
+          </section>
+
+          <section id="view-devices" class="view-panel" data-view="devices" role="tabpanel" aria-labelledby="tab-devices" hidden>
+            <section id="network-card" class="card" hidden>
+              <h3>网络与安全</h3>
+              <div id="network-info" class="stack"></div>
+              <div class="actions"><button id="btn-start-pair" class="btn btn-primary" type="button">生成配对二维码</button></div>
+            </section>
+            <section id="devices-card" class="card">
+              <h3>已配对设备</h3>
+              <div id="devices-list" class="stack"></div>
+            </section>
+          </section>
+
+          <section id="view-settings" class="view-panel settings-grid" data-view="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+            <section id="rules-card" class="card">
+              <h3>审批策略</h3>
+              <label class="switch-field"><input type="checkbox" switch id="rule-respect-turbo"><span>跟随 Antigravity Turbo 模式（仅作用于 Antigravity）</span></label>
+              <label class="switch-field"><input type="checkbox" switch id="rule-auto-readonly"><span>自动放行只读工具（<code>read_file</code> / <code>Read</code> / <code>Grep</code> / <code>search_web</code> 等）</span></label>
+              <label class="switch-field"><input type="checkbox" switch id="rule-auto-safe"><span>安全自动放行（仅拦截高危命令与跨工作区写入）</span></label>
+              <label class="field">白名单命令正则（每行一条）<textarea id="rule-allow-patterns" class="mono" rows="4" spellcheck="false"></textarea></label>
+              <label class="field">硬拒绝命令正则（每行一条）<textarea id="rule-deny-patterns" class="mono" rows="4" spellcheck="false"></textarea></label>
+              <p id="rules-status" class="status-text" role="status"></p>
+              <div class="actions"><button id="btn-save-rules" class="btn btn-primary" type="button">保存规则</button></div>
+            </section>
+            <section id="bark-card" class="card">
+              <h3>Bark 离线推送</h3>
+              <label class="switch-field"><input type="checkbox" switch id="bark-enabled"><span>启用 Bark 推送（仅在离开模式推送）</span></label>
+              <label class="switch-field"><input type="checkbox" switch id="bark-on-stop"><span>任务完成 / AI 回复结束时推送</span></label>
+              <label class="switch-field"><input type="checkbox" switch id="bark-on-approval"><span>需要远程审批时推送</span></label>
+              <label class="switch-field"><input type="checkbox" switch id="bark-on-question"><span>MCP 远程提问时推送</span></label>
+              <label class="switch-field"><input type="checkbox" switch id="bark-on-error"><span>任务异常中断时推送</span></label>
+              <label class="field">Bark 推送链接或 Device Key
+                <input id="bark-endpoint" type="text" placeholder="https://api.day.app/YourKey" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="field">分组名称<input id="bark-group" type="text" placeholder="Antigravity"></label>
+              <p id="bark-status" class="status-text" role="status"></p>
+              <div class="actions">
+                <button id="btn-test-bark" class="btn" type="button">测试推送</button>
+                <button id="btn-save-bark" class="btn btn-primary" type="button">保存配置</button>
+              </div>
+            </section>
+          </section>
+        </div>
       </main>
     </div>
+  </div>
 
-    <script defer src="/ui/qr.js"></script>
-    <script defer src="/ui/app.js"></script>
-  </body>
+  <dialog id="dialog-pairing" closedby="any" aria-labelledby="pairing-title">
+    <header class="dialog-header">
+      <h2 id="pairing-title">配对新设备</h2>
+      <button class="btn btn-sm" type="button" data-dialog-close aria-label="关闭配对对话框">×</button>
+    </header>
+    <div class="dialog-body pairing-body">
+      <div id="qr-container"></div>
+      <p id="pair-code-display" class="pair-code"></p>
+      <p id="pair-countdown"></p>
+      <code id="pair-uri-display"></code>
+    </div>
+    <footer class="dialog-footer">
+      <button id="btn-copy-pair-uri" class="btn" type="button">复制配对链接</button>
+      <button id="btn-cancel-pair" class="btn" type="button">取消配对</button>
+    </footer>
+  </dialog>
+
+  <dialog id="dialog-new-conv" closedby="any" aria-labelledby="new-conv-heading">
+    <header class="dialog-header">
+      <h2 id="new-conv-heading">新建任务</h2>
+      <button class="btn btn-sm" type="button" data-dialog-close aria-label="关闭新建任务对话框">×</button>
+    </header>
+    <form id="new-conv-form">
+      <div class="dialog-body">
+        <label class="field">引擎
+          <select id="new-conv-provider">
+            <option value="antigravity">Antigravity</option>
+            <option value="codex">Codex</option>
+            <option value="claude">Claude Code</option>
+            <option value="deepseek">DeepSeek</option>
+          </select>
+        </label>
+        <label class="field">模型<select id="new-conv-model"><option value="">默认模型</option></select></label>
+        <label class="field">工作目录<input list="workspace-datalist" id="new-conv-cwd"></label>
+        <datalist id="workspace-datalist"></datalist>
+        <label class="field">标题（可选）<input id="new-conv-title" type="text"></label>
+        <label class="field">任务提示<textarea id="new-conv-prompt" rows="4" required></textarea></label>
+        <p id="new-conv-error" class="error-text" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <button class="btn" type="button" data-dialog-close>取消</button>
+        <button class="btn btn-primary" type="submit">发起任务</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="dialog-transcript" closedby="any" aria-labelledby="transcript-title">
+    <header class="dialog-header">
+      <div class="transcript-heading">
+        <span id="transcript-provider" class="provider-badge" hidden></span>
+        <h2 id="transcript-title">会话记录</h2>
+        <p id="transcript-meta"></p>
+      </div>
+      <div class="actions">
+        <span id="transcript-state" class="badge"></span>
+        <button id="btn-transcript-cancel" class="btn btn-sm btn-danger" type="button" hidden>停止</button>
+        <button class="btn btn-sm" type="button" data-dialog-close aria-label="关闭会话记录">×</button>
+      </div>
+    </header>
+    <div id="transcript-messages" class="dialog-body transcript-messages" tabindex="0" aria-label="会话消息"></div>
+    <footer class="dialog-footer">
+      <form id="transcript-reply-form" class="actions">
+        <input id="transcript-reply-input" type="text" aria-label="追问内容" placeholder="追问此任务…" required>
+        <button class="btn btn-primary" type="submit">发送</button>
+      </form>
+    </footer>
+  </dialog>
+
+  <dialog id="dialog-confirm-revoke" closedby="any" aria-labelledby="revoke-title">
+    <header class="dialog-header">
+      <h2 id="revoke-title">撤销设备授权</h2>
+      <button class="btn btn-sm" type="button" data-dialog-close aria-label="关闭撤销确认">×</button>
+    </header>
+    <div class="dialog-body">
+      <p class="prose-copy">确定撤销 <strong id="revoke-device-name"></strong> 的授权吗？此设备需要重新配对才能连接。</p>
+    </div>
+    <footer class="dialog-footer">
+      <button class="btn" type="button" data-dialog-close>取消</button>
+      <button id="btn-confirm-revoke" class="btn btn-danger" type="button">确认撤销</button>
+    </footer>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" role="region" aria-label="系统通知"></div>
+  <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+</body>
 </html>

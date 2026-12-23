@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign, X509Certificate, randomBytes, createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
 import { readJson, saveJson } from './auth.mjs';
@@ -55,7 +55,7 @@ export function loadTls({
   dataDir,
   hostName,
   lanAddresses = [],
-  tls = process.env.AGY_REMOTE_TLS === '1',
+  tls,
   tlsCertPath = process.env.AGY_REMOTE_TLS_CERT_PATH,
   tlsKeyPath = process.env.AGY_REMOTE_TLS_KEY_PATH,
 }) {
@@ -64,12 +64,20 @@ export function loadTls({
     if (!tlsCertPath || !tlsKeyPath) throw Error('Provide both TLS certificate and key paths');
     pair = { cert: readFileSync(tlsCertPath), key: readFileSync(tlsKeyPath) };
   } else {
-    if (!tls) return null;
-    const path = join(dataDir, 'tls-identity.json');
-    pair = readJson(path, null);
+    const identityPath = join(dataDir, 'tls-identity.json');
+    const resolvedTls =
+      tls !== undefined
+        ? Boolean(tls)
+        : process.env.AGY_REMOTE_TLS === '1'
+          ? true
+          : process.env.AGY_REMOTE_TLS === '0'
+            ? false
+            : existsSync(identityPath);
+    if (!resolvedTls) return null;
+    pair = readJson(identityPath, null);
     if (!pair) {
       pair = identity(hostName, lanAddresses);
-      saveJson(path, pair);
+      saveJson(identityPath, pair);
     }
   }
   return {

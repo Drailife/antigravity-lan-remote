@@ -845,6 +845,7 @@ extension AgentProvider {
         case .antigravity: "Antigravity"
         case .codex: "Codex"
         case .deepseek: "DeepSeek"
+        case .claude: "Claude Code"
         }
     }
 }
@@ -887,7 +888,9 @@ private struct AgentSettingsView: View {
                         ForEach(agents.enabled, id: \.self) { Text($0.agentName).tag($0) }
                     }
                     ForEach(agents.enabled, id: \.self) { agent in
-                        if agent == .deepseek {
+                        if agent == .claude {
+                            LabeledContent(agent.agentName, value: "CLI")
+                        } else if agent == .deepseek {
                             LabeledContent(agent.agentName, value: "Harness CLI")
                         } else {
                             Picker(agent.agentName, selection: binding({ $0.cli.contains(agent) }, { prefs, useCLI in

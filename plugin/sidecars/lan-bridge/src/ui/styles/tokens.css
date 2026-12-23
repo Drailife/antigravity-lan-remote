@@ -1,0 +1,150 @@
+@layer reset, tokens, base, layout, components, utilities;
+
+@layer tokens {
+  :root {
+    color-scheme: light dark;
+
+    --bg-canvas-light: #f5f6f8;
+    --bg-canvas-dark: #0c0e12;
+    --bg-rail-light: #eceef2;
+    --bg-rail-dark: #101319;
+    --bg-surface-light: #ffffff;
+    --bg-surface-dark: #151922;
+    --bg-elevated-light: #f8f9fb;
+    --bg-elevated-dark: #1c212d;
+    --bg-code-light: #f1f3f7;
+    --bg-code-dark: #0a0d12;
+    --border-subtle-light: rgba(15, 23, 42, 0.09);
+    --border-subtle-dark: rgba(255, 255, 255, 0.08);
+    --border-strong-light: #7b8794;
+    --border-strong-dark: #637083;
+    --text-primary-light: #0f172a;
+    --text-primary-dark: #f1f5f9;
+    --text-secondary-light: #475569;
+    --text-secondary-dark: #94a3b8;
+    --text-muted-light: #64748b;
+    --text-muted-dark: #7c8aa0;
+    --accent-light: #4f46e5;
+    --accent-dark: #818cf8;
+    --accent-ink-light: #ffffff;
+    --accent-ink-dark: #0b1024;
+    --ok-light: #15803d;
+    --ok-dark: #22c55e;
+    --ok-ink-light: #ffffff;
+    --ok-ink-dark: #052e16;
+    --warn-light: #b45309;
+    --warn-dark: #f59e0b;
+    --danger-light: #dc2626;
+    --danger-dark: #f87171;
+    --danger-ink-light: #ffffff;
+    --danger-ink-dark: #2a0a0a;
+    --provider-agy-light: #4f46e5;
+    --provider-agy-dark: #818cf8;
+    --provider-codex-light: #0f766e;
+    --provider-codex-dark: #2dd4bf;
+    --provider-claude-light: #c2410c;
+    --provider-claude-dark: #fb923c;
+    --provider-deepseek-light: #0369a1;
+    --provider-deepseek-dark: #38bdf8;
+    --focus-ring-light: #4f46e5;
+    --focus-ring-dark: #a5b4fc;
+
+    --bg-canvas: var(--bg-canvas-light);
+    --bg-rail: var(--bg-rail-light);
+    --bg-surface: var(--bg-surface-light);
+    --bg-elevated: var(--bg-elevated-light);
+    --bg-code: var(--bg-code-light);
+    --border-subtle: var(--border-subtle-light);
+    --border-strong: var(--border-strong-light);
+    --text-primary: var(--text-primary-light);
+    --text-secondary: var(--text-secondary-light);
+    --text-muted: var(--text-muted-light);
+    --accent: var(--accent-light);
+    --accent-ink: var(--accent-ink-light);
+    --ok: var(--ok-light);
+    --ok-ink: var(--ok-ink-light);
+    --warn: var(--warn-light);
+    --danger: var(--danger-light);
+    --danger-ink: var(--danger-ink-light);
+    --provider-agy: var(--provider-agy-light);
+    --provider-codex: var(--provider-codex-light);
+    --provider-claude: var(--provider-claude-light);
+    --provider-deepseek: var(--provider-deepseek-light);
+    --focus-ring: var(--focus-ring-light);
+
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --text-xs: 0.75rem;
+    --text-sm: 0.8125rem;
+    --text-base: 0.875rem;
+    --text-md: 0.9375rem;
+    --text-lg: clamp(1rem, 0.9rem + 0.4vw, 1.25rem);
+    --text-kpi: clamp(1.375rem, 1.2rem + 0.7vw, 1.75rem);
+
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.25rem;
+    --space-6: 1.5rem;
+
+    --radius-sm: 0.5rem;
+    --radius-md: 0.75rem;
+    --radius-lg: 1rem;
+    --radius-pill: 999px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg-canvas: var(--bg-canvas-dark);
+      --bg-rail: var(--bg-rail-dark);
+      --bg-surface: var(--bg-surface-dark);
+      --bg-elevated: var(--bg-elevated-dark);
+      --bg-code: var(--bg-code-dark);
+      --border-subtle: var(--border-subtle-dark);
+      --border-strong: var(--border-strong-dark);
+      --text-primary: var(--text-primary-dark);
+      --text-secondary: var(--text-secondary-dark);
+      --text-muted: var(--text-muted-dark);
+      --accent: var(--accent-dark);
+      --accent-ink: var(--accent-ink-dark);
+      --ok: var(--ok-dark);
+      --ok-ink: var(--ok-ink-dark);
+      --warn: var(--warn-dark);
+      --danger: var(--danger-dark);
+      --danger-ink: var(--danger-ink-dark);
+      --provider-agy: var(--provider-agy-dark);
+      --provider-codex: var(--provider-codex-dark);
+      --provider-claude: var(--provider-claude-dark);
+      --provider-deepseek: var(--provider-deepseek-dark);
+      --focus-ring: var(--focus-ring-dark);
+    }
+  }
+
+  @supports (color: light-dark(white, black)) {
+    :root {
+      --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+      --bg-rail: light-dark(var(--bg-rail-light), var(--bg-rail-dark));
+      --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+      --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
+      --bg-code: light-dark(var(--bg-code-light), var(--bg-code-dark));
+      --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+      --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+      --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+      --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+      --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+      --accent: light-dark(var(--accent-light), var(--accent-dark));
+      --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
+      --ok: light-dark(var(--ok-light), var(--ok-dark));
+      --ok-ink: light-dark(var(--ok-ink-light), var(--ok-ink-dark));
+      --warn: light-dark(var(--warn-light), var(--warn-dark));
+      --danger: light-dark(var(--danger-light), var(--danger-dark));
+      --danger-ink: light-dark(var(--danger-ink-light), var(--danger-ink-dark));
+      --provider-agy: light-dark(var(--provider-agy-light), var(--provider-agy-dark));
+      --provider-codex: light-dark(var(--provider-codex-light), var(--provider-codex-dark));
+      --provider-claude: light-dark(var(--provider-claude-light), var(--provider-claude-dark));
+      --provider-deepseek: light-dark(var(--provider-deepseek-light), var(--provider-deepseek-dark));
+      --focus-ring: light-dark(var(--focus-ring-light), var(--focus-ring-dark));
+    }
+  }
+}

@@ -9,7 +9,7 @@ function busy(message) {
 
 export async function followup(c, id, text, model, mode) {
   if (!['restart', 'steer'].includes(mode)) throw invalid('不支持此发送方式，请更新客户端');
-  const engine = id.startsWith('codex:') ? c.codex : id.startsWith('dsh:') ? c.deepseek : c;
+  const engine = id.startsWith('codex:') ? c.codex : id.startsWith('dsh:') ? c.deepseek : id.startsWith('claude:') ? c.claude : c;
   const row = engine?.summaries.get(id);
   if (!row || !['running', 'waiting_approval'].includes(row.runState)) throw busy('本轮已结束，请重新发送');
   if (mode === 'steer') {

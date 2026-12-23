@@ -1,0 +1,10 @@
+{
+  "name": "antigravity-lan-remote",
+  "displayName": "LAN Remote Control",
+  "version": "0.2.0",
+  "description": "Review Claude Code tool approvals and receive task updates on paired devices over your local network.",
+  "hooks": "./hooks/hooks.json",
+  "skills": [
+    "./skills/lan-remote"
+  ]
+}

@@ -164,6 +164,42 @@ test('HTTP and IPC routers enforce credentials before dispatch, return error env
   }
 });
 
+test('PreToolUse IPC returns host-specific decisions when offline, at Desk, and online', { timeout: 4000 }, async (t) => {
+  const { bridge, request, postIPC } = harness(t);
+  const hook = (toolName, args, host = {}) => postIPC('hooks/pre-tool-use', {
+    conversationId: 'conv', cwd: '/project', workspacePaths: ['/project'],
+    toolCall: { name: toolName, args }, ...host,
+  });
+  const reply = (decision, reason) => ({ status: 200, data: { decision, reason } });
+  for (const [mode, reason] of [['remote', 'No remote client online'], ['desk', 'Desk mode active']]) {
+    assert.equal((await request('/api/v1/local/mode', {
+      method: 'PUT', body: JSON.stringify({ mode }),
+    })).status, 200);
+    for (const provider of ['claude', 'codex']) {
+      assert.deepEqual(await hook('Bash', { command: 'npm test' }, { provider }), reply('passthrough', reason));
+    }
+    const batch = 'mcp_agy-fast_fast_apply_edits';
+    assert.deepEqual(await hook(batch, { edits: [{ path: 'a.txt' }, { path: 'b.txt' }] }),
+      reply('allow', 'Workspace edit allowed while ' + reason.toLowerCase()));
+    assert.deepEqual(await hook(batch, { edits: [{ path: 'a.txt' }, { path: '../other/b.txt' }] }),
+      reply('ask', reason));
+  }
+
+  await request('/api/v1/local/mode', { method: 'PUT', body: JSON.stringify({ mode: 'remote' }) });
+  bridge.peers.add({ identity: { deviceId: 'online-device' }, send() {}, close() {} });
+  assert.equal(bridge.online().size, 1);
+  const cases = [
+    [{ provider: 'claude', permissionMode: 'bypassPermissions' }, 'Claude Code bypassPermissions mode active'],
+    [{ provider: 'codex', approvalPolicy: 'never' }, 'Codex approval bypass active'],
+  ];
+  for (const [host, reason] of cases) {
+    assert.deepEqual(await hook('Bash', { command: 'npm test' }, host), reply('passthrough', reason));
+    assert.deepEqual(await hook('Bash', { command: 'rm -rf /' }, host),
+      reply('deny', 'Blocked by LAN Remote policy'));
+  }
+  assert.deepEqual(bridge.approvals.list(), []);
+});
+
 test('notification routes share settings and enforce bearer or loopback access', async (t) => {
   const calls = [];
   const { request } = harness(t, {
@@ -532,6 +568,16 @@ test('native bearer and browser ticket upgrades, loopback isolation, parallel HT
   assert.match(browser.writes[0].toString(), /Sec-WebSocket-Protocol: agyremote.v1\r/);
   assert.match(connect('/ws', offer).writes[0].toString(), /401 Unauthorized/);
   assert.equal((await request('/api/v1/status', { headers })).data.onlineDeviceCount, 1);
+  const claude = bridge.approvals.request({ provider: 'claude', toolCall: { name: 'build' } });
+  const [claudeApproval] = bridge.approvals.list();
+  const claudeDecision = '/api/v1/approvals/' + claudeApproval.id + '/decision';
+  assert.equal((await request(claudeDecision, {
+    headers, method: 'POST', body: JSON.stringify({ decision: 'passthrough' }),
+  })).status, 400);
+  assert.equal((await request(claudeDecision, {
+    headers, method: 'POST', body: JSON.stringify({ decision: 'ask' }),
+  })).status, 200);
+  assert.deepEqual(await claude, { decision: 'ask', reason: 'Deferred to Mac' });
   const waiting = bridge.approvals.request({ conversationId: 'conv', toolCall: { name: 'build' } });
   const [{ id }] = (await request('/api/v1/approvals?status=pending', { headers })).data.approvals;
   const decisions = await Promise.all(

@@ -1,665 +1,817 @@
-(function () {
-const renderQrSvg = window.renderQrSvg || (() => "");
+(() => {
+const {
+  apiFetch, apiPrefix, buildBarkPayload, createInitialState, el, formatCountdown,
+  storageRemove, storageSet,
+} = globalThis.__agyRemote.api;
+const {
+  renderAll, renderApprovals, renderBarkForm, renderDevices, renderEngines, renderKpis,
+  renderNavigation, renderNewConvOptions, renderPairingDialog, renderQuestions,
+  renderRulesForm, renderSessions, renderShellHeader, renderTranscriptDialog,
+} = globalThis.__agyRemote.views;
 
-const STORAGE_TOKEN_KEY = "agy_lan_remote_token";
-const STORAGE_DEVICE_ID_KEY = "agy_lan_remote_device_id";
-const isPluginPane = window.location.protocol === "plugin:";
-const isLoopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(window.location.hostname);
-
-function storageGet(key) {
-  try {
-    return window.localStorage.getItem(key) || "";
-  } catch {
-    return "";
-  }
-}
-
-function storageSet(key, value) {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {}
-}
-
-function storageRemove(key) {
-  try {
-    window.localStorage.removeItem(key);
-  } catch {}
-}
-
-const state = {
-  isAdmin: isLoopback || isPluginPane,
-  token: storageGet(STORAGE_TOKEN_KEY),
-  deviceId: storageGet(STORAGE_DEVICE_ID_KEY),
-  mode: "remote",
-  hostName: "",
-  port: window.location.port || "18765",
-  webUiPort: "",
-  lanAddresses: [],
-  tailscaleAddresses: [],
-  pairingSession: null,
-  pendingApprovals: [],
-  pendingQuestions: [],
-  conversations: [],
-  devices: [],
-  rules: null,
-  notifications: null,
-  ws: null,
-  reconnectTimer: null,
-  pollTimer: null,
-  countdownTimer: null,
-};
-
+const state = createInitialState();
 const $ = (id) => document.getElementById(id);
+const tokenKey = 'agy_lan_remote_token';
+const deviceKey = 'agy_lan_remote_device_id';
+const fields = {
+  rules: ['rule-respect-turbo', 'rule-auto-readonly', 'rule-auto-safe', 'rule-allow-patterns', 'rule-deny-patterns'],
+  bark: ['bark-enabled', 'bark-endpoint', 'bark-group', 'bark-on-stop', 'bark-on-approval', 'bark-on-question', 'bark-on-error'],
+};
+const dirtyForms = new Set();
+let loading;
+let heartbeat;
+let stopped = false;
+let revision = 0;
+let transcriptRequest;
+let transcriptGeneration = 0;
+let revokeDeviceId;
 
-function setConnDot(status, subtitle) {
-  $("conn-dot").dataset.state = status;
-  if (subtitle) $("host-subtitle").textContent = subtitle;
+function withViewTransition(fn) {
+  if (!document.startViewTransition || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return fn();
+  }
+  return document.startViewTransition(fn);
 }
 
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
-async function apiFetch(path, options = {}) {
-  const headers = {
-    "Content-Type": "application/json",
-    "X-Client-Platform": "web",
-    "X-Protocol-Version": "1",
-    ...(options.headers || {}),
+function installDialogLightDismissFallback() {
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  const outside = (dialog, event) => {
+    const rect = dialog.getBoundingClientRect();
+    return event.clientX < rect.left || event.clientX > rect.right ||
+      event.clientY < rect.top || event.clientY > rect.bottom;
   };
-  if (!state.isAdmin && state.token) {
-    headers.Authorization = `Bearer ${state.token}`;
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    let backdropPress = false;
+    dialog.addEventListener('pointerdown', (event) => {
+      backdropPress = event.target === dialog && outside(dialog, event);
+    });
+    dialog.addEventListener('click', (event) => {
+      if (backdropPress && event.target === dialog && outside(dialog, event)) dialog.close();
+      backdropPress = false;
+    });
   }
-  const res = await fetch(path, { ...options, headers });
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
-  if (!res.ok) {
-    const err = new Error(data?.error?.message || `HTTP ${res.status}`);
-    err.code = data?.error?.code || "HTTP_ERROR";
-    err.status = res.status;
-    throw err;
+}
+
+function announce(message) {
+  if (typeof document.ariaNotify === 'function') document.ariaNotify(message);
+  else $('sr-announcer').replaceChildren(document.createTextNode(message));
+}
+
+function showToast(message, { tone = 'info', durationMs = 4000 } = {}) {
+  if (document.querySelector('dialog[open]')) return;
+  const dismiss = el('button', { type: 'button', className: 'toast-close', 'aria-label': '关闭通知' }, '×');
+  const toast = el('div', { className: 'toast', dataset: { tone } }, message, dismiss);
+  toast.setAttribute('popover', 'manual');
+  let timer;
+  let startedAt;
+  let remaining = durationMs;
+  let hovered = false;
+  let focused = false;
+  function close() {
+    clearTimeout(timer);
+    toast.hidePopover?.();
+    toast.classList.remove('is-open');
+    toast.remove();
   }
-  return data;
-}
-
-function renderMode() {
-  $("btn-mode-desk").classList.toggle("active", state.mode === "desk");
-  $("btn-mode-remote").classList.toggle("active", state.mode === "remote");
-}
-
-function renderKpis() {
-  $("kpi-pending").textContent = String(state.pendingApprovals.length);
-  $("kpi-conversations").textContent = String(state.conversations.length);
-  const onlineCount = state.devices.filter((d) => d.online).length;
-  $("kpi-devices").textContent = `${onlineCount}/${state.devices.length}`;
-  $("approvals-count-badge").textContent = String(state.pendingApprovals.length);
-}
-
-function renderApprovals() {
-  const list = $("approvals-list");
-  if (!state.pendingApprovals.length) {
-    list.innerHTML = `<p class="empty">当前没有待审批的工具调用。</p>`;
-    return;
-  }
-  const now = Date.now();
-  list.innerHTML = state.pendingApprovals
-    .map((apr) => {
-      const remainSec = Math.max(0, Math.ceil((new Date(apr.expiresAt).getTime() - now) / 1000));
-      const risk = apr.riskLevel || "medium";
-      return `
-        <div class="approval-item risk-${escapeHtml(risk)}" data-id="${escapeHtml(apr.id)}">
-          <div class="approval-header">
-            <strong>${escapeHtml(apr.toolName)}</strong>
-            <div>
-              <span class="badge badge-${escapeHtml(risk)}">${escapeHtml(risk.toUpperCase())}</span>
-              <span class="badge">${remainSec}s</span>
-            </div>
-          </div>
-          <p class="muted">${escapeHtml(apr.conversationTitle || apr.conversationId)} · ${escapeHtml(apr.cwd || "")}</p>
-          <pre class="code-block">${escapeHtml(apr.summary || apr.redactedPreview || "")}</pre>
-          <div class="approval-actions">
-            <button class="btn btn-approve btn-sm" data-action="allow" data-id="${escapeHtml(apr.id)}">Approve</button>
-            <button class="btn btn-deny btn-sm" data-action="deny" data-id="${escapeHtml(apr.id)}">Deny</button>
-            <button class="btn btn-ghost btn-sm" data-action="ask" data-id="${escapeHtml(apr.id)}">回电脑审</button>
-          </div>
-        </div>`;
-    })
-    .join("");
-}
-
-function renderQuestions() {
-  const card = $("questions-card");
-  const list = $("questions-list");
-  $("questions-count-badge").textContent = String(state.pendingQuestions.length);
-  if (!state.pendingQuestions.length) {
-    card.classList.add("hidden");
-    list.innerHTML = "";
-    return;
-  }
-  card.classList.remove("hidden");
-  list.innerHTML = state.pendingQuestions
-    .map((q) => {
-      const opts = (q.options || [])
-        .map(
-          (opt) =>
-            `<button class="btn btn-primary btn-sm" data-q-id="${escapeHtml(q.id)}" data-q-opt="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`
-        )
-        .join("");
-      return `
-        <div class="approval-item">
-          <strong>${escapeHtml(q.question)}</strong>
-          <div class="approval-actions">${opts}</div>
-        </div>`;
-    })
-    .join("");
-}
-
-function renderPairing() {
-  const card = $("pairing-card");
-  if (!state.isAdmin) {
-    card.classList.add("hidden");
-    return;
-  }
-  card.classList.remove("hidden");
-  const box = $("pair-active-box");
-  if (state.pairingSession && new Date(state.pairingSession.expiresAt).getTime() > Date.now()) {
-    box.classList.remove("hidden");
-    $("pair-code-display").textContent = state.pairingSession.code;
-    $("pair-uri-display").textContent = state.pairingSession.qrPayload;
-    $("qr-container").innerHTML = renderQrSvg(state.pairingSession.qrPayload);
-    const remain = Math.max(0, Math.ceil((new Date(state.pairingSession.expiresAt).getTime() - Date.now()) / 1000));
-    $("pair-countdown").textContent = `有效剩余 ${remain}s`;
-  } else {
-    box.classList.add("hidden");
-  }
-
-  const chips = [
-    ...state.lanAddresses.map((ip) => `<span class="addr-chip">LAN: http://${escapeHtml(ip)}:${escapeHtml(state.port)}</span>`),
-    ...state.tailscaleAddresses.map((ip) => `<span class="addr-chip">Tailscale: http://${escapeHtml(ip)}:${escapeHtml(state.port)}</span>`),
-  ];
-  $("network-addresses").innerHTML = chips.length ? chips.join("") : `<span class="muted">仅检测到本地回环地址</span>`;
-}
-
-function renderConversations() {
-  const list = $("conversations-list");
-  if (!state.conversations.length) {
-    list.innerHTML = `<p class="empty">暂无会话记录。</p>`;
-    return;
-  }
-  list.innerHTML = state.conversations
-    .slice(0, 12)
-    .map(
-      (c) => `
-      <div class="row-item">
-        <div class="row-main">
-          <span class="row-title">${escapeHtml(c.title || c.id)}</span>
-          <span class="muted">${escapeHtml(c.lastMessagePreview || c.projectPath || "")}</span>
-        </div>
-        <span class="badge ${c.runState === "running" ? "badge-info" : c.runState === "waiting_approval" ? "badge-medium" : ""}">
-          ${escapeHtml(c.runState || "idle")}
-        </span>
-      </div>`
-    )
-    .join("");
-}
-
-function renderDevices() {
-  const list = $("devices-list");
-  $("btn-unpair-self").classList.toggle("hidden", state.isAdmin || !state.token);
-  if (!state.devices.length) {
-    list.innerHTML = `<p class="empty">尚未配对任何设备。</p>`;
-    return;
-  }
-  list.innerHTML = state.devices
-    .map(
-      (d) => `
-      <div class="row-item">
-        <div class="row-main">
-          <span class="row-title">${escapeHtml(d.deviceName)} (${escapeHtml(d.deviceType)})</span>
-          <span class="muted">${d.online ? "在线" : "离线"} · 最近活跃 ${escapeHtml(d.lastSeenAt || d.createdAt || "")}</span>
-        </div>
-        <button class="btn btn-ghost btn-sm" data-revoke-id="${escapeHtml(d.deviceId)}">撤销</button>
-      </div>`
-    )
-    .join("");
-}
-
-function renderRules() {
-  if (!state.rules) return;
-  $("rule-respect-turbo").checked = state.rules.respectHostTurboMode !== false;
-  $("rule-auto-readonly").checked = Boolean(state.rules.autoAllowReadOnly);
-  $("rule-allow-patterns").value = (state.rules.allowCommandPatterns || []).join("\n");
-  $("rule-deny-patterns").value = (state.rules.denyCommandPatterns || []).join("\n");
-}
-
-function renderBark() {
-  const bark = state.notifications?.bark;
-  if (!bark) return;
-  $("bark-enabled").checked = Boolean(bark.enabled);
-  const combined = bark.deviceKey
-    ? `${(bark.serverUrl || "https://api.day.app").replace(/\/+$/, "")}/${bark.deviceKey}`
-    : bark.serverUrl || "";
-  if (document.activeElement !== $("bark-endpoint")) {
-    $("bark-endpoint").value = combined;
-  }
-  if (document.activeElement !== $("bark-group")) {
-    $("bark-group").value = bark.group || "Antigravity";
-  }
-  $("bark-on-stop").checked = bark.notifyOnTaskStopped !== false;
-  $("bark-on-approval").checked = bark.notifyOnApproval !== false;
-}
-
-function renderAll() {
-  $("host-title").textContent = state.hostName ? `LAN Remote · ${state.hostName}` : "Antigravity LAN Remote";
-  renderMode();
-  renderKpis();
-  renderApprovals();
-  renderQuestions();
-  renderPairing();
-  renderConversations();
-  renderDevices();
-  renderRules();
-  renderBark();
-}
-
-async function loadState(options = {}) {
-  const { skipWs = false } = options;
-  if (state.isAdmin) {
-    const overview = await apiFetch("/api/v1/local/overview");
-    state.hostName = overview.hostName;
-    state.port = overview.port;
-    state.webUiPort = overview.webUiPort || overview.port;
-    state.mode = overview.remoteMode;
-    state.lanAddresses = overview.lanAddresses || [];
-    state.tailscaleAddresses = overview.tailscaleAddresses || [];
-    state.pairingSession = overview.pairingSession || null;
-    state.pendingApprovals = overview.pendingApprovals || [];
-    state.pendingQuestions = overview.pendingQuestions || [];
-    state.conversations = overview.conversations || [];
-    state.devices = overview.devices || [];
-    state.rules = overview.rules || null;
-    state.notifications = overview.notifications || state.notifications;
-    $("lan-pair-gate").classList.add("hidden");
-    $("dashboard").classList.remove("hidden");
-    setConnDot("connected", `${state.mode === "remote" ? "离开模式（远程审批开启）" : "在桌模式（回电脑确认）"}`);
-    renderAll();
-    if (!skipWs && (!state.ws || state.ws.readyState > 1)) {
-      connectWebSocket(overview.wsTicket);
+  function updateTimer() {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      remaining -= performance.now() - startedAt;
+      timer = undefined;
     }
-    return;
+    if (!hovered && !focused) {
+      startedAt = performance.now();
+      timer = setTimeout(close, Math.max(0, remaining));
+    }
   }
+  dismiss.addEventListener('click', close);
+  toast.addEventListener('mouseenter', () => { hovered = true; updateTimer(); });
+  toast.addEventListener('mouseleave', () => { hovered = false; updateTimer(); });
+  toast.addEventListener('focusin', () => { focused = true; updateTimer(); });
+  toast.addEventListener('focusout', (event) => {
+    focused = toast.contains(event.relatedTarget);
+    updateTimer();
+  });
+  $('toast-region').append(toast);
+  if (typeof toast.showPopover === 'function') toast.showPopover?.();
+  else toast.classList.add('is-open');
+  announce(message);
+  updateTimer();
+}
 
-  if (!state.token) {
-    const health = await apiFetch("/api/v1/health");
-    state.hostName = health.hostName;
-    state.mode = health.remoteMode;
-    $("host-title").textContent = `LAN Remote · ${state.hostName}`;
-    setConnDot("connecting", "等待配对");
-    $("lan-pair-gate").classList.remove("hidden");
-    $("dashboard").classList.add("hidden");
-    return;
+function request(path, method = 'GET', body) {
+  return apiFetch(state, apiPrefix(state) + path, {
+    method,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+function setConnection(connState, connSubtitle) {
+  Object.assign(state, { connState, connSubtitle });
+  renderShellHeader(state);
+}
+
+function connected(local = false) {
+  const mode = state.mode === 'remote' ? '离开模式' : '在桌模式';
+  const detail = state.mode === 'remote' ? '远程审批开启' : '回电脑确认';
+  setConnection('connected', `${mode}（${local ? '本地同步中' : detail}）`);
+}
+
+function preserveQuestionDrafts(render) {
+  const questionInputs = () => $('questions-list').querySelectorAll('form[data-question-form] input[name="freeText"]');
+  const drafts = new Map([...questionInputs()].map((input) =>
+    [input.form.dataset.questionForm, {
+      text: input.value, focused: document.activeElement === input,
+      start: input.selectionStart, end: input.selectionEnd,
+    }]));
+  render();
+  for (const input of questionInputs()) {
+    const draft = drafts.get(input.form.dataset.questionForm);
+    if (!draft) continue;
+    input.value = draft.text;
+    if (draft.focused) {
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(draft.start, draft.end);
+    }
   }
+}
 
+function renderSnapshot() {
+  // A background update must not replace settings that are being edited.
+  preserveQuestionDrafts(() => renderAll({
+    ...state,
+    rules: dirtyForms.has('rules') ? null : state.rules,
+    notifications: dirtyForms.has('bark') ? null : state.notifications,
+  }));
+}
+
+function updateHost(data) {
+  for (const key of ['hostName', 'port', 'webUiPort', 'remoteProxyPort', 'tlsEnabled', 'tlsFingerprint',
+    'codexAvailable', 'claudeAvailable', 'deepseekAvailable', 'lanAddresses', 'tailscaleAddresses']) {
+    if (data[key] !== undefined) state[key] = data[key];
+  }
+  state.mode = data.mode ?? data.remoteMode ?? state.mode;
+}
+
+async function fetchState(skipWs) {
+  const token = state.token;
+  const before = revision;
+  const needsSocket = !skipWs && (!state.ws || state.ws.readyState > 1) && !state.pollTimer;
   try {
-    const [status, approvals, convs, devices, rules, notifications, ticketResp] = await Promise.all([
-      apiFetch("/api/v1/status"),
-      apiFetch("/api/v1/approvals?status=pending"),
-      apiFetch("/api/v1/conversations?limit=20"),
-      apiFetch("/api/v1/devices"),
-      apiFetch("/api/v1/rules"),
-      apiFetch("/api/v1/notifications").catch(() => null),
-      apiFetch("/api/v1/ws-ticket", { method: "POST", body: "{}" }),
-    ]);
-    state.hostName = status.hostName || state.hostName;
-    state.mode = status.mode;
-    state.pendingApprovals = approvals.approvals || [];
-    state.conversations = convs.conversations || [];
-    state.devices = devices.devices || [];
-    state.rules = rules;
-    state.notifications = notifications;
-    $("lan-pair-gate").classList.add("hidden");
-    $("dashboard").classList.remove("hidden");
-    setConnDot("connected", `${state.mode === "remote" ? "离开模式（远程审批开启）" : "在桌模式（回电脑确认）"}`);
-    renderAll();
-    if (!skipWs) connectWebSocket(ticketResp.ticket);
-  } catch (err) {
-    if (err.status === 401) {
-      storageRemove(STORAGE_TOKEN_KEY);
-      state.token = "";
-      return loadState();
+    let ticket;
+    if (state.isAdmin) {
+      const overview = await request('/overview');
+      if (stopped) return;
+      updateHost(overview);
+      Object.assign(state, {
+        pairingSession: overview.pairingSession ?? null,
+        devices: overview.devices ?? [],
+        rules: overview.rules ?? null,
+        notifications: overview.notifications ?? null,
+      });
+      if (before === revision) {
+        state.pendingApprovals = overview.pendingApprovals ?? [];
+        state.pendingQuestions = overview.pendingQuestions ?? [];
+        state.conversations = overview.conversations ?? [];
+      }
+      ticket = overview.wsTicket;
+    } else if (!token) {
+      const health = await request('/health');
+      if (state.token || stopped) return;
+      updateHost(health);
+      setConnection('connecting', '等待配对');
+      return;
+    } else {
+      const [status, approvals, conversations, devices, rules, notifications, ticketResponse] = await Promise.all([
+        request('/status'), request('/approvals?status=pending'), request('/conversations'),
+        request('/devices'), request('/rules'), request('/notifications'),
+        needsSocket ? request('/ws-ticket', 'POST', {}) : null,
+      ]);
+      if (token !== state.token || stopped) return;
+      updateHost(status);
+      Object.assign(state, { devices: devices.devices ?? [], rules, notifications });
+      if (before === revision) {
+        state.pendingApprovals = approvals.approvals ?? [];
+        state.conversations = conversations.conversations ?? [];
+      }
+      ticket = ticketResponse?.ticket;
     }
-    setConnDot("disconnected", err.message);
+    connected(Boolean(state.pollTimer));
+    renderSnapshot();
+    if (needsSocket) connectWebSocket(ticket);
+  } catch (error) {
+    if (stopped || token !== state.token) return;
+    if (!state.isAdmin && token && error.status === 401) {
+      clearPairing();
+      return fetchState(true);
+    }
+    setConnection('disconnected', error.message);
+    if (!state.ws && !state.pollTimer && (state.isAdmin || state.token)) scheduleReconnect();
+    throw error;
   }
+}
+
+function loadState({ skipWs = false } = {}) {
+  if (!loading) loading = fetchState(skipWs).finally(() => { loading = null; });
+  return loading;
 }
 
 function startAuxPolling() {
-  if (state.pollTimer) return;
-  state.pollTimer = setInterval(() => {
-    if (!state.isAdmin) return;
-    loadState({ skipWs: true }).catch(() => {});
+  if (state.pollTimer || stopped) return;
+  state.pollTimer = setInterval(async () => {
+    try {
+      await loadState({ skipWs: true });
+      await refreshTranscript();
+    } catch {
+      // The next poll retries after a temporary loss of the Aux Pane bridge.
+    }
   }, 2500);
 }
 
 function stopAuxPolling() {
-  if (!state.pollTimer) return;
   clearInterval(state.pollTimer);
   state.pollTimer = null;
 }
 
+function scheduleReconnect() {
+  if (stopped || state.reconnectTimer) return;
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    loadState().catch(() => {});
+  }, 3000);
+}
+
+function disconnectWebSocket() {
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  clearInterval(heartbeat);
+  const socket = state.ws;
+  state.ws = null;
+  socket?.close();
+}
+
+function clearPairing() {
+  disconnectWebSocket();
+  stopAuxPolling();
+  clearTranscript();
+  if ($('dialog-transcript').open) $('dialog-transcript').close();
+  storageRemove(tokenKey);
+  storageRemove(deviceKey);
+  dirtyForms.clear();
+  Object.assign(state, {
+    token: '', deviceId: '', pendingApprovals: [], pendingQuestions: [], conversations: [],
+    devices: [], rules: null, notifications: null,
+  });
+  renderShellHeader(state);
+}
+
+function socketCommand(type, payload = {}) {
+  if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({ type, payload }));
+}
+
 function connectWebSocket(ticket) {
-  if (state.ws) {
-    try {
-      state.ws.close();
-    } catch {}
-  }
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const wsHost = isPluginPane ? `127.0.0.1:${state.webUiPort || state.port}` : window.location.host;
-  let ws;
-  try {
-    if (state.isAdmin && ticket) {
-      ws = new WebSocket(`${proto}//${wsHost}/ws?ticket=${encodeURIComponent(ticket)}`);
-    } else if (ticket) {
-      ws = new WebSocket(`${proto}//${wsHost}/ws`, ["agyremote.v1", `agyremote.ticket.${ticket}`]);
+  if (state.ws && state.ws.readyState <= 1) return;
+  const fallback = () => {
+    if (state.isPluginPane) {
+      startAuxPolling();
+      connected(true);
     } else {
-      return;
+      setConnection('disconnected', '连接已断开，3 秒后重连…');
+      scheduleReconnect();
     }
+  };
+  if (!ticket) return fallback();
+  const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const host = state.isPluginPane
+    ? `127.0.0.1:${state.webUiPort || state.port}` : window.location.host;
+  const url = `${scheme}//${host}/ws`;
+  let socket;
+  try {
+    socket = state.isAdmin
+      ? new WebSocket(`${url}?ticket=${encodeURIComponent(ticket)}`)
+      : new WebSocket(url, ['agyremote.v1', `agyremote.ticket.${ticket}`]);
   } catch {
-    if (isPluginPane) startAuxPolling();
+    fallback();
     return;
   }
-
-  state.ws = ws;
-  if (!isPluginPane) setConnDot("connecting", "正在建立实时连接…");
-
-  ws.addEventListener("open", () => {
+  state.ws = socket;
+  if (!state.isPluginPane) setConnection('connecting', '正在建立实时连接…');
+  socket.addEventListener('open', () => {
+    if (socket !== state.ws) return;
     stopAuxPolling();
-    setConnDot("connected", `${state.mode === "remote" ? "离开模式（远程审批开启）" : "在桌模式（回电脑确认）"}`);
-  });
-
-  ws.addEventListener("message", (event) => {
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch {
-      return;
+    connected();
+    clearInterval(heartbeat);
+    heartbeat = setInterval(() => socketCommand('ping'), 15000);
+    if (state.activeTranscriptId) {
+      socketCommand('subscribe', { conversationId: state.activeTranscriptId });
+      refreshTranscript().catch(() => {});
     }
-    handleWsMessage(msg);
   });
-
-  ws.addEventListener("close", () => {
+  socket.addEventListener('message', ({ data }) => {
+    if (socket !== state.ws) return;
+    let message;
+    try { message = JSON.parse(data); } catch { return; }
+    handleWsMessage(message);
+  });
+  socket.addEventListener('close', () => {
+    if (socket !== state.ws) return;
     state.ws = null;
-    if (isPluginPane) {
-      startAuxPolling();
-      setConnDot("connected", `${state.mode === "remote" ? "离开模式（本地同步中）" : "在桌模式（本地同步中）"}`);
-      return;
-    }
-    setConnDot("disconnected", "连接已断开，3 秒后重连…");
-    clearTimeout(state.reconnectTimer);
-    state.reconnectTimer = setTimeout(() => {
-      loadState().catch(() => {});
-    }, 3000);
+    clearInterval(heartbeat);
+    fallback();
   });
 }
 
-function handleWsMessage(msg) {
-  const { type, payload } = msg || {};
-  if (type === "snapshot") {
-    state.mode = payload.mode || state.mode;
-    state.hostName = payload.hostName || state.hostName;
-    state.pendingApprovals = payload.pendingApprovals || [];
-    state.pendingQuestions = payload.pendingQuestions || [];
-    state.conversations = payload.conversations || [];
-    if (payload.connectedDevices) {
-      // Refresh online flags
-      const onlineIds = new Set(payload.connectedDevices.map((d) => d.deviceId));
-      state.devices = state.devices.map((d) => ({ ...d, online: onlineIds.has(d.deviceId) }));
+function renderInbox() {
+  renderKpis(state);
+  renderNavigation(state);
+  renderApprovals(state);
+  preserveQuestionDrafts(() => renderQuestions(state));
+}
+
+function renderConversations() {
+  renderKpis(state);
+  renderNavigation(state);
+  renderSessions(state);
+  renderEngines(state);
+  if (state.activeTranscriptId) renderTranscriptDialog(state);
+}
+
+function handleWsMessage(message) {
+  const { type, payload } = message ?? {};
+  if (!payload || type === 'pong') return;
+  revision++;
+  switch (type) {
+    case 'snapshot': {
+      updateHost(payload);
+      state.pendingApprovals = payload.pendingApprovals ?? [];
+      state.pendingQuestions = payload.pendingQuestions ?? [];
+      state.conversations = payload.conversations ?? [];
+      if (payload.connectedDevices) {
+        const online = new Map(payload.connectedDevices.map((device) => [device.deviceId, device]));
+        state.devices = state.devices.map((device) => ({
+          ...device, ...online.get(device.deviceId), online: online.has(device.deviceId),
+        }));
+      }
+      connected();
+      renderSnapshot();
+      break;
     }
-    renderAll();
-  } else if (type === "approval.requested") {
-    state.pendingApprovals = [payload, ...state.pendingApprovals.filter((a) => a.id !== payload.id)];
-    renderKpis();
-    renderApprovals();
-  } else if (type === "approval.resolved") {
-    state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== payload.id);
-    renderKpis();
-    renderApprovals();
-  } else if (type === "question.requested") {
-    state.pendingQuestions = [payload, ...state.pendingQuestions.filter((q) => q.id !== payload.id)];
-    renderQuestions();
-  } else if (type === "question.answered") {
-    state.pendingQuestions = state.pendingQuestions.filter((q) => q.id !== payload.id);
-    renderQuestions();
-  } else if (type === "conversation.updated") {
-    const idx = state.conversations.findIndex((c) => c.id === payload.id);
-    if (idx >= 0) state.conversations[idx] = payload;
-    else state.conversations.unshift(payload);
-    renderKpis();
-    renderConversations();
-  } else if (type === "mode.changed") {
-    state.mode = payload.mode;
-    renderMode();
-    setConnDot("connected", `${state.mode === "remote" ? "离开模式（远程审批开启）" : "在桌模式（回电脑确认）"}`);
+    case 'approval.requested':
+      state.pendingApprovals = [payload, ...state.pendingApprovals.filter(({ id }) => id !== payload.id)];
+      renderInbox();
+      break;
+    case 'approval.resolved':
+      removePending('pendingApprovals', payload.id);
+      break;
+    case 'question.requested':
+      state.pendingQuestions = [payload, ...state.pendingQuestions.filter(({ id }) => id !== payload.id)];
+      renderInbox();
+      break;
+    case 'question.answered':
+      removePending('pendingQuestions', payload.id);
+      break;
+    case 'conversation.updated': {
+      const index = state.conversations.findIndex(({ id }) => id === payload.id);
+      if (index === -1) state.conversations.unshift(payload);
+      else state.conversations[index] = payload;
+      renderConversations();
+      break;
+    }
+    case 'conversation.deleted':
+      state.conversations = state.conversations.filter(({ id }) => id !== payload.conversationId);
+      if (state.activeTranscriptId === payload.conversationId) $('dialog-transcript').close();
+      renderConversations();
+      break;
+    case 'transcript.delta':
+      if (payload.conversationId === state.activeTranscriptId) {
+        mergeTranscript(state.transcriptItems, payload.items);
+        renderTranscriptDialog(state);
+      }
+      break;
+    case 'mode.changed':
+      state.mode = payload.mode;
+      connected();
+      break;
   }
 }
 
-// Event bindings
-$("btn-mode-desk").addEventListener("click", () => switchMode("desk"));
-$("btn-mode-remote").addEventListener("click", () => switchMode("remote"));
+function removePending(collection, id) {
+  const remaining = state[collection].filter((item) => item.id !== id);
+  if (remaining.length === state[collection].length) return;
+  state[collection] = remaining;
+  renderInbox();
+}
+
+function conversationPath(id, action) {
+  return `/conversations/${encodeURIComponent(id)}/${action}`;
+}
+
+function clearTranscript() {
+  if (state.activeTranscriptId) socketCommand('unsubscribe', { conversationId: state.activeTranscriptId });
+  transcriptGeneration++;
+  transcriptRequest = null;
+  Object.assign(state, { activeTranscriptId: null, transcriptItems: [], transcriptLoading: false });
+}
+
+function mergeTranscript(...lists) {
+  const items = new Map(lists.flat().map((item) => [item.id, item]));
+  state.transcriptItems = [...items.values()];
+}
+
+function refreshTranscript() {
+  const id = state.activeTranscriptId;
+  if (!id || transcriptRequest) return transcriptRequest;
+  const generation = transcriptGeneration;
+  const previous = state.transcriptItems;
+  transcriptRequest = request(conversationPath(id, 'transcript')).then(({ items }) => {
+    if (generation !== transcriptGeneration) return;
+    // Keep items received live while the HTTP snapshot was in flight.
+    const oldItems = new Set(previous);
+    const liveItems = state.transcriptItems.filter((item) => !oldItems.has(item));
+    mergeTranscript(items, liveItems);
+  }).finally(() => {
+    if (generation !== transcriptGeneration) return;
+    transcriptRequest = null;
+    state.transcriptLoading = false;
+    renderTranscriptDialog(state);
+  });
+  return transcriptRequest;
+}
+
+function openDialog(id) {
+  const dialog = $(id);
+  if (!dialog.open) dialog.showModal();
+}
+
+function displayError(message, container) {
+  if (container) {
+    $(container).textContent = message;
+    $(container).hidden = !message;
+  } else if (document.querySelector('dialog[open]')) announce(message);
+  else showToast(message, { tone: 'error' });
+}
+
+async function openTranscript(id) {
+  clearTranscript();
+  $('transcript-reply-input').value = '';
+  state.activeTranscriptId = id;
+  state.transcriptLoading = true;
+  renderTranscriptDialog(state);
+  openDialog('dialog-transcript');
+  socketCommand('subscribe', { conversationId: id });
+  try {
+    await refreshTranscript();
+  } catch (error) {
+    if (id === state.activeTranscriptId && $('dialog-transcript').open) {
+      $('transcript-messages').replaceChildren(el('p', { className: 'transcript-error', role: 'status' }, error.message));
+    }
+  }
+}
+
+function selectView(view, provider = state.providerFilter) {
+  withViewTransition(() => {
+    state.activeView = view;
+    state.providerFilter = provider;
+    renderNavigation(state);
+    renderSessions(state);
+  });
+}
 
 async function switchMode(mode) {
-  const endpoint = state.isAdmin ? "/api/v1/local/mode" : "/api/v1/mode";
-  await apiFetch(endpoint, { method: "PUT", body: JSON.stringify({ mode }) });
+  await request('/mode', 'PUT', { mode });
   state.mode = mode;
-  renderMode();
+  connected(Boolean(state.pollTimer));
 }
 
-$("btn-start-pair").addEventListener("click", async () => {
-  state.pairingSession = await apiFetch("/api/v1/local/pairing/start", { method: "POST", body: "{}" });
-  renderPairing();
-});
+async function startPairing() {
+  if (!state.isAdmin) return;
+  if (!state.pairingSession || !formatCountdown(state.pairingSession.expiresAt).seconds) {
+    state.pairingSession = await request('/pairing/start', 'POST', {});
+  }
+  renderPairingDialog(state);
+  openDialog('dialog-pairing');
+}
 
-$("btn-cancel-pair").addEventListener("click", async () => {
-  await apiFetch("/api/v1/local/pairing/cancel", { method: "POST", body: "{}" });
+async function cancelPairing() {
+  await request('/pairing/cancel', 'POST', {});
   state.pairingSession = null;
-  renderPairing();
-});
-
-$("lan-pair-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  $("lan-pair-error").classList.add("hidden");
-  try {
-    const code = $("lan-pair-code").value.trim();
-    const deviceName = $("lan-device-name").value.trim() || "Mobile Web";
-    const resp = await apiFetch("/api/v1/pair", {
-      method: "POST",
-      body: JSON.stringify({
-        pairCode: code,
-        deviceName,
-        deviceType: "web",
-        devicePublicId: crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}`,
-      }),
-    });
-    state.token = resp.deviceToken;
-    state.deviceId = resp.deviceId;
-    storageSet(STORAGE_TOKEN_KEY, resp.deviceToken);
-    storageSet(STORAGE_DEVICE_ID_KEY, resp.deviceId);
-    await loadState();
-  } catch (err) {
-    $("lan-pair-error").textContent = err.message;
-    $("lan-pair-error").classList.remove("hidden");
-  }
-});
-
-$("approvals-list").addEventListener("click", async (e) => {
-  const btn = e.target.closest("button[data-action]");
-  if (!btn) return;
-  const id = btn.dataset.id;
-  const decision = btn.dataset.action;
-  btn.disabled = true;
-  try {
-    const endpoint = state.isAdmin
-      ? `/api/v1/local/approvals/${encodeURIComponent(id)}/decision`
-      : `/api/v1/approvals/${encodeURIComponent(id)}/decision`;
-    await apiFetch(endpoint, {
-      method: "POST",
-      body: JSON.stringify({ decision, reason: `Decided in Web UI (${decision})` }),
-    });
-    state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== id);
-    renderKpis();
-    renderApprovals();
-  } catch (err) {
-    if (err.status === 409) {
-      state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== id);
-      renderKpis();
-      renderApprovals();
-    } else {
-      alert(err.message);
-      btn.disabled = false;
-    }
-  }
-});
-
-$("questions-list").addEventListener("click", async (e) => {
-  const btn = e.target.closest("button[data-q-id]");
-  if (!btn) return;
-  const id = btn.dataset.qId;
-  const selectedOption = btn.dataset.qOpt;
-  const endpoint = state.isAdmin
-    ? `/api/v1/local/questions/${encodeURIComponent(id)}/answer`
-    : `/api/v1/questions/${encodeURIComponent(id)}/answer`;
-  await apiFetch(endpoint, {
-    method: "POST",
-    body: JSON.stringify({ selectedOption, freeText: "" }),
-  });
-  state.pendingQuestions = state.pendingQuestions.filter((q) => q.id !== id);
-  renderQuestions();
-});
-
-$("devices-list").addEventListener("click", async (e) => {
-  const btn = e.target.closest("button[data-revoke-id]");
-  if (!btn) return;
-  const deviceId = btn.dataset.revokeId;
-  const endpoint = state.isAdmin
-    ? `/api/v1/local/devices/${encodeURIComponent(deviceId)}`
-    : `/api/v1/devices/${encodeURIComponent(deviceId)}`;
-  await apiFetch(endpoint, { method: "DELETE" });
-  state.devices = state.devices.filter((d) => d.deviceId !== deviceId);
-  renderKpis();
-  renderDevices();
-});
-
-$("btn-unpair-self").addEventListener("click", () => {
-  storageRemove(STORAGE_TOKEN_KEY);
-  storageRemove(STORAGE_DEVICE_ID_KEY);
-  state.token = "";
-  state.deviceId = "";
-  loadState().catch(() => {});
-});
-
-$("btn-refresh-convs").addEventListener("click", () => loadState().catch(() => {}));
-
-$("new-conv-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const input = $("new-conv-prompt");
-  const prompt = input.value.trim();
-  if (!prompt) return;
-  try {
-    const endpoint = state.isAdmin ? "/api/v1/local/conversations" : "/api/v1/conversations";
-    await apiFetch(endpoint, { method: "POST", body: JSON.stringify({ prompt }) });
-    input.value = "";
-    await loadState();
-  } catch (err) {
-    alert(err.message);
-  }
-});
-
-function buildBarkPayload() {
-  const raw = $("bark-endpoint").value.trim();
-  let serverUrl = "https://api.day.app";
-  let deviceKey = raw;
-  try {
-    if (/^https?:\/\//i.test(raw)) {
-      const parsed = new URL(raw);
-      const parts = parsed.pathname.split("/").filter(Boolean);
-      serverUrl = parsed.origin;
-      deviceKey = parts[0] || "";
-    }
-  } catch {}
-  return {
-    bark: {
-      enabled: $("bark-enabled").checked,
-      serverUrl,
-      deviceKey,
-      group: $("bark-group").value.trim() || "Antigravity",
-      sound: state.notifications?.bark?.sound || "",
-      notifyOnApproval: $("bark-on-approval").checked,
-      notifyOnTaskStopped: $("bark-on-stop").checked,
-      notifyOnQuestion: $("bark-on-approval").checked,
-      notifyOnError: $("bark-on-stop").checked,
-    },
-  };
+  $('dialog-pairing').close();
+  renderPairingDialog(state);
 }
 
-$("btn-save-bark").addEventListener("click", async () => {
+async function pair() {
+  const response = await request('/pair', 'POST', {
+    pairCode: $('lan-pair-code').value.trim(),
+    deviceName: $('lan-device-name').value.trim() || 'Mobile Web',
+    deviceType: 'web',
+    devicePublicId: globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}`,
+  });
+  state.token = response.deviceToken;
+  state.deviceId = response.deviceId;
+  storageSet(tokenKey, state.token);
+  storageSet(deviceKey, state.deviceId);
+  await loading?.catch(() => {});
+  await loadState();
+}
+
+async function decideApproval(id, decision) {
   try {
-    const endpoint = state.isAdmin ? "/api/v1/local/notifications" : "/api/v1/notifications";
-    state.notifications = await apiFetch(endpoint, {
-      method: "PUT",
-      body: JSON.stringify(buildBarkPayload()),
+    await request(`/approvals/${encodeURIComponent(id)}/decision`, 'POST', {
+      decision, reason: `Decided in Web UI (${decision})`,
     });
-    renderBark();
-    $("bark-status").textContent = "Bark 配置已保存。";
-  } catch (err) {
-    $("bark-status").textContent = `保存失败：${err.message}`;
+  } catch (error) {
+    if (error.status !== 409) throw error;
   }
-});
+  revision++;
+  removePending('pendingApprovals', id);
+}
 
-$("btn-test-bark").addEventListener("click", async () => {
+async function answerQuestion(id, answer) {
   try {
-    const saveEp = state.isAdmin ? "/api/v1/local/notifications" : "/api/v1/notifications";
-    state.notifications = await apiFetch(saveEp, {
-      method: "PUT",
-      body: JSON.stringify(buildBarkPayload()),
-    });
-    const testEp = state.isAdmin ? "/api/v1/local/notifications/test" : "/api/v1/notifications/test";
-    const res = await apiFetch(testEp, { method: "POST", body: "{}" });
-    $("bark-status").textContent = res.ok ? "测试推送已发送，请查看手机 Bark 通知。" : `推送失败：${res.error || "未知错误"}`;
-  } catch (err) {
-    $("bark-status").textContent = `推送失败：${err.message}`;
+    await request(`/questions/${encodeURIComponent(id)}/answer`, 'POST', answer);
+  } catch (error) {
+    if (error.status !== 409) throw error;
   }
-});
+  revision++;
+  removePending('pendingQuestions', id);
+}
 
-$("btn-save-rules").addEventListener("click", async () => {
-  const payload = {
-    respectHostTurboMode: $("rule-respect-turbo").checked,
-    autoAllowReadOnly: $("rule-auto-readonly").checked,
-    allowCommandPatterns: $("rule-allow-patterns")
-      .value.split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    denyCommandPatterns: $("rule-deny-patterns")
-      .value.split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  };
+async function openNewConversation() {
+  displayError('', 'new-conv-error');
+  renderNewConvOptions(state);
+  openDialog('dialog-new-conv');
+  const [models, workspaces] = await Promise.allSettled([request('/models'), request('/workspaces')]);
+  if (!$('dialog-new-conv').open) return;
+  if (models.status === 'fulfilled') Object.assign(state.models, models.value);
+  if (workspaces.status === 'fulfilled') state.workspaces = workspaces.value.workspaces ?? [];
+  renderNewConvOptions(state);
+  const error = [models, workspaces].find(({ status }) => status === 'rejected');
+  if (error) displayError(error.reason.message, 'new-conv-error');
+}
+
+async function createConversation() {
+  const prompt = $('new-conv-prompt').value.trim();
+  if (!prompt) throw new Error('请输入任务内容。');
+  await request('/conversations', 'POST', {
+    provider: $('new-conv-provider').value,
+    model: $('new-conv-model').value || undefined,
+    cwd: $('new-conv-cwd').value.trim() || undefined,
+    title: $('new-conv-title').value.trim() || undefined,
+    prompt,
+  });
+  $('new-conv-form').reset();
+  $('dialog-new-conv').close();
+  showToast('任务已发起。');
+  await loadState();
+}
+
+async function reply() {
+  const input = $('transcript-reply-input');
+  const text = input.value.trim();
+  const id = state.activeTranscriptId;
+  if (!text || !id) return;
+  await request(conversationPath(id, 'messages'), 'POST', { text });
+  if (id !== state.activeTranscriptId) return;
+  if (input.value.trim() === text) input.value = '';
+  await refreshTranscript();
+}
+
+async function cancelConversation(id) {
+  if (!id) return;
+  await request(conversationPath(id, 'cancel'), 'POST', {});
+  await loadState();
+}
+
+function confirmRevoke(button) {
+  revokeDeviceId = button.dataset.revokeDeviceId;
+  $('revoke-device-name').textContent = button.dataset.revokeDeviceName;
+  openDialog('dialog-confirm-revoke');
+}
+
+async function revokeDevice() {
+  const id = revokeDeviceId;
+  if (!id) return;
+  await request(`/devices/${encodeURIComponent(id)}`, 'DELETE');
+  $('dialog-confirm-revoke').close();
+  if (!state.isAdmin && id === state.deviceId) {
+    clearPairing();
+    await loadState();
+    return;
+  }
+  state.devices = state.devices.filter(({ deviceId }) => deviceId !== id);
+  renderDevices(state);
+  renderKpis(state);
+  renderNavigation(state);
+  showToast('设备授权已撤销。');
+}
+
+async function copyText(text, label) {
+  if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+  else {
+    const input = el('textarea', { value: text });
+    const dialog = document.querySelector('dialog[open]');
+    (dialog || document.body).append(input);
+    input.select();
+    try {
+      if (!document.execCommand('copy')) throw new Error('无法复制，请手动复制。');
+    } finally {
+      input.remove();
+    }
+  }
+  if (document.querySelector('dialog[open]')) announce(`已复制${label}。`);
+  else showToast(`已复制${label}。`);
+}
+
+async function saveRules() {
+  const patterns = (id) => $(id).value.split('\n').map((line) => line.trim()).filter(Boolean);
+  const allowCommandPatterns = patterns('rule-allow-patterns');
+  const denyCommandPatterns = patterns('rule-deny-patterns');
+  for (const pattern of [...allowCommandPatterns, ...denyCommandPatterns]) {
+    try { new RegExp(pattern); } catch { throw new Error(`无效的正则表达式：${pattern}`); }
+  }
+  state.rules = await request('/rules', 'PUT', {
+    respectHostTurboMode: $('rule-respect-turbo').checked,
+    autoAllowReadOnly: $('rule-auto-readonly').checked,
+    autoApproveSafe: $('rule-auto-safe').checked,
+    allowCommandPatterns,
+    denyCommandPatterns,
+  });
+  dirtyForms.delete('rules');
+  renderRulesForm(state);
+  displayError('规则已保存。', 'rules-status');
+}
+
+async function saveBark(test = false) {
+  state.notifications = await request('/notifications', 'PUT', buildBarkPayload({
+    enabled: $('bark-enabled').checked,
+    endpoint: $('bark-endpoint').value,
+    group: $('bark-group').value,
+    sound: state.notifications?.bark?.sound ?? '',
+    onStop: $('bark-on-stop').checked,
+    onApproval: $('bark-on-approval').checked,
+    onQuestion: $('bark-on-question').checked,
+    onError: $('bark-on-error').checked,
+  }));
+  dirtyForms.delete('bark');
+  renderBarkForm(state);
+  if (test) {
+    const result = await request('/notifications/test', 'POST', {});
+    if (!result.ok) throw new Error(result.error || '推送失败。');
+  }
+  displayError(test ? '测试推送已发送，请查看手机 Bark 通知。' : 'Bark 配置已保存。', 'bark-status');
+}
+
+async function run(control, action, errorContainer) {
+  if (control?.disabled) return;
+  if (control) control.disabled = true;
+  if (errorContainer) displayError('', errorContainer);
   try {
-    const endpoint = state.isAdmin ? "/api/v1/local/rules" : "/api/v1/rules";
-    state.rules = await apiFetch(endpoint, { method: "PUT", body: JSON.stringify(payload) });
-    $("rules-status").textContent = "规则已保存。";
-  } catch (err) {
-    $("rules-status").textContent = `保存失败：${err.message}`;
+    await action();
+  } catch (error) {
+    displayError(error.message, errorContainer);
+  } finally {
+    if (control) control.disabled = false;
   }
+}
+
+const buttonActions = {
+  'btn-mode-desk': () => switchMode('desk'),
+  'btn-mode-remote': () => switchMode('remote'),
+  'btn-refresh-all': () => loadState(),
+  'btn-refresh-convs': () => loadState(),
+  'btn-open-pair-dialog': startPairing,
+  'btn-quick-pair': startPairing,
+  'btn-start-pair': startPairing,
+  'btn-cancel-pair': cancelPairing,
+  'btn-unpair-self': async () => {
+    clearPairing();
+    await loading?.catch(() => {});
+    await loadState();
+  },
+  'btn-open-new-conv': openNewConversation,
+  'btn-open-new-conv-inline': openNewConversation,
+  'btn-quick-new-conv': openNewConversation,
+  'btn-transcript-cancel': () => cancelConversation(state.activeTranscriptId),
+  'btn-confirm-revoke': revokeDevice,
+  'btn-save-rules': saveRules,
+  'btn-save-bark': () => saveBark(),
+  'btn-test-bark': () => saveBark(true),
+};
+const buttonErrors = {
+  'btn-save-rules': 'rules-status',
+  'btn-save-bark': 'bark-status',
+  'btn-test-bark': 'bark-status',
+};
+const formActions = {
+  'lan-pair-form': [pair, 'lan-pair-error'],
+  'new-conv-form': [createConversation, 'new-conv-error'],
+  'transcript-reply-form': [reply],
+};
+
+function bindUi() {
+  installDialogLightDismissFallback();
+  $('dialog-transcript').addEventListener('close', () => {
+    if (!$('dialog-transcript').open) clearTranscript();
+  });
+  $('dialog-confirm-revoke').addEventListener('close', () => {
+    if (!$('dialog-confirm-revoke').open) revokeDeviceId = null;
+  });
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button || button.disabled) return;
+    const data = button.dataset;
+    if (button.matches('button[data-dialog-close]')) {
+      event.preventDefault();
+      button.closest('dialog').close();
+    } else if (button.matches('button.nav-btn[data-view]')) selectView(data.view);
+    else if (button.matches('#engines-list button.engine-row[data-jump-provider]')) selectView('sessions', data.jumpProvider);
+    else if (button.matches('#provider-filters button.filter-pill[data-provider]')) {
+      state.providerFilter = data.provider;
+      renderSessions(state);
+      const replacement = [...$('provider-filters').querySelectorAll('button.filter-pill[data-provider]')]
+        .find((pill) => pill.dataset.provider === data.provider);
+      replacement?.focus();
+    } else if (button.matches('#sessions-list button.session-main[data-conv-id]')) run(null, () => openTranscript(data.convId));
+    else if (data.cancelConv) run(button, () => cancelConversation(data.cancelConv));
+    else if (data.approvalId && data.approvalAction) run(button, () => decideApproval(data.approvalId, data.approvalAction));
+    else if (data.questionId && data.questionOption !== undefined) {
+      run(button, () => answerQuestion(data.questionId, { selectedOption: data.questionOption }));
+    } else if (data.revokeDeviceId) confirmRevoke(button);
+    else if (data.copyText !== undefined) run(null, () => copyText(data.copyText, data.copyLabel ?? ''));
+    else if (Object.hasOwn(buttonActions, button.id)) run(button, buttonActions[button.id], buttonErrors[button.id]);
+  });
+  document.addEventListener('submit', (event) => {
+    const form = event.target;
+    if (Object.hasOwn(formActions, form.id)) {
+      event.preventDefault();
+      run(event.submitter, ...formActions[form.id]);
+    } else if (form.matches('form[data-question-form]')) {
+      event.preventDefault();
+      const freeText = new FormData(form).get('freeText')?.trim();
+      if (freeText) run(event.submitter, () => answerQuestion(form.dataset.questionForm, { freeText }));
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    const tab = event.target.closest('button.nav-btn[data-view]');
+    const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+    if (!tab || !keys.includes(event.key)) return;
+    const tabs = [...document.querySelectorAll('button.nav-btn[data-view]')];
+    const index = tabs.indexOf(tab);
+    const step = ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1;
+    const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1)
+      : tabs[(index + step + tabs.length) % tabs.length];
+    event.preventDefault();
+    next.focus();
+    selectView(next.dataset.view);
+  });
+  $('sessions-search').addEventListener('input', (event) => {
+    state.searchQuery = event.target.value;
+    renderSessions(state);
+  });
+  $('new-conv-provider').addEventListener('change', () => renderNewConvOptions(state));
+  for (const [form, ids] of Object.entries(fields)) {
+    for (const id of ids) $(id).addEventListener('input', () => dirtyForms.add(form));
+  }
+}
+
+function start() {
+  stopped = false;
+  clearInterval(state.countdownTimer);
+  renderShellHeader(state);
+  state.countdownTimer = setInterval(() => {
+    if (state.pendingApprovals.length) renderApprovals(state);
+    if (state.pairingSession && $('dialog-pairing').open) renderPairingDialog(state);
+  }, 1000);
+  loadState().catch(() => {});
+}
+
+function init() {
+  bindUi();
+  start();
+}
+
+globalThis.__agyRemote = Object.assign(globalThis.__agyRemote || {}, {
+  app: {
+    showToast,
+    withViewTransition,
+    installDialogLightDismissFallback,
+  },
 });
 
-// Tick countdowns every second
-state.countdownTimer = setInterval(() => {
-  if (state.pendingApprovals.length) renderApprovals();
-  if (state.pairingSession) renderPairing();
-}, 1000);
-
-loadState().catch((err) => setConnDot("disconnected", err.message));
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init, { once: true });
+} else {
+  init();
+}
+window.addEventListener('pagehide', () => {
+  stopped = true;
+  disconnectWebSocket();
+  stopAuxPolling();
+  clearInterval(state.countdownTimer);
+  state.countdownTimer = null;
+});
+window.addEventListener('pageshow', (event) => { if (event.persisted || stopped) start(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && stopped) start();
+});
 })();
