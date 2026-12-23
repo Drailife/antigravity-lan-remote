@@ -1,11 +1,11 @@
 (() => {
 const {
   apiFetch, apiPrefix, buildBarkPayload, createInitialState, el, formatCountdown,
-  storageRemove, storageSet,
+  storageGet, storageRemove, storageSet,
 } = globalThis.__agyRemote.api;
 const {
   renderAll, renderApprovals, renderBarkForm, renderDevices, renderEngines, renderKpis,
-  renderNavigation, renderNewConvOptions, renderPairingDialog, renderQuestions,
+  renderNavigation, renderPicker, renderNewConvOptions, renderPairingDialog, renderQuestions,
   renderRulesForm, renderSessions, renderShellHeader, renderTranscriptDialog,
 } = globalThis.__agyRemote.views;
 
@@ -145,7 +145,19 @@ function renderSnapshot() {
   }));
 }
 
+function saveView() {
+  storageSet(state.viewKey, JSON.stringify({ grouped:state.grouped, collapsed:[...state.collapsed] }));
+}
+
 function updateHost(data) {
+  const key = 'lan-view:' + data.bridgeId;
+  if (data.bridgeId && state.viewKey !== key) {
+    state.viewKey = key;
+    let saved;
+    try { saved = JSON.parse(storageGet(key)); } catch {}
+    state.grouped = saved?.grouped !== false;
+    state.collapsed = new Set(Array.isArray(saved?.collapsed) ? saved.collapsed : []);
+  }
   for (const key of ['hostName', 'port', 'webUiPort', 'remoteProxyPort', 'tlsEnabled', 'tlsFingerprint',
     'codexAvailable', 'claudeAvailable', 'deepseekAvailable', 'lanAddresses', 'tailscaleAddresses']) {
     if (data[key] !== undefined) state[key] = data[key];
@@ -455,6 +467,9 @@ async function openTranscript(id) {
   clearTranscript();
   $('transcript-reply-input').value = '';
   state.activeTranscriptId = id;
+  displayError('', 'reply-error');
+  state.replyModel = '';
+  void loadModels(true);
   state.transcriptLoading = true;
   renderTranscriptDialog(state);
   openDialog('dialog-transcript');
@@ -469,6 +484,7 @@ async function openTranscript(id) {
 }
 
 function selectView(view, provider = state.providerFilter) {
+  if (view === 'sessions') void loadUsage();
   withViewTransition(() => {
     state.activeView = view;
     state.providerFilter = provider;
@@ -536,33 +552,89 @@ async function answerQuestion(id, answer) {
   removePending('pendingQuestions', id);
 }
 
+let usageRequest;
+async function loadUsage(force = false) {
+  if (usageRequest || (!force && Date.now() - (state.usageAt || 0) < 60000)) return;
+  const brief = $('quota-brief');
+  const lines = $('quota-lines');
+  brief.textContent = '查询中…';
+  try {
+    usageRequest = request('/usage' + (force ? '?refresh=1' : ''));
+    const data = await usageRequest;
+    const groups = data.groups || [];
+    const codex = g => g.buckets.some(b => b.id?.startsWith('codex-'));
+    const label = b => (b.window === 'weekly' ? '本周' : b.window || b.name) + ' ' + b.remainingPercent + '%';
+    const cx = groups.find(codex);
+    const agy = groups.find(g => !codex(g) && g.buckets.length);
+    brief.textContent = [cx && 'Codex ' + cx.buckets.map(label).join(' · '),
+      agy && agy.name + ' ' + label(agy.buckets[0])].filter(Boolean).join('  /  ') || '暂无数据';
+    lines.replaceChildren();
+    for (const g of groups) {
+      lines.append(el('div',{},el('strong',{}, (codex(g)?'Codex':'AGY')+' · '+g.name),
+        g.description ? el('p',{className:'muted'},g.description) : null,
+        g.buckets.map(b => el('p',{},label(b), b.description ? ' · '+b.description : ''))));
+    }
+    if (!cx) lines.append(el('p',{},'Codex 暂无会话上报的额度数据'));
+    if (data.agyError) lines.append(el('p',{},'AGY · '+data.agyError));
+    lines.append(el('p',{className:'muted'},'DeepSeek 和 Claude Code 暂未接入额度查询。'));
+    state.usageAt = Date.now();
+  } catch (err) {
+    brief.textContent = '查询失败，点击查看';
+    lines.textContent = err.message;
+  } finally { usageRequest = null; }
+}
+
+let modelRequest;
+async function loadModels(reply = false) {
+  const render = () => reply ? renderPicker(state,true) : renderNewConvOptions(state);
+  state.modelsLoading = true;
+  render();
+  try {
+    modelRequest ??= request('/models').finally(()=>{modelRequest=null;});
+    Object.assign(state.models, await modelRequest);
+  } catch (err) {
+    displayError('模型加载失败：'+err.message, reply ? 'reply-error' : 'new-conv-error');
+  } finally {
+    state.modelsLoading = false;
+    render();
+  }
+}
+
 async function openNewConversation() {
   displayError('', 'new-conv-error');
-  renderNewConvOptions(state);
+  if (!$('new-conv-prompt').value.trim()) {
+    state.newProvider = state.providerFilter === 'all' ? 'antigravity' : state.providerFilter;
+    state.newModel = '';
+    state.target = 'desktop';
+  }
   openDialog('dialog-new-conv');
-  const [models, workspaces] = await Promise.allSettled([request('/models'), request('/workspaces')]);
-  if (!$('dialog-new-conv').open) return;
-  if (models.status === 'fulfilled') Object.assign(state.models, models.value);
-  if (workspaces.status === 'fulfilled') state.workspaces = workspaces.value.workspaces ?? [];
-  renderNewConvOptions(state);
-  const error = [models, workspaces].find(({ status }) => status === 'rejected');
-  if (error) displayError(error.reason.message, 'new-conv-error');
+  void loadModels();
+  try {
+    state.workspaces = (await request('/workspaces')).workspaces ?? [];
+    $('workspace-datalist').replaceChildren(...state.workspaces.map(item =>
+      el('option', {value:typeof item === 'string' ? item : item.path},item.label || item.name)));
+  } catch (err) { displayError(err.message,'new-conv-error'); }
 }
 
 async function createConversation() {
   const prompt = $('new-conv-prompt').value.trim();
   if (!prompt) throw new Error('请输入任务内容。');
-  await request('/conversations', 'POST', {
-    provider: $('new-conv-provider').value,
-    model: $('new-conv-model').value || undefined,
+  const result = await request('/conversations', 'POST', {
+    provider: state.newProvider,
+    target: ['codex','antigravity'].includes(state.newProvider) ? state.target : 'cli',
+    model: state.newModel || undefined,
     cwd: $('new-conv-cwd').value.trim() || undefined,
     title: $('new-conv-title').value.trim() || undefined,
     prompt,
   });
   $('new-conv-form').reset();
   $('dialog-new-conv').close();
+  state.searchQuery = '';
+  selectView('sessions', state.newProvider);
   showToast('任务已发起。');
   await loadState();
+  if (result.conversationId && state.conversations.some(c=>c.id===result.conversationId) && !document.querySelector('dialog[open]'))
+    await openTranscript(result.conversationId);
 }
 
 async function reply() {
@@ -570,7 +642,7 @@ async function reply() {
   const text = input.value.trim();
   const id = state.activeTranscriptId;
   if (!text || !id) return;
-  await request(conversationPath(id, 'messages'), 'POST', { text });
+  await request(conversationPath(id, 'messages'), 'POST', { text, model:state.replyModel || undefined });
   if (id !== state.activeTranscriptId) return;
   if (input.value.trim() === text) input.value = '';
   await refreshTranscript();
@@ -677,8 +749,7 @@ async function run(control, action, errorContainer) {
 const buttonActions = {
   'btn-mode-desk': () => switchMode('desk'),
   'btn-mode-remote': () => switchMode('remote'),
-  'btn-refresh-all': () => loadState(),
-  'btn-refresh-convs': () => loadState(),
+  'btn-refresh-all': () => { if (state.activeView === 'sessions') void loadUsage(true); return loadState(); },
   'btn-open-pair-dialog': startPairing,
   'btn-quick-pair': startPairing,
   'btn-start-pair': startPairing,
@@ -689,7 +760,6 @@ const buttonActions = {
     await loadState();
   },
   'btn-open-new-conv': openNewConversation,
-  'btn-open-new-conv-inline': openNewConversation,
   'btn-quick-new-conv': openNewConversation,
   'btn-transcript-cancel': () => cancelConversation(state.activeTranscriptId),
   'btn-confirm-revoke': revokeDevice,
@@ -705,7 +775,7 @@ const buttonErrors = {
 const formActions = {
   'lan-pair-form': [pair, 'lan-pair-error'],
   'new-conv-form': [createConversation, 'new-conv-error'],
-  'transcript-reply-form': [reply],
+  'transcript-reply-form': [reply, 'reply-error'],
 };
 
 function bindUi() {
@@ -723,6 +793,22 @@ function bindUi() {
     if (button.matches('button[data-dialog-close]')) {
       event.preventDefault();
       button.closest('dialog').close();
+    } else if (data.newProvider || data.newTarget) {
+      if (data.newProvider) state.newProvider = data.newProvider;
+      if (data.newTarget) state.target = data.newTarget;
+      state.newModel = '';
+      renderNewConvOptions(state);
+    } else if (button.id === 'refresh-quota') void loadUsage(true);
+    else if (['view-project','view-time','toggle-projects'].includes(button.id) || data.projectKey) {
+      if (button.id === 'toggle-projects') {
+        const keys = [...$('sessions-list').querySelectorAll('[data-project-key]')].map(b=>b.dataset.projectKey);
+        const expand = keys.every(k=>state.collapsed.has(k));
+        for (const k of keys) expand ? state.collapsed.delete(k) : state.collapsed.add(k);
+      } else if (data.projectKey) {
+        if (!state.collapsed.delete(data.projectKey)) state.collapsed.add(data.projectKey);
+      } else state.grouped = button.id === 'view-project';
+      saveView();
+      renderSessions(state);
     } else if (button.matches('button.nav-btn[data-view]')) selectView(data.view);
     else if (button.matches('#engines-list button.engine-row[data-jump-provider]')) selectView('sessions', data.jumpProvider);
     else if (button.matches('#provider-filters button.filter-pill[data-provider]')) {
@@ -768,7 +854,6 @@ function bindUi() {
     state.searchQuery = event.target.value;
     renderSessions(state);
   });
-  $('new-conv-provider').addEventListener('change', () => renderNewConvOptions(state));
   for (const [form, ids] of Object.entries(fields)) {
     for (const id of ids) $(id).addEventListener('input', () => dirtyForms.add(form));
   }

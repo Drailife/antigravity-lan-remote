@@ -70,6 +70,7 @@ test('live Bridge serves all UI assets and isolates the local admin endpoints', 
   await control.json();
 
   const endpoints = [
+    ['/usage', data => assert.ok(Array.isArray(data.groups))],
     ['/models', (data) => {
       for (const provider of ['antigravity', 'codex', 'claude', 'deepseek']) {
         assert.ok(data[provider].some(({ id, label }) => id && label), provider);
@@ -359,4 +360,22 @@ test('toast and light-dismiss fallbacks work without the corresponding native AP
   assert.deepEqual(withViewTransition(() => 'update'), ['transition', 'update']);
   win.matchMedia = () => ({ matches: true });
   assert.equal(withViewTransition(() => 'reduced'), 'reduced');
+});
+
+test('网页项目分组优先使用桌面归属，兼容 Windows 路径与不同引擎的同名项目', t => {
+  t.after(() => { delete globalThis.__agyRemote; });
+  new Script(read('js/api.js')).runInThisContext();
+  const { projectGroups, modelChoices } = globalThis.__agyRemote.api;
+  const groups = projectGroups([
+    {projectPath:'C:\\Work\\Example'}, {projectPath:'c:/work/example/'},
+    {provider:'codex',desktopProjectId:'a',desktopProjectName:'Demo'},
+    {provider:'antigravity',desktopProjectId:'a',desktopProjectName:'Demo'},
+    {}, {desktopProjectId:'',projectPath:'/tmp'},
+  ]);
+  assert.deepEqual(groups.map(g=>g.name), ['最近','其他会话','Example','Demo','Demo']);
+  assert.equal(groups[2].rows.length,2);
+  const models = { codex:['cx:demo:low','cx:demo:low:fast'], deepseek:['deepseek-v4-pro'] };
+  assert.deepEqual(modelChoices(models,'codex',true).map(m=>m.id), ['cx:demo:low']);
+  assert.equal(modelChoices(models,'codex',false).length,2);
+  assert.equal(modelChoices(models,'deepseek',true)[0].id,'deepseek-v4-pro');
 });

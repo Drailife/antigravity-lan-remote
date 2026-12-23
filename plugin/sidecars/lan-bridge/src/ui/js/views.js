@@ -1,5 +1,5 @@
 (() => {
-const { clearAndAppend, el, formatCountdown, formatPairingCode, formatRelativeTime, providerMeta } =
+const { projectGroups, modelChoices, clearAndAppend, el, formatCountdown, formatPairingCode, formatRelativeTime, providerMeta } =
   globalThis.__agyRemote.api;
 
 const byId = (id) => document.getElementById(id);
@@ -172,7 +172,7 @@ function renderEngines(state) {
     const count = state.conversations.filter((conversation) => providerOf(conversation) === id).length;
     return el('button', { type: 'button', className: 'engine-row', dataset: { jumpProvider: id } },
       providerBadge(id, false),
-      el('span', { className: `badge ${available ? 'badge-ok' : ''}` }, available ? '已就绪' : '未安装'),
+      el('span', { className: `badge ${available ? 'badge-ok' : ''}` }, available ? '已就绪' : '未检测到'),
       el('span', { className: 'muted' }, `${count} 个会话`));
   }));
 }
@@ -196,10 +196,11 @@ function renderSessions(state) {
   const query = state.searchQuery.trim().toLowerCase();
   const rows = state.conversations.filter((conversation) => {
     if (state.providerFilter !== 'all' && state.providerFilter !== providerOf(conversation)) return false;
-    return [conversation.title, conversation.projectPath, conversation.lastMessagePreview]
+    return [conversation.title, conversation.desktopProjectName, conversation.projectPath, conversation.lastMessagePreview]
       .some((value) => (value ?? '').toLowerCase().includes(query));
-  }).map((conversation) => {
-    const project = conversation.projectPath?.split(/[\\/]/).filter(Boolean).at(-1);
+  }).sort((a,b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
+  function sessionRow(conversation) {
+    const project = conversation.desktopProjectName || conversation.projectPath?.split(/[\\/]/).filter(Boolean).at(-1);
     const main = el('button', { type: 'button', className: 'session-main', dataset: { convId: conversation.id } },
       providerBadge(providerOf(conversation)),
       el('span', { className: 'session-details' },
@@ -211,8 +212,28 @@ function renderSessions(state) {
       runStateBadge(conversation.runState));
     return el('div', { className: 'session-row' }, main,
       canCancel(conversation) ? button('停止', 'btn btn-ghost btn-sm', { cancelConv: conversation.id }) : null);
+  }
+  byId('view-project')?.setAttribute('aria-pressed', String(state.grouped));
+  byId('view-time')?.setAttribute('aria-pressed', String(!state.grouped));
+  const groups = state.grouped ? projectGroups(rows) : [];
+  const toggle = byId('toggle-projects');
+  if (toggle) {
+    toggle.hidden = !groups.length || Boolean(query);
+    toggle.textContent = groups.every(g => state.collapsed.has(g.key)) ? '全部展开' : '全部折叠';
+  }
+  const nodes = !state.grouped ? rows.map(sessionRow) : groups.map(({ key, name, rows }) => {
+    const expanded = Boolean(query) || !state.collapsed.has(key);
+    const running = rows.filter(r => r.runState === 'running').length;
+    const pending = rows.reduce((n,r) => n + (r.pendingApprovalCount || Number(r.runState === 'waiting_approval')), 0);
+    return el('section', { className:'project-block' },
+      el('button', {type:'button', className:'project-head', dataset:{ projectKey:key }, ariaExpanded:expanded, disabled:Boolean(query) },
+        expanded ? '▾' : '▸', el('strong', {title:rows[0].projectPath}, name),
+        el('span',{className:'badge'}, String(rows.length)),
+        running ? el('span',{className:'badge badge-ok'}, running+' 运行中') : null,
+        pending ? el('span',{className:'badge badge-warn'}, pending+' 待审批') : null),
+      expanded ? rows.map(sessionRow) : null);
   });
-  clearAndAppend(list, rows.length ? rows : empty('暂无会话记录。'));
+  clearAndAppend(list, nodes.length ? nodes : empty('暂无会话记录。'));
 }
 
 function deviceIcon(deviceType) {
@@ -352,23 +373,46 @@ function renderBarkForm(state) {
   formValue('bark-on-error', bark.notifyOnError !== false);
 }
 
+function renderPicker(state, reply = false) {
+  const host = byId(reply ? 'reply-picker' : 'new-picker');
+  if (!host) return;
+  const row = state.conversations.find(r => r.id === state.activeTranscriptId);
+  const provider = reply ? providerOf(row || {}) : state.newProvider;
+  const key = reply ? 'replyModel' : 'newModel';
+  const options = modelChoices(state.models, provider, reply ? row?.codexDesktop !== false : state.target === 'desktop');
+  const fallback = reply ? '沿用会话模型' : '跟随电脑设置';
+  const current = options.find(item => item.id === state[key]);
+  if (!current) state[key] = '';
+  const choices = el('div', {className:'model-choices'});
+  const show = (q = '') => clearAndAppend(choices, [{id:'',label:fallback}, ...options]
+    .filter(item => (item.label || item.id).toLowerCase().includes(q.trim().toLowerCase()))
+    .map(item => el('button', {type:'button', className:'btn btn-sm', ariaPressed:item.id===state[key],
+      onClick:()=>{ state[key]=item.id; renderPicker(state,reply); }}, item.label || item.id)));
+  const details = el('details', {className:'model-picker'},
+    el('summary', {}, '模型 · ', current?.label || current?.id || fallback,
+      el('span',{className:'muted'}, state.modelsLoading ? ' · 加载中' : ' · '+options.length+' 可选')),
+    options.length > 8 ? el('input',{type:'search',placeholder:'搜索模型或强度',ariaLabel:'搜索模型',onInput:e=>show(e.target.value)}) : null,
+    choices);
+  details.addEventListener('toggle',()=>{ if (details.open) show(); });
+  clearAndAppend(host, details);
+}
+
 function renderNewConvOptions(state) {
-  const model = byId('new-conv-model');
-  const provider = byId('new-conv-provider')?.value || 'antigravity';
-  if (model) {
-    const previous = model.value;
-    clearAndAppend(model, el('option', { value: '' }, '默认模型'),
-      (state.models[provider] ?? []).map((item) => {
-        const id = typeof item === 'string' ? item : item.id;
-        return el('option', { value: id }, item.label || id);
-      }));
-    if (Array.from(model.options).some(({ value }) => value === previous)) model.value = previous;
-  }
-  const workspaces = byId('workspace-datalist');
-  if (workspaces) {
-    clearAndAppend(workspaces, state.workspaces.map((item) =>
-      el('option', { value: typeof item === 'string' ? item : item.path }, item.label || item.name)));
-  }
+  const provider = state.newProvider;
+  const engines = byId('new-engines');
+  if (!engines) return;
+  clearAndAppend(engines, providers.map(id => el('button', { type:'button',className:'filter-pill',
+    ariaPressed:id===provider, dataset:{newProvider:id} },providerMeta(id).shortLabel)));
+  const targets = byId('new-targets');
+  targets.hidden = !['antigravity','codex'].includes(provider);
+  clearAndAppend(targets, ['desktop','cli'].map(id => el('button', {type:'button', className:'btn btn-sm seg-btn',
+    ariaPressed:id===state.target,dataset:{newTarget:id}}, id==='desktop'?'桌面':'CLI')));
+  const hint = provider !== 'antigravity' && !state[provider+'Available'] ? '尚未检测到该引擎，仍可尝试发送。' :
+    provider === 'codex' && state.target === 'desktop' ? '使用桌面连接，Fast 仅适用于 CLI。' : '';
+  text('new-hint', hint);
+  hidden('new-hint', !hint);
+  renderPicker(state);
+
 }
 
 function renderTranscriptDialog(state) {
@@ -423,7 +467,6 @@ function renderAll(state) {
   renderPairingDialog(state);
   renderRulesForm(state);
   renderBarkForm(state);
-  renderNewConvOptions(state);
   renderTranscriptDialog(state);
 }
 
@@ -441,7 +484,7 @@ globalThis.__agyRemote = Object.assign(globalThis.__agyRemote || {}, {
     renderPairingDialog,
     renderRulesForm,
     renderBarkForm,
-    renderNewConvOptions,
+    renderNewConvOptions, renderPicker,
     renderTranscriptDialog,
     renderAll,
   },

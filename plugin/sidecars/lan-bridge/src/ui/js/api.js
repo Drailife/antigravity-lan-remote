@@ -6,6 +6,30 @@ const providers = {
   deepseek: { id: 'deepseek', label: 'DeepSeek', shortLabel: 'DeepSeek', colorToken: '--provider-deepseek' },
 };
 
+function projectGroups(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const path = row.projectPath?.trim() || '';
+    const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(path);
+    const folder = windows ? path.replaceAll('\\', '/').toLowerCase().replace(/\/+$/, '') : path;
+    const id = row.desktopProjectId;
+    const key = id === '' ? 'recent' : id != null ? providerMeta(row.provider).id + ':' + id :
+      folder ? 'dir:' + folder : 'other';
+    const name = key === 'recent' ? '最近' : key === 'other' ? '其他会话' :
+      row.desktopProjectName || path.split(/[\\/]/).filter(Boolean).at(-1) || id;
+    if (!groups.has(key)) groups.set(key, { key, name, rows: [] });
+    groups.get(key).rows.push(row);
+  }
+  const rank = g => g.key === 'recent' ? 0 : g.key === 'other' ? 1 : 2;
+  // 输入已按更新时间降序，普通项目沿用首条会话的顺序。
+  return [...groups.values()].sort((a,b) => rank(a) - rank(b));
+}
+
+function modelChoices(models, provider, desktop) {
+  return (models[provider] ?? []).map(item => typeof item === 'string' ? {id:item, label:item} : item)
+    .filter(item => !(provider === 'codex' && desktop && item.id.endsWith(':fast')));
+}
+
 function createInitialState() {
   const location = globalThis.window?.location;
   const isPluginPane = location?.protocol === 'plugin:';
@@ -18,6 +42,12 @@ function createInitialState() {
     activeView: 'inbox',
     providerFilter: 'all',
     searchQuery: '',
+    grouped: true,
+    collapsed: new Set(),
+    newProvider: 'antigravity',
+    target: 'desktop',
+    newModel: '',
+    replyModel: '',
     connState: 'connecting',
     connSubtitle: '连接中',
     mode: 'remote',
@@ -208,7 +238,7 @@ function buildBarkPayload({ enabled, endpoint, group, sound, onStop, onApproval,
 
 globalThis.__agyRemote = Object.assign(globalThis.__agyRemote || {}, {
   api: {
-    createInitialState,
+    createInitialState, projectGroups, modelChoices,
     storageGet,
     storageSet,
     storageRemove,

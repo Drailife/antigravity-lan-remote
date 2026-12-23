@@ -302,3 +302,9 @@ Windows 的 Codex 控制端点通过目录枚举发现，避免 Node 对 AF_UNIX
 ### iOS 每台电脑的 Agent 偏好
 
 配对资料 `HostProfile` 可选字段 `agentPreferences` 随本地资料保存，并随现有 Watch 配对资料同步。缺省时显示全部 Agent，默认 Antigravity，Antigravity 和 Codex 默认使用桌面模式。`hidden` 和 `cli` 是 Agent 标识数组，分别表示隐藏项和默认使用独立 CLI 的项，`preferred` 为默认新建来源。DeepSeek 固定使用 Harness，Claude Code 固定使用 CLI，支持对桥接持有的运行任务确认后停止并继续。显式筛选优先于默认来源。隐藏不删除历史、不改变服务端权限或待审批事项，HTTP 和 WebSocket 请求格式保持不变。
+
+### 插件面板的会话与额度
+
+本机管理面板支持 `GET /api/v1/local/usage`，与已配对设备的 `GET /api/v1/usage` 返回相同结构，支持 `refresh=1`。仅限现有本机管理权限。Codex 显示最近会话上报的额度，Antigravity 使用 CLI 查询，DeepSeek 和 Claude Code 暂无独立额度来源。
+
+会话默认按项目分组，可切换到时间排序。浏览器按 bridgeId 记录视图与折叠状态。新建任务沿用当前引擎筛选，可显式指定桌面或 CLI 及模型。模型未选择时省略 model，由电脑端决定。追问可单独选择模型。Codex 仅独立 CLI 提供 Fast。

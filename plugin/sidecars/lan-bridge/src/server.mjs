@@ -597,6 +597,8 @@ export class Bridge {
         case 'POST pairing/cancel':
           this.auth.cancel();
           return { cancelled: true };
+        case 'GET usage':
+          return this.conversations.fetchUsage(url.searchParams.get('refresh') === '1');
         case 'GET models':
           return this.conversations.fetchModels(url.searchParams.get('refresh') === '1');
         case 'GET workspaces':
