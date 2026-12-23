@@ -184,6 +184,18 @@ test('CSS uses layered theme tokens, responsive containers and accessibility fal
   }
 });
 
+test('Pairing QR has a square SVG and a nonzero responsive width inside the centered grid', () => {
+  const window = {};
+  new Script(read('qr.js')).runInNewContext({ window, TextEncoder });
+  const uri = 'agyremote://pair?host=192.0.2.34&port=18765&code=000000&fp=00000000-0000-0000-0000-000000000000&tls=' + 'a'.repeat(64);
+  const svg = window.renderQrSvg(uri);
+  assert.match(svg, /viewBox="0 0 ([1-9]\d*) \1"/);
+  assert.match(svg, /<path d="M/);
+  const styles = read('styles/components.css');
+  assert.match(styles, /#qr-container:not\(:empty\)\s*\{[^}]*inline-size:\s*min\([1-9]\d*px,\s*100%\)/);
+  assert.match(styles, /#qr-container svg\s*\{[^}]*\sinline-size:\s*100%;[^}]*block-size:\s*auto/);
+});
+
 test('API helpers preserve the provider, formatting, routing and Bark contracts', async (t) => {
   t.after(() => { delete globalThis.__agyRemote; });
   delete globalThis.__agyRemote;

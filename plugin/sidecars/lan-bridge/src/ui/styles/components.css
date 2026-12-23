@@ -580,7 +580,9 @@
 
   .dialog-body { display: grid; }
   .pairing-body { justify-items: center; text-align: center; }
-  #qr-container svg { display: block; max-inline-size: 100%; block-size: auto; }
+  /* 居中网格中的 SVG 只有 viewBox 时，容器的固有宽度可能为零。 */
+  #qr-container:not(:empty) { inline-size: min(228px, 100%); }
+  #qr-container svg { display: block; inline-size: 100%; block-size: auto; }
   .transcript-heading { min-inline-size: 0; }
 
   .transcript-messages {
