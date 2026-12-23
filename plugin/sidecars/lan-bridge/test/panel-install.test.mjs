@@ -1,0 +1,36 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+
+const script = fileURLToPath(new URL('../../../../scripts/windows/install-panel.mjs', import.meta.url));
+test('面板安装合并配置并备份，重复运行不新增备份，保留已有插件', t => {
+  const home = mkdtempSync(join(tmpdir(), 'panel test '));
+  t.after(() => rmSync(home, {recursive:true, force:true}));
+  const dir = join(home,'.gemini','config');
+  const plugin = join(dir,'plugins','antigravity-lan-remote');
+  const config = join(dir,'config.json');
+  const key = 'antigravity-lan-remote/lan-bridge';
+  const install = () => execFileSync(process.execPath,[script,'--home',home],{stdio:'pipe'});
+  mkdirSync(plugin,{recursive:true});
+  const original = JSON.stringify({plugins:{other:{enabled:true}},sidecars:{[key]:{projectId:'demo'}}});
+  writeFileSync(config,original);
+  assert.throws(install,/Existing plugin preserved/);
+  assert.equal(readFileSync(config,'utf8'), original);
+  rmSync(plugin,{recursive:true});
+  install();
+  install();
+  const data = JSON.parse(readFileSync(config));
+  assert.deepEqual(data.sidecars[key],{projectId:'demo',enabled:true});
+  assert.equal(data.plugins.other.enabled,true);
+  const backups = readdirSync(dir).filter(s=>s.startsWith('config.json.bak.'));
+  assert.equal(backups.length,1);
+  assert.equal(readFileSync(join(dir,backups[0]),'utf8'),original);
+  const panel = JSON.parse(readFileSync(join(plugin,'sidecars','lan-bridge','sidecar.json')));
+  assert.equal(panel.has_web_ui,true);
+  assert.equal(panel.command,process.execPath);
+  assert.match(panel.args[0],/panel\.mjs$/);
+});
