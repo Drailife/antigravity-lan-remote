@@ -1027,6 +1027,7 @@ func quotaAlertFor(provider: AgentProvider, selectedModelId: String, usage: Quot
 struct CompactQuotaBar: View {
     let usage: QuotaUsage?
     let isLoading: Bool
+    let agents: AgentPreferences
     let onTap: (QuotaProviderTab) -> Void
 
     private var agyGroups: [QuotaGroup] {
@@ -1068,14 +1069,19 @@ struct CompactQuotaBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            agyRow
-            Divider().padding(.leading, 32)
-            codexRow
+            if agents.enabled.contains(.antigravity) { agyRow }
+            if agents.enabled.contains(.antigravity) && agents.enabled.contains(.codex) {
+                Divider().padding(.leading, 32)
+            }
+            if agents.enabled.contains(.codex) { codexRow }
+            if agents.enabled == [.deepseek] {
+                Text("DeepSeek 暂未接入额度查询").font(.caption).foregroundStyle(.secondary).padding(10)
+            }
         }
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(hasAgyLow || hasCodexLow ? Color.orange.opacity(0.35) : Color.primary.opacity(0.06),
+                .stroke((agents.enabled.contains(.antigravity) && hasAgyLow) || (agents.enabled.contains(.codex) && hasCodexLow) ? Color.orange.opacity(0.35) : Color.primary.opacity(0.06),
                         lineWidth: 0.75)
         )
     }
@@ -1461,6 +1467,7 @@ private struct QuotaMiniMeter: View {
 struct QuotaDetailSheet: View {
     let usage: QuotaUsage?
     let isLoading: Bool
+    let agents: AgentPreferences
     var initialTab: QuotaProviderTab = .antigravity
     let onRefresh: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1480,7 +1487,7 @@ struct QuotaDetailSheet: View {
             List {
                 Section {
                     Picker("额度来源", selection: $selectedTab) {
-                        ForEach(QuotaProviderTab.allCases) { tab in
+                        ForEach(agents.enabled.compactMap { QuotaProviderTab(rawValue: $0.rawValue) }) { tab in
                             Text(tab.label).tag(tab)
                         }
                     }

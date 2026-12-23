@@ -602,6 +602,7 @@ public struct HostProfile: Codable, Sendable, Equatable, Identifiable, Hashable 
     public var remoteEndpoint: RemoteEndpoint?
     public var connectionPreference: ConnectionPreference?
     public var customName: String?
+    public var agentPreferences: AgentPreferences?
 
     public var effectiveConnectionPreference: ConnectionPreference { connectionPreference ?? .auto }
 

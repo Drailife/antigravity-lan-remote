@@ -213,7 +213,9 @@ struct ConversationsView: View {
 
     private var filteredConversations: [ConversationSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let enabled = store.agents.enabled
         return store.conversations.filter { conv in
+            guard enabled.contains(conv.effectiveProvider) else { return false }
             let matchesProvider: Bool = switch filter {
             case .all: true
             case .antigravity: conv.effectiveProvider == .antigravity
@@ -372,7 +374,13 @@ struct ConversationsView: View {
                     .disabled(store.activeProfile == nil)
                 }
             }
+            .onChange(of: store.agents.enabled) { _, enabled in
+                if let agent = AgentProvider(rawValue: filter.rawValue), !enabled.contains(agent) {
+                    filter = .all
+                }
+            }
             .task(id: store.activeProfile?.id) {
+                filter = .all
                 guard store.activeProfile != nil else { return }
                 // 切换设备即发起 HTTP 刷新，不等待实时连接建立。
                 async let stateTask: Void = store.refreshAll()
@@ -396,13 +404,7 @@ struct ConversationsView: View {
             .sheet(isPresented: $showNewConversationSheet) {
                 NewConversationSheet(
                     store: store,
-                    defaultProvider: {
-                        switch filter {
-                        case .codex: .codex
-                        case .deepseek: .deepseek
-                        default: .antigravity
-                        }
-                    }()
+                    defaultProvider: AgentProvider(rawValue: filter.rawValue) ?? store.agents.defaultProvider
                 ) { created in
                     navigatedConversation = created
                 }
@@ -414,6 +416,7 @@ struct ConversationsView: View {
                 QuotaDetailSheet(
                     usage: store.quotaUsage,
                     isLoading: store.isLoadingQuota,
+                    agents: store.agents,
                     initialTab: tab,
                     onRefresh: {
                         Task { await store.refreshQuota(force: true) }
@@ -569,6 +572,7 @@ private struct ConversationsTopControls: View {
                 CompactQuotaBar(
                     usage: store.quotaUsage,
                     isLoading: store.isLoadingQuota,
+                    agents: store.agents,
                     onTap: onOpenQuota
                 )
             }
@@ -576,11 +580,17 @@ private struct ConversationsTopControls: View {
             DisclosureGroup(isExpanded: $serviceStatusExpanded) {
                 VStack(alignment: .leading, spacing: 7) {
                 if case .connected = store.connectionState {
-                    serviceStatus("Antigravity", detail: "已连接电脑 · 桌面服务待验证", unavailable: false)
-                    serviceStatus("Codex", detail: store.codexAvailable
-                        ? (store.codexDesktopAvailable == false ? "CLI 已识别 · 桌面未检测到" : (store.codexDesktopAvailable == true ? "CLI / 桌面已识别" : "CLI 已识别 · 桌面待验证"))
-                        : "尚未检测到 CLI", unavailable: !store.codexAvailable || store.codexDesktopAvailable == false)
-                    serviceStatus("DeepSeek", detail: store.deepseekAvailable ? "CLI 已识别" : "尚未检测到 · 请检查电脑端 Harness", unavailable: !store.deepseekAvailable)
+                    if store.agents.enabled.contains(.antigravity) {
+                        serviceStatus("Antigravity", detail: "已连接电脑 · 桌面服务待验证", unavailable: false)
+                    }
+                    if store.agents.enabled.contains(.codex) {
+                        serviceStatus("Codex", detail: store.codexAvailable
+                            ? (store.codexDesktopAvailable == false ? "CLI 已识别 · 桌面未检测到" : (store.codexDesktopAvailable == true ? "CLI / 桌面已识别" : "CLI 已识别 · 桌面待验证"))
+                            : "尚未检测到 CLI", unavailable: !store.codexAvailable || store.codexDesktopAvailable == false)
+                    }
+                    if store.agents.enabled.contains(.deepseek) {
+                        serviceStatus("DeepSeek", detail: store.deepseekAvailable ? "CLI 已识别" : "尚未检测到 · 请检查电脑端 Harness", unavailable: !store.deepseekAvailable)
+                    }
                     Text("检测仅供参考，不拦截发送；实际结果以发送响应为准。")
                         .font(.caption2).foregroundStyle(.secondary)
                 } else {
@@ -605,7 +615,7 @@ private struct ConversationsTopControls: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
             Picker("AI 过滤", selection: $filter) {
-                ForEach(ProviderFilter.allCases) { option in
+                ForEach([ProviderFilter.all] + store.agents.enabled.compactMap { ProviderFilter(rawValue: $0.rawValue) }) { option in
                     Text(option.label).tag(option)
                 }
             }
@@ -614,7 +624,8 @@ private struct ConversationsTopControls: View {
     }
     private var hasUnavailableService: Bool {
         guard case .connected = store.connectionState else { return true }
-        return !store.codexAvailable || !store.deepseekAvailable || store.codexDesktopAvailable == false
+        return (store.agents.enabled.contains(.codex) && (!store.codexAvailable || store.codexDesktopAvailable == false))
+            || (store.agents.enabled.contains(.deepseek) && !store.deepseekAvailable)
     }
 
     private var serviceStatusSummary: String {
@@ -881,7 +892,7 @@ private struct NewConversationSheet: View {
         }
         var seen: Set<String> = []
         var out: [WorkspaceFolder] = []
-        for conv in store.conversations {
+        for conv in store.conversations where store.agents.enabled.contains(conv.effectiveProvider) {
             guard let path = conv.projectPath?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !path.isEmpty, seen.insert(path).inserted else { continue }
             out.append(WorkspaceFolder(path: path, name: ConversationSummary.folderLabel(path)))
@@ -895,9 +906,9 @@ private struct NewConversationSheet: View {
             Form {
                 Section("AI 引擎与运行方式") {
                     Picker("AI 引擎", selection: $provider) {
-                        Text("Antigravity").tag(AgentProvider.antigravity)
-                        Text("Codex").tag(AgentProvider.codex)
-                        Text("DeepSeek").tag(AgentProvider.deepseek)
+                        ForEach(store.agents.enabled, id: \.self) { agent in
+                            Text(agent.agentName).tag(agent)
+                        }
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: provider) { _, newProvider in
@@ -905,6 +916,7 @@ private struct NewConversationSheet: View {
                             prompt = insertedSkill.removingPrefix(from: prompt)
                             self.insertedSkill = nil
                         }
+                        target = store.agents.cli.contains(newProvider) ? .cli : .desktop
                         selectedModel = ModelPreferenceStore.lastModel(forProvider: newProvider)
                         if target == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
                     }
@@ -1081,7 +1093,7 @@ private struct NewConversationSheet: View {
             }
             .task {
                 provider = defaultProvider
-                target = .desktop
+                target = store.agents.cli.contains(defaultProvider) ? .cli : .desktop
                 selectedModel = ModelPreferenceStore.lastModel(forProvider: defaultProvider)
                 if target == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
                 await store.refreshModelsAndWorkspaces()
@@ -2244,6 +2256,7 @@ struct ConversationDetailView: View {
             QuotaDetailSheet(
                 usage: store.quotaUsage,
                 isLoading: store.isLoadingQuota,
+                agents: store.agents,
                 initialTab: conversation.effectiveProvider == .codex ? .codex : (conversation.effectiveProvider == .deepseek ? .deepseek : .antigravity),
                 onRefresh: {
                     Task { await store.refreshQuota(force: true) }

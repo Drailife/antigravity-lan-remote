@@ -90,6 +90,18 @@ struct SettingsView: View {
                     }
                 }
 
+                if !store.savedProfiles.isEmpty {
+                    Section("Agent 管理") {
+                        ForEach(store.savedProfiles) { profile in
+                            NavigationLink {
+                                AgentSettingsView(store: store, profileID: profile.id)
+                            } label: {
+                                LabeledContent(profile.displayName, value: (profile.agentPreferences ?? AgentPreferences()).defaultProvider.agentName)
+                            }
+                        }
+                    }
+                }
+
                 Section("审批过滤与推送") {
                     NavigationLink {
                         RulesEditorView(store: store)
@@ -820,5 +832,75 @@ struct BarkSettingsView: View {
             statusMessage = store.lastError ?? "保存失败"
         }
         return ok
+    }
+}
+
+extension ApprovalStore {
+    var agents: AgentPreferences { activeProfile?.agentPreferences ?? AgentPreferences() }
+}
+
+extension AgentProvider {
+    var agentName: String {
+        switch self {
+        case .antigravity: "Antigravity"
+        case .codex: "Codex"
+        case .deepseek: "DeepSeek"
+        }
+    }
+}
+
+private struct AgentSettingsView: View {
+    @Bindable var store: ApprovalStore
+    let profileID: String
+
+    private func binding<T>(_ read: @escaping (AgentPreferences) -> T,
+                            _ write: @escaping (inout AgentPreferences, T) -> Void) -> Binding<T> {
+        Binding {
+            read(store.savedProfiles.first { $0.id == profileID }?.agentPreferences ?? AgentPreferences())
+        } set: { value in
+            guard var profile = store.savedProfiles.first(where: { $0.id == profileID }) else { return }
+            var preferences = profile.agentPreferences ?? AgentPreferences()
+            write(&preferences, value)
+            profile.agentPreferences = preferences
+            store.updateProfile(profile)
+        }
+    }
+
+    var body: some View {
+        Form {
+            if let profile = store.savedProfiles.first(where: { $0.id == profileID }) {
+                let agents = profile.agentPreferences ?? AgentPreferences()
+                Section {
+                    ForEach(AgentProvider.allCases, id: \.self) { agent in
+                        Toggle(agent.agentName, isOn: binding({ $0.enabled.contains(agent) }, {
+                            $0.setEnabled($1, for: agent)
+                        }))
+                        .disabled(agents.enabled == [agent])
+                    }
+                } header: {
+                    Text(profile.displayName)
+                } footer: {
+                    Text("至少保留一个 Agent。隐藏只影响本机显示，重新启用后可查看历史会话。")
+                }
+                Section("新建会话") {
+                    Picker("默认 Agent", selection: binding({ $0.defaultProvider }, { $0.preferred = $1 })) {
+                        ForEach(agents.enabled, id: \.self) { Text($0.agentName).tag($0) }
+                    }
+                    ForEach(agents.enabled, id: \.self) { agent in
+                        if agent == .deepseek {
+                            LabeledContent(agent.agentName, value: "Harness CLI")
+                        } else {
+                            Picker(agent.agentName, selection: binding({ $0.cli.contains(agent) }, { prefs, useCLI in
+                                if useCLI { prefs.cli.insert(agent) } else { prefs.cli.remove(agent) }
+                            })) {
+                                Text("桌面").tag(false)
+                                Text("CLI").tag(true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Agent 管理")
     }
 }
