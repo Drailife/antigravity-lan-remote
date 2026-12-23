@@ -432,6 +432,8 @@ function renderNewConvOptions(state) {
 
 }
 
+// 消息数组在合并时整体替换。其他状态刷新时保留选区与滚动位置。
+const renderedMessages = new WeakMap();
 function renderTranscriptDialog(state) {
   const conversation = state.conversations.find(({ id }) => id === state.activeTranscriptId);
   const provider = byId('transcript-provider');
@@ -455,9 +457,11 @@ function renderTranscriptDialog(state) {
   const list = byId('transcript-messages');
   if (!list) return;
   if (state.transcriptLoading || !state.transcriptItems.length) {
+    renderedMessages.delete(list);
     clearAndAppend(list, state.activeTranscriptId ? empty(state.transcriptLoading ? '正在加载会话…' : '暂无消息。') : null);
     return;
   }
+  if (renderedMessages.get(list) === state.transcriptItems) return;
   const follow = list.scrollHeight - list.scrollTop - list.clientHeight <= 24;
   const scrollTop = list.scrollTop;
   clearAndAppend(list, state.transcriptItems.map((item) => {
@@ -468,6 +472,7 @@ function renderTranscriptDialog(state) {
     const role = ['user', 'assistant'].includes(item.role) ? item.role : 'system';
     return el('p', { className: `transcript-bubble transcript-${role}`, dataset: { role } }, item.text);
   }));
+  renderedMessages.set(list, state.transcriptItems);
   list.scrollTop = follow ? list.scrollHeight : scrollTop;
 }
 

@@ -24,6 +24,8 @@ let stopped = false;
 let revision = 0;
 let transcriptRequest;
 let transcriptGeneration = 0;
+let newDialogGeneration = 0;
+const drafts = new Map();
 let revokeDeviceId;
 
 function withViewTransition(fn) {
@@ -266,6 +268,10 @@ function clearPairing() {
   disconnectWebSocket();
   stopAuxPolling();
   clearTranscript();
+  drafts.clear();
+  newDialogGeneration++;
+  $('new-conv-form').reset();
+  $('dialog-new-conv').close();
   if ($('dialog-transcript').open) $('dialog-transcript').close();
   storageRemove(tokenKey);
   storageRemove(deviceKey);
@@ -419,7 +425,14 @@ function conversationPath(id, action) {
 }
 
 function clearTranscript() {
-  if (state.activeTranscriptId) socketCommand('unsubscribe', { conversationId: state.activeTranscriptId });
+  const id = state.activeTranscriptId;
+  if (id) {
+    socketCommand('unsubscribe', { conversationId: id });
+    const input = $('transcript-reply-input');
+    if (input.value) drafts.set(id, input.value);
+    else drafts.delete(id);
+    input.value = '';
+  }
   transcriptGeneration++;
   transcriptRequest = null;
   Object.assign(state, { activeTranscriptId: null, transcriptItems: [], transcriptLoading: false });
@@ -465,7 +478,7 @@ function displayError(message, container) {
 
 async function openTranscript(id) {
   clearTranscript();
-  $('transcript-reply-input').value = '';
+  $('transcript-reply-input').value = drafts.get(id) ?? '';
   state.activeTranscriptId = id;
   displayError('', 'reply-error');
   state.replyModel = '';
@@ -612,6 +625,7 @@ async function loadModels(reply = false) {
 }
 
 async function openNewConversation() {
+  newDialogGeneration++;
   displayError('', 'new-conv-error');
   if (!$('new-conv-prompt').value.trim()) {
     state.newProvider = state.providerFilter === 'all' ? 'antigravity' : state.providerFilter;
@@ -628,6 +642,11 @@ async function openNewConversation() {
 }
 
 async function createConversation() {
+  const generation = newDialogGeneration;
+  const dialog = $('dialog-new-conv');
+  const snapshot = () => JSON.stringify([state.newProvider, state.target, state.newModel,
+    ...['prompt', 'title', 'cwd'].map(field => $('new-conv-' + field).value)]);
+  const original = snapshot();
   const prompt = $('new-conv-prompt').value.trim();
   if (!prompt) throw new Error('请输入任务内容。');
   const result = await request('/conversations', 'POST', {
@@ -638,24 +657,30 @@ async function createConversation() {
     title: $('new-conv-title').value.trim() || undefined,
     prompt,
   });
+  if (generation !== newDialogGeneration || !dialog.open || original !== snapshot()) {
+    showToast('任务已发起。');
+    return loadState();
+  }
   $('new-conv-form').reset();
-  $('dialog-new-conv').close();
+  dialog.close();
   state.searchQuery = '';
   selectView('sessions', state.newProvider);
   showToast('任务已发起。');
   await loadState();
-  if (result.conversationId && state.conversations.some(c=>c.id===result.conversationId) && !document.querySelector('dialog[open]'))
+  if (generation === newDialogGeneration && state.activeView === 'sessions' && result.conversationId && state.conversations.some(c=>c.id===result.conversationId) && !document.querySelector('dialog[open]'))
     await openTranscript(result.conversationId);
 }
 
 async function reply() {
   const input = $('transcript-reply-input');
-  const text = input.value.trim();
+  const submitted = input.value;
+  const text = submitted.trim();
   const id = state.activeTranscriptId;
   if (!text || !id) return;
   await request(conversationPath(id, 'messages'), 'POST', { text, model:state.replyModel || undefined });
+  if (drafts.get(id) === submitted) drafts.delete(id);
   if (id !== state.activeTranscriptId) return;
-  if (input.value.trim() === text) input.value = '';
+  if (input.value === submitted) input.value = '';
   await refreshTranscript();
 }
 
@@ -745,12 +770,16 @@ async function saveBark(test = false) {
 }
 
 async function run(control, action, errorContainer) {
+  const generation = transcriptGeneration;
+  const newGeneration = newDialogGeneration;
   if (control?.disabled) return;
   if (control) control.disabled = true;
   if (errorContainer) displayError('', errorContainer);
   try {
     await action();
   } catch (error) {
+    if (action === reply && generation !== transcriptGeneration) return;
+    if (action === createConversation && newGeneration !== newDialogGeneration) return;
     displayError(error.message, errorContainer);
   } finally {
     if (control) control.disabled = false;

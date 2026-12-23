@@ -396,3 +396,54 @@ test('模型按目录归并，强度与 Fast 只使用对应模式已声明的 I
   assert.equal(families('antigravity')[0].levels.get('high').normal,'gemini-neon-high');
   assert.equal(families('deepseek')[0].name,'deepseek-low');
 });
+
+test('delayed submissions preserve edits and keep reply drafts within their conversation', async () => {
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, { value: '', open: true });
+    return nodes.get(id);
+  };
+  let finish;
+  const context = {
+    document: { readyState: 'loading', addEventListener() {}, getElementById: get },
+    window: { addEventListener() {} }, WebSocket: { OPEN: 1 },
+    __agyRemote: { views: {}, api: {
+      createInitialState: () => ({}), apiPrefix: () => '',
+      apiFetch: () => new Promise(resolve => { finish = resolve; }),
+    } },
+  };
+  new Script(read('app.js').replace('function init() {', `
+    loadState = async () => {};
+    showToast = () => {};
+    loadModels = async () => {};
+    refreshTranscript = async () => {};
+    globalThis.controls = { state, clearTranscript, reply, createConversation, drafts };
+    function init() {`)).runInNewContext(context);
+  const { state, clearTranscript, reply, createConversation, drafts } = context.controls;
+  const input = get('transcript-reply-input');
+  state.activeTranscriptId = 'a';
+  input.value = 'first';
+  const sending = reply();
+  input.value = 'next';
+  clearTranscript();
+  assert.equal(drafts.get('a'), 'next');
+  state.activeTranscriptId = 'b';
+  input.value = 'other';
+  finish({});
+  await sending;
+  assert.equal(drafts.get('a'), 'next');
+  assert.equal(input.value, 'other');
+  const second = reply();
+  clearTranscript();
+  finish({});
+  await second;
+  assert.equal(drafts.has('b'), false);
+  const prompt = get('new-conv-prompt');
+  prompt.value = 'create';
+  const creating = createConversation();
+  prompt.value = 'keep this edit';
+  finish({});
+  await creating;
+  assert.equal(prompt.value, 'keep this edit');
+  assert.equal(get('dialog-new-conv').open, true);
+});
