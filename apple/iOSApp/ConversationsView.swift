@@ -3,6 +3,25 @@ import PhotosUI
 import UIKit
 import AntigravityRemoteShared
 
+@MainActor
+private func unavailableReason(for conversation: ConversationSummary, store: ApprovalStore) -> String? {
+        guard case .connected = store.connectionState else {
+            return "未连接电脑 · 暂不能发送，草稿会保留"
+        }
+        switch conversation.effectiveProvider {
+        case .codex:
+            if !store.codexAvailable { return "Codex 服务不可用 · 请在电脑上检查 CLI 安装" }
+            if conversation.codexDesktop == true && store.codexDesktopAvailable == false {
+                return "桌面连接不可用 · 可查看记录，请在电脑上检查 Codex 桌面服务"
+            }
+        case .deepseek:
+            if !store.deepseekAvailable { return "DeepSeek 服务不可用 · 请打开电脑端 Harness 并检查桥接配置" }
+        case .antigravity: break
+        }
+        return nil
+    }
+
+
 private enum ProviderFilter: String, CaseIterable, Identifiable {
     case all
     case antigravity
@@ -424,7 +443,8 @@ struct ConversationsView: View {
             ConversationRowView(
                 conversation: conv,
                 showFolder: showFolder,
-                draftPreview: draftStore.draftPreview(hostId: store.activeProfile?.id, conversationId: conv.id)
+                draftPreview: draftStore.draftPreview(hostId: store.activeProfile?.id, conversationId: conv.id),
+                unavailableReason: unavailableReason(for: conv, store: store)
             )
             .equatable()
         }
@@ -543,6 +563,25 @@ private struct ConversationsTopControls: View {
                 )
             }
 
+            VStack(alignment: .leading, spacing: 7) {
+                Text("发送服务状态").font(.caption.weight(.semibold))
+                if case .connected = store.connectionState {
+                    serviceStatus("Antigravity", detail: "已连接电脑 · 桌面服务待验证", unavailable: false)
+                    serviceStatus("Codex", detail: store.codexAvailable
+                        ? (store.codexDesktopAvailable == false ? "CLI 已识别 · 桌面不可用" : (store.codexDesktopAvailable == true ? "CLI / 桌面已识别" : "CLI 已识别 · 桌面待验证"))
+                        : "不可发送 · 未检测到 CLI", unavailable: !store.codexAvailable || store.codexDesktopAvailable == false)
+                    serviceStatus("DeepSeek", detail: store.deepseekAvailable ? "CLI 已识别" : "不可发送 · 请打开电脑端 Harness", unavailable: !store.deepseekAvailable)
+                    Text("已识别不代表登录或网络正常，发送失败时会显示原因。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Label("未连接电脑 · 暂不能发送，历史记录仍可查看", systemImage: "wifi.slash")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+
             Picker("AI 过滤", selection: $filter) {
                 ForEach(ProviderFilter.allCases) { option in
                     Text(option.label).tag(option)
@@ -550,6 +589,18 @@ private struct ConversationsTopControls: View {
             }
             .pickerStyle(.segmented)
         }
+    }
+    private func serviceStatus(_ name: String, detail: String, unavailable: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: unavailable ? "exclamationmark.triangle.fill" : "info.circle")
+                .foregroundStyle(unavailable ? Color.orange : Color.secondary)
+            Text(name).fontWeight(.medium)
+            Spacer(minLength: 4)
+            Text(detail).foregroundStyle(unavailable ? Color.orange : Color.secondary)
+                .multilineTextAlignment(.trailing)
+        }
+        .font(.caption)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -1200,11 +1251,13 @@ struct ConversationRowView: View, @MainActor Equatable {
     let conversation: ConversationSummary
     var showFolder: Bool = true
     var draftPreview: String? = nil
+    var unavailableReason: String? = nil
 
     static func == (lhs: ConversationRowView, rhs: ConversationRowView) -> Bool {
         lhs.conversation == rhs.conversation &&
         lhs.showFolder == rhs.showFolder &&
-        lhs.draftPreview == rhs.draftPreview
+        lhs.draftPreview == rhs.draftPreview &&
+        lhs.unavailableReason == rhs.unavailableReason
     }
 
     var body: some View {
@@ -1267,6 +1320,13 @@ struct ConversationRowView: View, @MainActor Equatable {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                }
+
+                if let unavailableReason {
+                    Label(unavailableReason, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if showFolder {
@@ -1536,20 +1596,7 @@ struct ConversationDetailView: View {
     }
 
     private var sendUnavailableReason: String? {
-        guard case .connected = store.connectionState else {
-            return "未连接电脑 · 暂不能发送，草稿会保留"
-        }
-        switch conversation.effectiveProvider {
-        case .codex:
-            if !store.codexAvailable { return "Codex 服务不可用 · 请在电脑上检查 CLI 安装" }
-            if conversation.codexDesktop == true && store.codexDesktopAvailable == false {
-                return "桌面连接不可用 · 可查看记录，请在电脑上检查 Codex 桌面服务"
-            }
-        case .deepseek:
-            if !store.deepseekAvailable { return "DeepSeek 服务不可用 · 请打开电脑端 Harness 并检查桥接配置" }
-        case .antigravity: break
-        }
-        return nil
+        unavailableReason(for: liveConversation, store: store)
     }
 
     private var sendStatusText: String {
