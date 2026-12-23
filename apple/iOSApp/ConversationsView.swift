@@ -2235,7 +2235,7 @@ struct ConversationDetailView: View {
             QuotaDetailSheet(
                 usage: store.quotaUsage,
                 isLoading: store.isLoadingQuota,
-                initialTab: conversation.effectiveProvider == .codex ? .codex : .antigravity,
+                initialTab: conversation.effectiveProvider == .codex ? .codex : (conversation.effectiveProvider == .deepseek ? .deepseek : .antigravity),
                 onRefresh: {
                     Task { await store.refreshQuota(force: true) }
                 }

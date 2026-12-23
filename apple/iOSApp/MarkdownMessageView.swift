@@ -915,12 +915,14 @@ func cleanMessageForCopy(_ source: String) -> String {
 enum QuotaProviderTab: String, CaseIterable, Identifiable {
     case antigravity
     case codex
+    case deepseek
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .antigravity: "Antigravity"
         case .codex: "Codex"
+        case .deepseek: "DeepSeek"
         }
     }
 }
@@ -1204,10 +1206,7 @@ struct InChatQuotaPanel: View {
     }
 
     private var filteredGroups: [QuotaGroup] {
-        (usage?.groups ?? []).filter { group in
-            let isCodex = group.name.lowercased().contains("codex")
-            return provider == .codex ? isCodex : !isCodex
-        }
+        usage?.groups(for: provider) ?? []
     }
 
     private func shortGroupTitle(_ name: String) -> String {
@@ -1231,7 +1230,7 @@ struct InChatQuotaPanel: View {
                 Image(systemName: provider == .codex ? "terminal.fill" : "sparkles")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(accentColor)
-                Text(provider == .codex ? "Codex 剩余额度" : "Antigravity 剩余额度")
+                Text(provider == .codex ? "Codex 剩余额度" : (provider == .deepseek ? "DeepSeek 额度" : "Antigravity 剩余额度"))
                     .font(.caption.bold())
                     .foregroundStyle(.primary)
 
@@ -1248,7 +1247,7 @@ struct InChatQuotaPanel: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(isLoading)
+                .disabled(isLoading || provider == .deepseek)
 
                 Button("详情", action: onOpenDetail)
                     .font(.caption2.weight(.semibold))
@@ -1269,7 +1268,7 @@ struct InChatQuotaPanel: View {
                         ProgressView()
                             .controlSize(.mini)
                     }
-                    Text(isLoading ? "正在获取最新额度…" : ((provider == .antigravity ? usage?.antigravityError : usage?.error) ?? "暂无当前引擎额度数据"))
+                    Text(provider == .deepseek ? "暂未接入 DeepSeek 额度查询，请在电脑端查看。" : isLoading ? "正在获取最新额度…" : ((provider == .antigravity ? usage?.antigravityError : usage?.error) ?? "暂无当前引擎额度数据"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1468,10 +1467,12 @@ struct QuotaDetailSheet: View {
     @State private var selectedTab: QuotaProviderTab = .antigravity
 
     private var visibleGroups: [QuotaGroup] {
-        (usage?.groups ?? []).filter { group in
-            let isCodex = group.name.lowercased().contains("codex")
-            return selectedTab == .codex ? isCodex : !isCodex
+        let provider: AgentProvider = switch selectedTab {
+        case .antigravity: .antigravity
+        case .codex: .codex
+        case .deepseek: .deepseek
         }
+        return usage?.groups(for: provider) ?? []
     }
 
     var body: some View {
@@ -1536,7 +1537,7 @@ struct QuotaDetailSheet: View {
                     ContentUnavailableView(
                         isLoading ? "正在刷新额度…" : "暂无 \(selectedTab.label) 额度数据",
                         systemImage: "gauge.with.dots.needle.33percent",
-                        description: Text((selectedTab == .antigravity ? usage?.antigravityError : usage?.error) ?? "点击右上角刷新按钮获取最新额度。")
+                        description: Text(selectedTab == .deepseek ? "暂未接入 DeepSeek 额度查询，请在电脑端查看。" : (selectedTab == .antigravity ? usage?.antigravityError : usage?.error) ?? "点击右上角刷新按钮获取最新额度。")
                     )
                 }
             }

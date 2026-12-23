@@ -134,3 +134,13 @@ func fixture<T: Codable & Equatable>(_ type: T.Type, _ json: String) throws -> T
         #expect(decoded.codexDesktopAvailable == available)
     }
 }
+
+@Test func quotaGroupsDoNotFallBackAcrossProviders() {
+    let usage = QuotaUsage(available: true, groups: [
+        QuotaGroup(name: "Gemini", buckets: []),
+        QuotaGroup(name: "Codex", buckets: [])
+    ])
+    #expect(usage.groups(for: .deepseek).isEmpty)
+    #expect(usage.groups(for: .codex).map(\.name) == ["Codex"])
+    #expect(usage.groups(for: .antigravity).map(\.name) == ["Gemini"])
+}

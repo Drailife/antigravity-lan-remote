@@ -805,6 +805,15 @@ public struct QuotaUsage: Codable, Sendable, Equatable {
 
     public var antigravityError: String? { agyError ?? error }
 
+    // DeepSeek 尚无额度来源，不能回退到其他引擎的数据。
+    public func groups(for provider: AgentProvider) -> [QuotaGroup] {
+        guard provider != .deepseek else { return [] }
+        return groups.filter {
+            let isCodex = $0.name.lowercased().contains("codex")
+            return provider == .codex ? isCodex : !isCodex
+        }
+    }
+
     public var error: String?
 
     public init(
