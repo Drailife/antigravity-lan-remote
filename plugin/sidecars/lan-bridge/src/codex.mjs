@@ -749,6 +749,10 @@ export class Codex {
   launch(args, cwd, prompt, { id, title, markDesktop = false }) {
     if (!this.bin || this.closed) throw unavailable();
     const env = { ...process.env, CODEX_HOME: this.dir };
+    if (!args.includes('--remote') && env.AGY_REMOTE_CODEX_PROXY && !env.HTTPS_PROXY && !env.HTTP_PROXY && !env.ALL_PROXY) {
+      env.HTTPS_PROXY = env.AGY_REMOTE_CODEX_PROXY;
+      env.NO_PROXY ??= 'localhost,127.0.0.1,::1';
+    }
     const child = spawn(this.bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
     this.children.add(child);
     const run = { child, cancelled: false };

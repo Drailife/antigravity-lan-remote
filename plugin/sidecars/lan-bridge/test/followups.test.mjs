@@ -85,3 +85,30 @@ test('桌面状态尚未同步时拒绝忙碌会话，确认空闲后允许手�
   await c.sendMessage(id,'调整');
   assert.equal(sent,1);
 });
+
+test('官方代理传输握手和引导，进程启动失败时拒绝发送', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'proxy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'test.sock');
+  await assert.rejects(steer(path, 'test', 'turn', 'hello', join(dir, 'missing')), {code:'STEER_FAILED'});
+  if (process.platform === 'win32') return;
+  const bin = join(dir, 'codex');
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(bin, `#!/usr/bin/env node
+    if (process.argv.slice(2,5).join(' ') !== 'app-server proxy --sock') process.exit(1);
+    const socket = require('node:net').connect(process.argv[5]);
+    process.stdin.pipe(socket).pipe(process.stdout);
+  `, {mode:0o700});
+  const server = createServer();
+  t.after(() => server.close());
+  server.on('upgrade', (req, socket) => {
+    upgrade(req, socket);
+    const peer = new Peer(socket, line => {
+      const msg = JSON.parse(line);
+      if (msg.id) peer.send(JSON.stringify({id:msg.id, result:{turnId:msg.params.expectedTurnId}}));
+    }, () => {});
+  });
+  server.listen(path);
+  await once(server, 'listening');
+  assert.equal((await steer(path, 'test', 'turn', 'hello', bin)).steered, true);
+});

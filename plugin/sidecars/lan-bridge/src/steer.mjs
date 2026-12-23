@@ -1,14 +1,27 @@
+import { spawn } from 'node:child_process';
+import { Duplex } from 'node:stream';
 import { request } from 'node:http';
 import { randomBytes, createHash } from 'node:crypto';
 import { Peer } from './ws-server.mjs';
 import { BridgeError } from './auth.mjs';
 
 // 只连接本机 Codex 控制套接字，不开放新的网络监听端口。
-export function steer(socketPath, threadId, expectedTurnId, text) {
+export function steer(socketPath, threadId, expectedTurnId, text, proxyBin) {
   return new Promise((resolve, reject) => {
     const key = randomBytes(16).toString('base64');
     const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-    const req = request({ socketPath, path: '/', agent: false, headers: {
+    // Windows 的 Node 无法直接打开 AF_UNIX，通过官方 CLI 透明传输 WebSocket 字节。
+    let child;
+    const transport = proxyBin ? {
+      createConnection() {
+        child = spawn(proxyBin, ['app-server', 'proxy', '--sock', socketPath],
+          { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+        const pipe = Duplex.from({ readable: child.stdout, writable: child.stdin });
+        child.on('error', err => pipe.destroy(err));
+        return pipe;
+      },
+    } : { socketPath, agent: false };
+    const req = request({ ...transport, path: '/', headers: {
       Host: 'localhost', Upgrade: 'websocket', Connection: 'Upgrade',
       'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': key,
     }});
@@ -20,11 +33,12 @@ export function steer(socketPath, threadId, expectedTurnId, text) {
       clearTimeout(timer);
       socket?.destroy();
       req.destroy();
+      child?.kill();
       if (error) reject(new BridgeError(409, 'STEER_FAILED', error));
       else resolve({ ok: true, steered: true });
     }
     const offline = () => finish('无法连接 Codex 桌面服务');
-    req.on('error', offline).on('response', offline);
+    req.on('error', offline).on('close', () => { if (!socket) offline(); }).on('response', offline);
     req.on('upgrade', (streamResponse, stream, head) => {
       socket = stream;
       if (streamResponse.headers['sec-websocket-accept'] !== accept) return offline();

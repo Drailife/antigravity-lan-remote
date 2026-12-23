@@ -269,4 +269,4 @@ Windows 启动脚本保留 `DSH_BIN` 显式配置；未设置时可从运行中�
 
 status 和本地 overview 增加可选布尔字段 `codexDesktopAvailable`，表示当前桥接能否发现已支持的 Codex 桌面控制套接字。缺省表示旧桥接未知。客户端将实时连接状态及 CLI/桌面探测结果作为提示，不据此禁用 HTTP 发送；有选中主机及客户端时允许尝试，失败保留草稿。运行中发送策略和服务端实际能力校验保持不变；能力可用不表示登录、模型或网络请求必然成功。
 
-Windows 的 Codex 控制端点通过目录枚举发现，避免 Node 对 AF_UNIX 端点 stat 返回 EACCES 导致误判；实际新建与续聊仍由原生 Codex CLI 验证连接。端点存在不代表模型网络可用，也不代表 Node 引导连接已通过实测。
+Windows 的 Codex 控制端点通过目录枚举发现，避免 Node 对 AF_UNIX 端点 stat 返回 EACCES 导致误判；实际新建与续聊仍由原生 Codex CLI 验证连接。Windows 引导使用官方 `codex app-server proxy --sock` 传输 WebSocket，仍校验当前轮次，不开放额外端口。端点存在不代表模型网络可用。Windows 启动脚本仅在没有显式代理时为独立 Codex CLI 识别已启用的本机单地址 HTTP 代理。桌面模式使用已运行的 Codex 守护进程自身的网络环境，若直连超时，确认无活动任务后可在设置了 HTTPS_PROXY 的 PowerShell 中执行 `codex app-server daemon restart`。
