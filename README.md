@@ -107,6 +107,19 @@ xcodebuild -project AntigravityLANRemote.xcodeproj \
 - VPS 代理仅转发允许的 API 和 WebSocket，注入 `X-Remote-Proxy-Secret` 并阻止配对、本地管理和 UI 路由。每台电脑使用独立密钥、代理入口和隧道端口。
 - 在手机对应电脑的网络设置中填写公网地址和端口，测试成功再保存。Windows 隧道参数示例见 [计划任务脚本](scripts/windows/install-tasks.ps1)。
 
+### Windows 隧道自动重连
+
+新装的 VPS 隧道在用户登录后启动。Windows 每分钟尝试启动一次，已有实例运行时跳过。SSH 正常退出也能恢复。断网后需等 SSH 心跳判定掉线，电脑休眠、关机或用户注销期间无法远程连接。
+
+已有隧道可在原 Windows 用户下运行以下命令，保留 VPS 地址、端口和密钥，单独升级隧道任务。无需重装桥接或重新配对。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\install-tasks.ps1 -EnableTunnelReconnect
+Get-ScheduledTaskInfo -TaskName AntigravityLANRemoteTunnel
+```
+
+检查下一次运行时间是否已安排。如需手动停用，请先禁用计划任务再停止它，单独停止会触发下一轮重连。
+
 ## 排查问题和升级
 
 | 现象 | 建议检查 |
