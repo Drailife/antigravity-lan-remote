@@ -1,6 +1,26 @@
 import SwiftUI
 import AntigravityRemoteShared
 
+private enum ConversationRemovalBlocker {
+    case pendingApproval
+    case activeTask
+
+    var message: String {
+        switch self {
+        case .pendingApproval: "请先处理该会话的待审批请求。"
+        case .activeTask: "请先停止该会话中正在运行的任务。"
+        }
+    }
+}
+
+private extension ConversationSummary {
+    var removalBlocker: ConversationRemovalBlocker? {
+        if runState == .waitingApproval || pendingApprovalCount > 0 { return .pendingApproval }
+        if runState == .running || runState == .cancelling { return .activeTask }
+        return nil
+    }
+}
+
 // MARK: - Strict Delete Confirmation Sheet
 
 struct DeleteConversationSheet: View {
@@ -14,9 +34,12 @@ struct DeleteConversationSheet: View {
     @State private var isArchiving = false
     @State private var errorMessage: String?
 
-    private var isBusy: Bool {
-        conversation.runState == .running || conversation.runState == .cancelling
+    private var removalBlocker: ConversationRemovalBlocker? {
+        let live = store.conversations.first { $0.id == conversation.id } ?? conversation
+        return live.removalBlocker
     }
+
+    private var isBusy: Bool { removalBlocker != nil }
 
     var body: some View {
         NavigationStack {
@@ -59,9 +82,9 @@ struct DeleteConversationSheet: View {
                     }
                 }
 
-                if isBusy {
+                if let removalBlocker {
                     Section {
-                        Label("该会话当前正在运行中，请先停止任务后再删除。", systemImage: "hand.raised.fill")
+                        Label("暂时无法删除或归档。\(removalBlocker.message)", systemImage: "hand.raised.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -81,11 +104,13 @@ struct DeleteConversationSheet: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                         Button {
+                            guard !isBusy else { return }
                             isArchiving = true
                             self.errorMessage = nil
                             Task {
+                                defer { isArchiving = false }
+                                guard !isBusy else { return }
                                 let ok = await store.archiveConversation(id: conversation.id)
-                                isArchiving = false
                                 if ok {
                                     onDeleted()
                                     dismiss()
@@ -98,7 +123,7 @@ struct DeleteConversationSheet: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.orange)
                         }
-                        .disabled(isDeleting || isArchiving)
+                        .disabled(isBusy || isDeleting || isArchiving)
                     }
                 }
             }
@@ -111,11 +136,13 @@ struct DeleteConversationSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isDeleting ? "删除中…" : "确认删除", role: .destructive) {
+                        guard !isBusy else { return }
                         isDeleting = true
                         errorMessage = nil
                         Task {
+                            defer { isDeleting = false }
+                            guard !isBusy else { return }
                             let ok = await store.deleteConversation(id: conversation.id)
-                            isDeleting = false
                             if ok {
                                 onDeleted()
                                 dismiss()
@@ -144,15 +171,23 @@ struct DeleteFolderConversationsSheet: View {
     @State private var confirmed = false
     @State private var isDeleting = false
     @State private var progressCount = 0
-    @State private var deletedIds: [String] = []
+    @State private var targetCount = 0
+    @State private var completedDeletedIds: Set<String> = []
     @State private var failures: [String] = []
 
+    private var remainingConversations: [ConversationSummary] {
+        let liveById = Dictionary(store.conversations.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return group.conversations
+            .filter { !completedDeletedIds.contains($0.id) }
+            .map { liveById[$0.id] ?? $0 }
+    }
+
     private var deletableConversations: [ConversationSummary] {
-        group.conversations.filter { $0.runState != .running && $0.runState != .cancelling }
+        remainingConversations.filter { $0.removalBlocker == nil }
     }
 
     private var busyConversations: [ConversationSummary] {
-        group.conversations.filter { $0.runState == .running || $0.runState == .cancelling }
+        remainingConversations.filter { $0.removalBlocker != nil }
     }
 
     var body: some View {
@@ -164,7 +199,7 @@ struct DeleteFolderConversationsSheet: View {
                             .font(.title2)
                             .foregroundStyle(.red)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("永久删除文件夹内所有会话")
+                            Text("永久删除文件夹内的会话")
                                 .font(.headline)
                             Text("将同步删除电脑本地的会话记录与历史上下文，无法恢复。不会删除电脑上的项目代码文件夹。")
                                 .font(.caption)
@@ -182,21 +217,29 @@ struct DeleteFolderConversationsSheet: View {
                     LabeledContent("会话总数") {
                         Text("\(group.conversations.count) 个")
                     }
-                    if !busyConversations.isEmpty {
-                        LabeledContent("运行中（跳过）") {
-                            Text("\(busyConversations.count) 个")
+                    let busy = busyConversations
+                    let pending = busy.filter { $0.removalBlocker == .pendingApproval }.count
+                    let running = busy.count - pending
+                    if pending > 0 {
+                        LabeledContent("待审批（跳过）") {
+                            Text("\(pending) 个")
                                 .foregroundStyle(.orange)
                         }
                     }
+                    if running > 0 {
+                        LabeledContent("运行中（跳过）") {
+                            Text("\(running) 个")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    if pending > 0 || running > 0 {
+                        Text("请先处理待审批请求，或停止正在运行的任务，再删除对应的会话。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
-                if deletableConversations.isEmpty {
-                    Section {
-                        Label("该文件夹下的会话都在运行中，请先停止任务后再删除。", systemImage: "hand.raised.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                } else {
+                if !deletableConversations.isEmpty && !isDeleting {
                     Section {
                         Toggle(isOn: $confirmed) {
                             Text("我已确认永久删除这 \(deletableConversations.count) 个会话，此操作不可撤销")
@@ -210,7 +253,7 @@ struct DeleteFolderConversationsSheet: View {
                     Section {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("正在删除 \(progressCount) / \(deletableConversations.count)…")
+                            Text("正在删除 \(progressCount) / \(targetCount)…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -232,32 +275,40 @@ struct DeleteFolderConversationsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(failures.isEmpty ? "取消" : "完成") {
-                        if !deletedIds.isEmpty { onDeleted(deletedIds) }
                         dismiss()
                     }
                     .disabled(isDeleting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isDeleting ? "删除中…" : "确认删除", role: .destructive) {
+                        let targets = deletableConversations
+                        guard !targets.isEmpty else { return }
                         isDeleting = true
                         progressCount = 0
-                        deletedIds = []
+                        targetCount = targets.count
                         failures = []
-                        let targets = deletableConversations
                         Task {
+                            var deletedThisAttempt: [String] = []
                             for conv in targets {
+                                defer { progressCount += 1 }
+                                guard !completedDeletedIds.contains(conv.id) else { continue }
+                                let live = store.conversations.first { $0.id == conv.id } ?? conv
+                                if let blocker = live.removalBlocker {
+                                    failures.append("\(conv.title)：\(blocker.message)")
+                                    continue
+                                }
                                 let ok = await store.deleteConversation(id: conv.id)
-                                progressCount += 1
                                 if ok {
-                                    deletedIds.append(conv.id)
+                                    completedDeletedIds.insert(conv.id)
+                                    deletedThisAttempt.append(conv.id)
                                 } else {
                                     let reason = store.lastError ?? "删除失败"
                                     failures.append("\(conv.title)：\(reason)")
                                 }
                             }
                             isDeleting = false
-                            if !deletedIds.isEmpty {
-                                onDeleted(deletedIds)
+                            if !deletedThisAttempt.isEmpty {
+                                onDeleted(deletedThisAttempt)
                             }
                             if failures.isEmpty {
                                 dismiss()

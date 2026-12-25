@@ -66,7 +66,7 @@ struct ConversationDetailView: View {
                 Button("继续") {
                     sendDraft(mode: nil, continueOnly: true)
                 }
-                .disabled(!store.canAttemptSend || openingThread)
+                .disabled(!store.canAttemptSend || openingThread || hasPendingPhotos)
             }
             .font(.subheadline)
             .buttonStyle(.bordered)
@@ -79,6 +79,7 @@ struct ConversationDetailView: View {
 
     @State private var selectedModel = ""
     @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var photoLoader = DraftPhotoLoader()
     @State private var showPhotoPicker = false
     @State private var screenshotsOnly = false
     @State private var showCameraPicker = false
@@ -283,6 +284,16 @@ struct ConversationDetailView: View {
         currentDraft.images
     }
 
+    private var hasPendingPhotos: Bool {
+        photoLoader.loadingPhotoCount > 0 || !photoPickerItems.isEmpty
+    }
+
+    private func resetPhotoLoading() {
+        photoLoader.cancel()
+        photoLoader = DraftPhotoLoader()
+        photoPickerItems = []
+    }
+
     private var isSending: Bool {
         currentDraft.isSending
     }
@@ -373,7 +384,7 @@ struct ConversationDetailView: View {
         let snapshotConv = conversation.id
         let text = continueOnly ? "请从上次停止的地方继续。" : currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let imagesToSend = continueOnly ? [] : pendingImages
-        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending, store.canAttemptSend else { return }
+        guard !text.isEmpty || !imagesToSend.isEmpty, !isSending, !hasPendingPhotos, store.canAttemptSend else { return }
         guard let modelToUse = activeModelSelection?.variant.option.id else {
             actionError = modelOptions.isEmpty ? "未获取到模型，请点击刷新模型" : "请先选择可用模型"
             return
@@ -381,7 +392,11 @@ struct ConversationDetailView: View {
         ModelPreferenceStore.setModel(modelToUse, forConversation: snapshotConv)
         draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
         actionError = nil
-        let expectedTurn = mode == .takeover ? takeoverTurn : nil
+        let expectedTurn: String? = switch mode {
+        case .steer: liveConversation.desktopTurn
+        case .takeover: takeoverTurn
+        default: nil
+        }
         Task {
             var uploaded: [TranscriptImage] = []
             for img in imagesToSend {
@@ -443,7 +458,7 @@ struct ConversationDetailView: View {
                             takeoverTurn = turn
                             confirmTakeover = true
                         }
-                        .disabled(!currentDraft.hasContent || isSending || !store.canAttemptSend)
+                        .disabled(!currentDraft.hasContent || isSending || hasPendingPhotos || !store.canAttemptSend)
                         .confirmationDialog("中断桌面当前任务，立即在原会话发送草稿？", isPresented: $confirmTakeover, titleVisibility: .visible) {
                             Button("停止并接管", role: .destructive) {
                                 guard takeoverTurn == liveConversation.desktopTurn else {
@@ -798,6 +813,15 @@ struct ConversationDetailView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, currentDraft.text.isEmpty && pendingImages.isEmpty ? 2 : 8)
 
+                if hasPendingPhotos {
+                    ProgressView("正在载入图片…")
+                        .controlSize(.small)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                }
+
                 if !pendingImages.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
@@ -842,7 +866,7 @@ struct ConversationDetailView: View {
                     CompactPopoverButton(
                         arrowEdge: .bottom,
                         width: 156,
-                        disabled: isSending || pendingImages.count >= 4
+                        disabled: isSending || hasPendingPhotos || pendingImages.count >= 4
                     ) { _, dismissThen in
                         if UIImagePickerController.isSourceTypeAvailable(.camera) {
                             CompactMenuRow("拍照上传", systemImage: "camera") {
@@ -876,19 +900,13 @@ struct ConversationDetailView: View {
                     )
                     .onChange(of: photoPickerItems) { _, newItems in
                         guard !newItems.isEmpty else { return }
-                        let picked = newItems
                         let targetHost = hostId
                         let targetConv = conversation.id
                         photoPickerItems = []
-                        Task {
-                            var loaded: [PendingDraftImage] = []
-                            for item in picked {
-                                if let data = try? await item.loadTransferable(type: Data.self),
-                                   let compressed = PendingDraftImage.compress(data) {
-                                    loaded.append(compressed)
-                                }
-                            }
-                            if loaded.count < picked.count && targetHost == hostId && targetConv == conversation.id {
+                        guard !isSending else { return }
+                        photoLoader.load(newItems) { loaded, hadFailures in
+                            guard targetHost == hostId, !isSending else { return }
+                            if hadFailures {
                                 actionError = "部分图片加载失败，请重新选择"
                             }
                             draftStore.appendImages(loaded, hostId: targetHost, conversationId: targetConv, maxCount: 4)
@@ -930,6 +948,7 @@ struct ConversationDetailView: View {
                     let cooperativeStop = liveConversation.effectiveProvider == .antigravity
                         && liveConversation.agyStopMode == "request"
                     let canSend = !openingThread
+                        && !hasPendingPhotos
                         && store.canAttemptSend
                         && currentDraft.hasContent
                         && (liveConversation.runState == .idle || delivery != nil)
@@ -1206,11 +1225,18 @@ struct ConversationDetailView: View {
             if store.availableModels.antigravity.isEmpty {
                 await store.refreshModelsAndWorkspaces()
             }
-            await store.loadTranscript(conversationId: conversation.id)
-            scrollToBottomTrigger += 1
+            guard !Task.isCancelled else { return }
             await store.subscribeTranscript(conversationId: conversation.id)
+            guard !Task.isCancelled else { return }
+            await store.loadTranscript(conversationId: conversation.id)
+            guard !Task.isCancelled else { return }
+            scrollToBottomTrigger += 1
+        }
+        .onChange(of: draftStore.key(hostId: hostId, conversationId: conversation.id)) { _, _ in
+            resetPhotoLoading()
         }
         .onDisappear {
+            resetPhotoLoading()
             Task {
                 await store.unsubscribeTranscript(conversationId: conversation.id)
             }

@@ -1,7 +1,43 @@
 import SwiftUI
+import Observation
 import PhotosUI
 import UIKit
 import AntigravityRemoteShared
+
+@MainActor
+@Observable
+final class DraftPhotoLoader {
+    private(set) var loadingPhotoCount: Int = 0
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    func load(
+        _ items: [PhotosPickerItem],
+        onLoaded: @escaping @MainActor ([PendingDraftImage], Bool) -> Void
+    ) {
+        guard !items.isEmpty, task == nil else { return }
+        loadingPhotoCount += items.count
+        task = Task {
+            defer {
+                loadingPhotoCount -= items.count
+                task = nil
+            }
+            var loaded: [PendingDraftImage] = []
+            for item in items {
+                guard !Task.isCancelled else { return }
+                let data = try? await item.loadTransferable(type: Data.self)
+                guard !Task.isCancelled else { return }
+                if let data, let image = PendingDraftImage.compress(data) {
+                    loaded.append(image)
+                }
+            }
+            onLoaded(loaded, loaded.count < items.count)
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+    }
+}
 
 // MARK: - New Conversation Sheet (Folder + Model + Mode)
 
@@ -24,6 +60,7 @@ struct NewConversationSheet: View {
     @State private var insertedSkill: SkillOption?
     @State private var pendingImages: [PendingDraftImage] = []
     @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var photoLoader = DraftPhotoLoader()
     @State private var showPhotoPicker = false
     @State private var screenshotsOnly = false
     @State private var showCameraPicker = false
@@ -36,6 +73,10 @@ struct NewConversationSheet: View {
     @State private var loadingProjects = false
     @State private var projectRefresh = 0
     @State private var showProjects = false
+
+    private var hasPendingPhotos: Bool {
+        photoLoader.loadingPhotoCount > 0 || !photoPickerItems.isEmpty
+    }
 
     private var usesDesktopProjects: Bool { provider == .codex && target == .desktop }
     private var projectMatches: [CodexProject] { CodexProject.matching(projects ?? [], cwd: cwd) }
@@ -325,7 +366,14 @@ struct NewConversationSheet: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    .disabled(isCreating || pendingImages.count >= 4)
+                    .disabled(isCreating || hasPendingPhotos || pendingImages.count >= 4)
+
+                    if hasPendingPhotos {
+                        ProgressView("正在载入图片…")
+                            .controlSize(.small)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     if !pendingImages.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -402,10 +450,12 @@ struct NewConversationSheet: View {
                 loadingProjects = false
             }
             .onChange(of: store.activeProfile?.id) { _, _ in
+                resetPhotoLoading()
                 cwd = ""
                 projects = nil
                 projectChoice = nil
             }
+            .onDisappear { resetPhotoLoading() }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -417,7 +467,8 @@ struct NewConversationSheet: View {
                         submit()
                     }
                     .fontWeight(.semibold)
-                    .disabled(isCreating || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImages.isEmpty))
+                    .disabled(isCreating || hasPendingPhotos
+                        || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImages.isEmpty))
                 }
             }
             .task {
@@ -461,17 +512,12 @@ struct NewConversationSheet: View {
             )
             .onChange(of: photoPickerItems) { _, newItems in
                 guard !newItems.isEmpty else { return }
-                let picked = newItems
+                let host = store.activeProfile?.id
                 photoPickerItems = []
-                Task {
-                    var loaded: [PendingDraftImage] = []
-                    for item in picked {
-                        if let data = try? await item.loadTransferable(type: Data.self),
-                           let compressed = PendingDraftImage.compress(data) {
-                            loaded.append(compressed)
-                        }
-                    }
-                    if loaded.count < picked.count {
+                guard !isCreating else { return }
+                photoLoader.load(newItems) { loaded, hadFailures in
+                    guard host == store.activeProfile?.id, !isCreating else { return }
+                    if hadFailures {
                         createError = "部分图片加载失败，请重新选择"
                     }
                     for img in loaded where pendingImages.count < 4 {
@@ -505,6 +551,12 @@ struct NewConversationSheet: View {
         }
     }
 
+    private func resetPhotoLoading() {
+        photoLoader.cancel()
+        photoLoader = DraftPhotoLoader()
+        photoPickerItems = []
+    }
+
     private var modeHint: String {
         switch (provider, target) {
         case (.antigravity, .desktop):
@@ -523,6 +575,7 @@ struct NewConversationSheet: View {
     }
 
     private func submit() {
+        guard !isCreating, !hasPendingPhotos else { return }
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let imagesToSend = pendingImages
         guard !trimmedPrompt.isEmpty || !imagesToSend.isEmpty else { return }
