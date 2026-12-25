@@ -77,15 +77,14 @@ struct ThemedTopTelemetryBar: View {
     }
 
     private var hasUnavailableService: Bool {
-        guard case .connected = store.connectionState else { return true }
+        guard store.isEffectivelyConnected else { return true }
         return (store.agents.enabled.contains(.codex) && (!store.codexAvailable || store.codexDesktopAvailable == false))
             || (store.agents.enabled.contains(.claude) && !store.claudeAvailable)
             || (store.agents.enabled.contains(.deepseek) && !store.deepseekAvailable)
     }
 
     private var isConnected: Bool {
-        if case .connected = store.connectionState { return true }
-        return false
+        store.isEffectivelyConnected
     }
 
     private var statusBadgeText: String {

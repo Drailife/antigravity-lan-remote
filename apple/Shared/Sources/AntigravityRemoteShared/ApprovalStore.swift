@@ -33,6 +33,19 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
 @Observable @MainActor public final class ApprovalStore {
     public private(set) var connectionState: ConnectionState = .disconnected
+    public private(set) var isTransientlyReconnecting: Bool = false
+    private var lastConnectedEndpoint: String?
+    private var reconnectGraceTask: Task<Void, Never>?
+
+    public var isEffectivelyConnected: Bool {
+        if case .connected = connectionState { return true }
+        return isTransientlyReconnecting
+    }
+
+    public var effectiveConnectedEndpoint: String? {
+        if case let .connected(endpoint) = connectionState { return endpoint }
+        return isTransientlyReconnecting ? lastConnectedEndpoint : nil
+    }
     public private(set) var mode: RemoteMode = .desk
     public private(set) var hostName = ""
     public var codexAvailable: Bool = false
@@ -189,7 +202,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             for await notification in events {
                 guard let self, self.client === bridge, !Task.isCancelled else { break }
                 switch notification {
-                case let .connectionState(state): self.connectionState = state
+                case let .connectionState(state):
+                    self.updateConnectionState(state)
                 case let .event(event):
                     self.apply(event: event)
                     if case .snapshot = event {
@@ -222,6 +236,10 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         if let old = client { Task { await old.disconnect() } }
         client = nil
         activeProfile = nil
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = nil
+        isTransientlyReconnecting = false
+        lastConnectedEndpoint = nil
         connectionState = .disconnected
         mode = .desk
         hostName = ""
@@ -658,15 +676,82 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     // WebSocket 重连和缓存能力检测不能决定 HTTP 请求是否可发送。
     public var canAttemptSend: Bool { client != nil && activeProfile != nil }
 
-    public var connectionChannelLabel: String {
-        switch connectionState {
+    private func updateConnectionState(_ next: ConnectionState) {
+        let previous = connectionState
+        connectionState = next
+        switch next {
         case let .connected(endpoint):
+            reconnectGraceTask?.cancel()
+            reconnectGraceTask = nil
+            isTransientlyReconnecting = false
+            lastConnectedEndpoint = endpoint
+        case let .reconnecting(attempt):
+            let wasHealthy: Bool = {
+                if case .connected = previous { return true }
+                return isTransientlyReconnecting
+            }()
+            if attempt == 1 && wasHealthy && lastConnectedEndpoint != nil {
+                beginReconnectGrace()
+            } else {
+                reconnectGraceTask?.cancel()
+                reconnectGraceTask = nil
+                isTransientlyReconnecting = false
+            }
+        case .connecting:
+            if lastConnectedEndpoint == nil {
+                isTransientlyReconnecting = false
+            }
+        case .disconnected:
+            reconnectGraceTask?.cancel()
+            reconnectGraceTask = nil
+            isTransientlyReconnecting = false
+        }
+    }
+
+    private func beginReconnectGrace() {
+        isTransientlyReconnecting = true
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard let self, !Task.isCancelled else { return }
+            if case .connected = self.connectionState {
+                self.isTransientlyReconnecting = false
+            } else {
+                self.isTransientlyReconnecting = false
+            }
+        }
+    }
+
+    public func handleAppDidBecomeActive() {
+        guard let bridge = client, activeProfile != nil else { return }
+        switch connectionState {
+        case .connected:
+            Task { [weak self] in
+                guard let self, self.client === bridge else { return }
+                await self.refreshAll()
+            }
+        case .reconnecting, .disconnected:
+            if lastConnectedEndpoint != nil {
+                beginReconnectGrace()
+            }
+            startEvents(bridge)
+        case .connecting:
+            break
+        }
+    }
+
+    public var connectionChannelLabel: String {
+        if let endpoint = effectiveConnectedEndpoint {
             if let remoteHost = activeProfile?.remoteEndpoint?.host, !remoteHost.isEmpty, endpoint.contains(remoteHost) {
                 return "VPS"
             }
             if let tsHost = activeProfile?.tailscaleHost, !tsHost.isEmpty, endpoint.contains(tsHost) {
                 return "私网"
             }
+            return "LAN"
+        }
+        switch connectionState {
+        case .connected:
             return "LAN"
         case .connecting:
             return "连接中"

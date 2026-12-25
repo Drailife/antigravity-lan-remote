@@ -4,10 +4,14 @@ import UIKit
 import AntigravityRemoteShared
 
 @MainActor
-private func unavailableReason(for conversation: ConversationSummary, store: ApprovalStore) -> String? {
+private func unavailableReason(
+    for conversation: ConversationSummary,
+    store: ApprovalStore,
+    includeConnectionWarning: Bool = true
+) -> String? {
         guard store.canAttemptSend else { return "请先选择并配对电脑" }
-        guard case .connected = store.connectionState else {
-            return "实时连接未就绪 · 仍可尝试发送，失败保留草稿"
+        if !store.isEffectivelyConnected {
+            return includeConnectionWarning ? "实时连接未就绪 · 仍可尝试发送，失败保留草稿" : nil
         }
         switch conversation.effectiveProvider {
         case .codex:
@@ -711,7 +715,7 @@ struct ConversationsView: View {
                 theme: uiTheme,
                 isDark: palette.isDark,
                 draftPreview: draftStore.draftPreview(hostId: store.activeProfile?.id, conversationId: conv.id),
-                unavailableReason: unavailableReason(for: conv, store: store)
+                unavailableReason: unavailableReason(for: conv, store: store, includeConnectionWarning: false)
             )
             .equatable()
             .contentShape(Rectangle())
@@ -774,10 +778,11 @@ private struct GlobalConnectionStrip: View {
     let onTap: () -> Void
 
     private var dotColor: Color {
+        if store.isEffectivelyConnected { return .green }
         switch store.connectionState {
-        case .connected: .green
-        case .connecting, .reconnecting: .orange
-        case .disconnected: .red
+        case .connected: return .green
+        case .connecting, .reconnecting: return .orange
+        case .disconnected: return .red
         }
     }
 

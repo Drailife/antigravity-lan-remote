@@ -197,14 +197,21 @@ struct ApprovalsView: View {
     }
 
     private var connectionColor: Color {
+        if store.isEffectivelyConnected { return .green }
         switch store.connectionState {
-        case .connected: .green
-        case .connecting, .reconnecting: .orange
-        case .disconnected: .red
+        case .connected: return .green
+        case .connecting, .reconnecting: return .orange
+        case .disconnected: return .red
         }
     }
 
     private var connectionDescription: String {
+        if store.isEffectivelyConnected {
+            let endpoint = store.effectiveConnectedEndpoint ?? store.activeProfile?.lanHost ?? ""
+            return endpoint.isEmpty
+                ? "\(store.connectionChannelLabel) 已连接"
+                : "\(store.connectionChannelLabel) 已连接 · \(endpoint)"
+        }
         switch store.connectionState {
         case let .connected(endpoint):
             return "\(store.connectionChannelLabel) 已连接 · \(endpoint)"
@@ -259,6 +266,7 @@ struct ApprovalCardView: View {
                     Text(title)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
 
                 Text(approval.redactedPreview)
@@ -293,28 +301,54 @@ struct ApprovalCardView: View {
                     Button {
                         onApprove(false)
                     } label: {
-                        Label("Approve", systemImage: "checkmark")
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("批准")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.green, in: Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Approve 批准")
 
                     Button(role: .destructive) {
                         onDenyTap()
                     } label: {
-                        Label("Deny", systemImage: "xmark")
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("拒绝")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.red, in: Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Deny 拒绝")
 
                     Button {
                         onDefer()
                     } label: {
                         Text("电脑")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(palette.accentSoft, in: Capsule())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+                .opacity(isBusy || remaining <= 0 ? 0.45 : 1)
                 .disabled(isBusy || remaining <= 0)
 
                 Button("放行并记住此规则") {

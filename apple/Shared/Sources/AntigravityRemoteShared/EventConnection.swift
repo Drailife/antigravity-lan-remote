@@ -104,7 +104,10 @@ extension LanBridgeClient {
                 }
                 attempt += 1
                 output.yield(.connectionState(.reconnecting(attempt: attempt)))
-                do { try await Task.sleep(for: .seconds(Self.reconnectDelay(base: baseDelay, attempt: attempt))) }
+                // Reconnect immediately on the first drop after a healthy open session
+                // (e.g. returning from iOS background), keeping exponential backoff for retries.
+                let delay = (opened && attempt == 1) ? 0.05 : Self.reconnectDelay(base: baseDelay, attempt: attempt)
+                do { try await Task.sleep(for: .seconds(delay)) }
                 catch { return }
             }
         }

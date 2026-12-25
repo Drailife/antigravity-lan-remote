@@ -75,6 +75,7 @@ struct RootTabView: View {
     @AppStorage(ThemeStorageKeys.userBubbleStyle) private var userBubbleRaw = ChatBubbleStyle.classic.rawValue
     @AppStorage(ThemeStorageKeys.assistantBubbleStyle) private var assistantBubbleRaw = ChatBubbleStyle.classic.rawValue
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     private var uiTheme: AppUITheme {
         AppUITheme(rawValue: uiThemeRaw) ?? .modularCards
@@ -126,5 +127,10 @@ struct RootTabView: View {
         .environment(\.userBubbleStyle, userBubbleStyle)
         .environment(\.assistantBubbleStyle, assistantBubbleStyle)
         .preferredColorScheme(appearanceMode.colorScheme)
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                store.handleAppDidBecomeActive()
+            }
+        }
     }
 }
