@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   rmSync,
@@ -13,7 +15,7 @@ import {
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Conversations } from '../src/conversations.mjs';
+import { Conversations, agyEnvironment } from '../src/conversations.mjs';
 
 function setup(t, opts = {}, id = 'conv') {
   const brainDir = mkdtempSync(join(tmpdir(), 'agy-brain-'));
@@ -376,6 +378,31 @@ test('agentapi is called with separate literal arguments; reports stderr and pro
     code: 'AGENTAPI_UNAVAILABLE',
   });
 });
+
+test('createConversation supports image attachments with or without text prompt', async (t) => {
+  const calls = [];
+  const { conversations: c } = setup(t, {
+    exec: async (file, args) => {
+      calls.push([file, args]);
+      return { stdout: '{"conversationId":"img-conv-1"}', stderr: '' };
+    },
+  });
+  const resWithText = await c.createConversation('请看看这张截图', '带图新建', {
+    images: ['/tmp/shot1.jpg', 'relative/ignored.png', '/tmp/ignored.txt'],
+  });
+  assert.equal(resWithText.conversationId, 'img-conv-1');
+  assert.match(calls[0][1][1], /请看看这张截图/);
+  assert.match(calls[0][1][1], /!\[用户上传图片\]\(\/tmp\/shot1\.jpg\)/);
+  assert.doesNotMatch(calls[0][1][1], /ignored/);
+
+  const resImageOnly = await c.createConversation('', undefined, {
+    images: ['/tmp/shot1.jpg', '/tmp/shot2.png'],
+  });
+  assert.equal(resImageOnly.conversationId, 'img-conv-1');
+  assert.match(calls[1][1][1], /2 张图片/);
+  assert.match(calls[1][1][1], /\/tmp\/shot2\.png/);
+  assert.equal(c.list(10).find((item) => item.id === 'img-conv-1')?.title, '[图片×2]');
+});
 test('ConversationService list and detail merge metadata with pending approval counts', async (t) => {
   const calls = [];
   const { conversations: c } = setup(t, {
@@ -586,4 +613,161 @@ test('桌面状态同步纠正漏失的结束事件，慢请求不叠加且失�
   c.refresh = async () => { calls++; };
   await c.syncDesktopState();
   assert.equal(calls, 2);
+});
+
+test('agy inherits only an enabled loopback HTTPS proxy on macOS', () => {
+  const proxy = () => '  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7892\n';
+  const env = { NO_PROXY: 'internal' };
+  const result = agyEnvironment(env, 'darwin', proxy);
+  assert.equal(result.HTTPS_PROXY, 'http://127.0.0.1:7892');
+  assert.equal(result.NO_PROXY, 'internal,localhost,127.0.0.1,::1');
+  assert.equal(agyEnvironment(result, 'darwin', proxy), result);
+  assert.equal(agyEnvironment(env, 'win32', proxy), env);
+  assert.equal(agyEnvironment(env, 'darwin', () => proxy().replace('127.0.0.1', 'remote')), env);
+  assert.equal(agyEnvironment(env, 'darwin', () => proxy().replace('Enable : 1', 'Enable : 0')), env);
+  assert.equal(env.HTTPS_PROXY, undefined);
+});
+
+test('missing agy catalog never fabricates model IDs and retains last success', async t => {
+  const { conversations: c } = setup(t, { agyBin: false });
+  assert.deepEqual((await c.fetchModels()).antigravity, []);
+  const previous = [{ id: 'real-model', label: 'Real model' }];
+  c.modelsCache.value.antigravity = previous;
+  assert.deepEqual((await c.fetchModels(true)).antigravity, previous);
+});
+
+test('agy create and resume pass the explicit model without forcing auto permissions', async t => {
+  const id = 'test-12345678';
+  const { conversations: c } = setup(t, { agyBin: process.execPath }, id);
+  c.sessionSource.set(id, 'cli');
+  c.launchAgy = args => args;
+  const options = { model: 'gemini-4-neon-high', target: 'cli' };
+  for (const args of [await c.createConversation('hello', undefined, options), await c.sendMessage(id, 'again', options)]) {
+    assert.deepEqual(args.slice(-2), ['--model', options.model]);
+    assert.ok(!args.includes('--mode'));
+  }
+});
+
+test('parent manifests hide subagents during scan and after late discovery without deleting logs', t => {
+  const { conversations: c, path, events } = setup(t, {}, 'child');
+  writeFileSync(path, jsonl({ role: 'user', content: 'child prompt' }));
+  c.scanBrain();
+  assert.equal(c.list()[0].agySource, 'desktop');
+  const dir = join(c.brainDir, 'parent', '.system_generated', 'subagents');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'child.json'), '{}');
+  c.scanBrain();
+  assert.ok(events.some(e => e.type === 'conversation.deleted' && e.payload.conversationId === 'child'));
+  c.update('child', { title: 'late hook' });
+  assert.deepEqual(c.list(), []);
+  assert.match(readFileSync(path, 'utf8'), /child prompt/);
+  const cli = new Conversations({ brainDir: join(c.brainDir, 'absent'), emit: () => {} });
+  t.after(() => cli.close());
+  cli.cliBrainDir = c.brainDir;
+  cli.scanBrain();
+  assert.deepEqual(cli.list(), []);
+  cli.sessionSource.set('parent', 'cli');
+  cli.update('parent', { title: 'hi' });
+  assert.equal(cli.list()[0].agySource, 'cli');
+});
+
+test('infers projectPath from [工作目录: ...] prefix when desktop has no active workspace', (t) => {
+  const { path, conversations: c } = setup(t, { lsAddress: '', csrfToken: '' }, 'workdir-conv-1');
+  writeFileSync(
+    path,
+    jsonl({
+      type: 'USER_INPUT',
+      content: '[工作目录: /Users/demo/Documents/Gemini/远程控制]\n\nhi',
+    })
+  );
+  c.scan();
+  const row = c.list().find((item) => item.id === 'workdir-conv-1');
+  assert.equal(row?.projectPath, '/Users/demo/Documents/Gemini/远程控制');
+});
+
+test('renameConversation syncs Antigravity desktop title via relay and validates input', async (t) => {
+  const { conversations: c, events } = setup(t, { lsAddress: '', csrfToken: '' }, 'rename-conv-1');
+  c.sessionSource.set('rename-conv-1', 'desktop');
+  c.update('rename-conv-1', { title: '旧标题' });
+  let relayPayload = null;
+  c.callDesktopRelay = async (route, payload) => {
+    relayPayload = { route, payload };
+    return { reachable: true, ok: true, data: { ok: true } };
+  };
+  await assert.rejects(c.renameConversation('rename-conv-1', '   '), { status: 400 });
+  const res = await c.renameConversation('rename-conv-1', '  新会话标题  ');
+  assert.equal(res.ok, true);
+  assert.equal(res.title, '新会话标题');
+  assert.equal(res.syncedToDesktop, true);
+  assert.deepEqual(relayPayload, {
+    route: '/rename-conversation',
+    payload: { conversationId: 'rename-conv-1', title: '新会话标题' },
+  });
+  assert.equal(c.summaries.get('rename-conv-1').title, '新会话标题');
+  assert.ok(events.some((e) => e.type === 'conversation.updated' && e.payload.title === '新会话标题'));
+});
+
+test('deleteConversation cleans CLI brain dir and tolerates missing CLI db entry', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cli-delete-'));
+  const cliBrainDir = join(root, 'cli-brain');
+  const fakeAgy = join(root, 'fake-agy.mjs');
+  const modeFile = join(root, 'mode.txt');
+  writeFileSync(
+    fakeAgy,
+    `#!${process.execPath}\n` +
+      `import { readFileSync } from 'node:fs';\n` +
+      `const mode = readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();\n` +
+      `const id = process.argv[process.argv.length - 1];\n` +
+      `if (mode === 'not_found') { console.error('Error: conversation "' + id + '" not found'); process.exit(1); }\n` +
+      `if (mode === 'fail') { console.error('Error: database is locked'); process.exit(1); }\n` +
+      `process.exit(0);\n`
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const seedCliConv = (id) => {
+    const logsDir = join(cliBrainDir, id, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, 'transcript.jsonl'), jsonl({ role: 'user', content: 'hi' }));
+  };
+
+  const idOk = '11111111-1111-1111-1111-111111111111';
+  const idMissing = '22222222-2222-2222-2222-222222222222';
+  const idFail = '33333333-3333-3333-3333-333333333333';
+  seedCliConv(idOk);
+  seedCliConv(idMissing);
+  seedCliConv(idFail);
+
+  const events = [];
+  const c = new Conversations({
+    brainDir: join(root, 'desktop-brain'),
+    agyBin: fakeAgy,
+    emit: (type, payload) => events.push({ type, payload }),
+  });
+  c.cliBrainDir = cliBrainDir;
+  t.after(() => {
+    c.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  c.scanBrain();
+  assert.equal(c.list().length, 3);
+
+  writeFileSync(modeFile, 'ok');
+  const r1 = await c.deleteConversation(idOk);
+  assert.equal(r1.deleted, true);
+  assert.equal(existsSync(join(cliBrainDir, idOk)), false);
+
+  writeFileSync(modeFile, 'not_found');
+  const r2 = await c.deleteConversation(idMissing);
+  assert.equal(r2.deleted, true);
+  assert.equal(existsSync(join(cliBrainDir, idMissing)), false);
+
+  writeFileSync(modeFile, 'fail');
+  await assert.rejects(c.deleteConversation(idFail), { status: 502, code: 'AGENTAPI_ERROR' });
+  assert.equal(existsSync(join(cliBrainDir, idFail)), true);
+
+  c.scanBrain();
+  assert.deepEqual(c.list().map((item) => item.id), [idFail]);
+  assert.ok(events.some((e) => e.type === 'conversation.deleted' && e.payload.conversationId === idOk));
+  assert.ok(events.some((e) => e.type === 'conversation.deleted' && e.payload.conversationId === idMissing));
 });

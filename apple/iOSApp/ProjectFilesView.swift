@@ -443,9 +443,13 @@ private struct ProjectTextFileViewer: View {
         .searchable(text: $searchQuery, prompt: "在文件内搜索关键词…")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Toggle("自动换行", isOn: $wrapLines)
-                    Toggle("显示行号", isOn: $showLineNumbers)
+                CompactPopoverButton(arrowEdge: .top, width: 146) { _, _ in
+                    CompactMenuRow("自动换行", systemImage: "text.word.spacing", isSelected: wrapLines) {
+                        wrapLines.toggle()
+                    }
+                    CompactMenuRow("显示行号", systemImage: "list.number", isSelected: showLineNumbers) {
+                        showLineNumbers.toggle()
+                    }
                 } label: {
                     Image(systemName: "textformat.size")
                 }

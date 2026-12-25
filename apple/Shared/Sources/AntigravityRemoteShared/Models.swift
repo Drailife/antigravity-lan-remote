@@ -614,6 +614,7 @@ public struct RemoteEndpoint: Codable, Sendable, Equatable, Hashable {
 
 public enum ConnectionPreference: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case auto
+    case lanOnly
     case remoteFirst
     case remoteOnly
 }

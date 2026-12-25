@@ -49,6 +49,8 @@ public actor LanBridgeClient {
                                   tlsFingerprint: value.tlsFingerprint, isRemote: true)
         }
         switch profile.effectiveConnectionPreference {
+        case .lanOnly:
+            return local
         case .remoteOnly:
             return remote.map { [$0] } ?? local
         case .remoteFirst:
@@ -290,16 +292,18 @@ public actor LanBridgeClient {
     public func createConversation(prompt: String, title: String? = nil, provider: AgentProvider? = nil,
                                    cwd: String? = nil, sandbox: String? = nil,
                                    model: String? = nil, target: String? = nil,
-                                   codexProject: String? = nil) async throws -> String? {
+                                   codexProject: String? = nil,
+                                   images: [String]? = nil) async throws -> String? {
         struct Created: Decodable { let conversationId: String? }
-        var body = ["prompt": prompt]
-        body["title"] = title
-        body["provider"] = provider?.rawValue
-        body["cwd"] = cwd
-        body["codexProject"] = codexProject
-        body["sandbox"] = sandbox
-        if let model, !model.isEmpty { body["model"] = model }
-        if let target, !target.isEmpty { body["target"] = target }
+        var body: [String: JSONValue] = ["prompt": .string(prompt)]
+        if let title { body["title"] = .string(title) }
+        if let provider { body["provider"] = .string(provider.rawValue) }
+        if let cwd { body["cwd"] = .string(cwd) }
+        if let codexProject { body["codexProject"] = .string(codexProject) }
+        if let sandbox { body["sandbox"] = .string(sandbox) }
+        if let model, !model.isEmpty { body["model"] = .string(model) }
+        if let target, !target.isEmpty { body["target"] = .string(target) }
+        if let images, !images.isEmpty { body["images"] = .array(images.map(JSONValue.string)) }
         let response = try await data("POST", ["conversations"], body: BridgeCoding.encoder().encode(body))
         return try BridgeCoding.decoder().decode(Created.self, from: response).conversationId
     }
@@ -363,6 +367,11 @@ public actor LanBridgeClient {
 
     public func archiveConversation(id: String) async throws {
         _ = try await data("POST", ["conversations", id, "archive"], body: Data("{}".utf8))
+    }
+
+    public func renameConversation(id: String, title: String) async throws {
+        let body = try BridgeCoding.encoder().encode(["title": title])
+        _ = try await data("POST", ["conversations", id, "rename"], body: body)
     }
 
     public func answerQuestion(id: String, selectedOption: String?, freeText: String? = nil) async throws {

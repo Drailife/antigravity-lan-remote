@@ -679,6 +679,8 @@ export class Bridge {
       }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'archive')
         return this.conversations.archiveConversation(id);
+      if (!admin && parts[0] === 'POST conversations' && parts[2] === 'rename')
+        return this.conversations.renameConversation(id, body?.title);
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'desktop-session') {
         if (!this.conversations.codex) throw invalid('Codex 桌面服务不可用');
         return this.conversations.codex.openDesktopSession(id, body.action, body.turnId);

@@ -764,9 +764,10 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func createConversation(prompt: String, title: String? = nil, provider: AgentProvider? = nil,
                                    cwd: String? = nil, sandbox: String? = nil,
-                                   model: String? = nil, target: String? = nil) async -> Bool {
+                                   model: String? = nil, target: String? = nil,
+                                   images: [TranscriptImage] = []) async -> Bool {
         let result = await createConversationAndReturnId(
-            prompt: prompt, title: title, provider: provider, cwd: cwd, sandbox: sandbox, model: model, target: target
+            prompt: prompt, title: title, provider: provider, cwd: cwd, sandbox: sandbox, model: model, target: target, images: images
         )
         return result.ok
     }
@@ -781,7 +782,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public func createConversationAndReturnId(
         prompt: String, title: String? = nil, provider: AgentProvider? = nil,
         cwd: String? = nil, sandbox: String? = nil,
-        model: String? = nil, target: String? = nil, codexProject: String? = nil
+        model: String? = nil, target: String? = nil, codexProject: String? = nil,
+        images: [TranscriptImage] = []
     ) async -> (ok: Bool, conversationId: String?) {
         guard let bridge = client else { return (false, nil) }
         var createdId: String?
@@ -794,7 +796,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 sandbox: sandbox,
                 model: model,
                 target: target,
-                codexProject: codexProject
+                codexProject: codexProject,
+                images: images.isEmpty ? nil : images.map(\.path)
             )
         }) { id in
             createdId = id
@@ -902,6 +905,16 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         guard let bridge = client else { return false }
         return await perform(bridge, { try await bridge.archiveConversation(id: id) }) { _ in
             apply(event: .conversationDeleted(id))
+        }
+    }
+
+    public func renameConversation(id: String, title: String) async -> Bool {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, let bridge = client else { return false }
+        return await perform(bridge, { try await bridge.renameConversation(id: id, title: cleanTitle) }) { _ in
+            if let idx = conversations.firstIndex(where: { $0.id == id }) {
+                conversations[idx].title = cleanTitle
+            }
         }
     }
 

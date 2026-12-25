@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import {
   accessSync,
+  appendFileSync,
   closeSync,
   constants,
   lstatSync,
@@ -686,6 +687,40 @@ export class ClaudeCode {
     this.transcripts.delete(id);
     this.emit('conversation.deleted', { conversationId: id, archived: true });
     return { ok: true, conversationId: id, archived: true };
+  }
+
+  renameConversation(id, title) {
+    const rawId = id.slice('claude:'.length);
+    if (!SESSION_ID_RE.test(rawId)) throw invalid('Invalid Claude session ID');
+    const cleanTitle = typeof title === 'string' ? redact(title.replace(/\s+/g, ' ').trim()).slice(0, 120) : '';
+    if (!cleanTitle) throw invalid('会话标题不能为空');
+    if (!this.summaries.has(id)) {
+      throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    }
+    let syncedToDesktop = false;
+    const file = this.sessionFiles.get(id);
+    if (file) {
+      try {
+        const realRoot = realpathSync(this.projectsDir);
+        const realFile = realpathSync(file);
+        const rel = relative(realRoot, realFile);
+        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+          appendFileSync(
+            realFile,
+            JSON.stringify({ type: 'custom-title', customTitle: cleanTitle, sessionId: rawId }) + '\n',
+            'utf8'
+          );
+          syncedToDesktop = true;
+        }
+      } catch (err) {
+        throw new BridgeError(502, 'CLAUDE_RENAME_FAILED', redact(err.message || 'Rename failed').slice(0, 200));
+      }
+    }
+    for (const tail of this.tails.values()) {
+      if (tail.id === id) tail.title = cleanTitle;
+    }
+    this.update(id, { title: cleanTitle });
+    return { ok: true, conversationId: id, title: cleanTitle, syncedToDesktop };
   }
 
   deleteConversation(id) {

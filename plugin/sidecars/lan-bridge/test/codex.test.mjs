@@ -181,6 +181,9 @@ test('filters private and empty rollouts before publishing any events, re-evalua
   writeFileSync(index, jsonl({ id: 'guardian', thread_name: 'Guardian review' }));
   writeFileSync(file('guardian'), jsonl(meta('guardian'), user));
   writeFileSync(file('subagent'), jsonl(meta('subagent', { source: 'subagent' }), user));
+  writeFileSync(file('spawned'), jsonl(meta('spawned', {
+    source: { subagent: { thread_spawn: { parent_thread_id: raw } } }, forked_from_id: raw,
+  }), user, reply));
   writeFileSync(file('internal'), jsonl(meta('internal', { session_id: raw }), reply));
   writeFileSync(file('toolonly'), jsonl(meta('toolonly'), item('FileChange'), start));
   writeFileSync(file('empty'), '');

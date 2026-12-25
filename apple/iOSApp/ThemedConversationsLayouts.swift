@@ -444,6 +444,7 @@ struct ModularFolderCardView<RowContent: View>: View {
     let onToggle: () -> Void
     let onNewInFolder: ((String) -> Void)?
     var onOpenGit: ((String) -> Void)? = nil
+    var onDeleteFolder: ((ConversationGroup) -> Void)? = nil
     @ViewBuilder let rowBuilder: (ConversationSummary) -> RowContent
 
     private var accent: Color { palette.folderAccent(for: group.id) }
@@ -451,16 +452,25 @@ struct ModularFolderCardView<RowContent: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             // Card Header
-            HStack(spacing: 11) {
+            HStack(spacing: 0) {
                 Button(action: onToggle) {
                     HStack(spacing: 11) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(accent.opacity(palette.isDark ? 0.20 : 0.14))
-                                .frame(width: 34, height: 34)
-                            Image(systemName: palette.folderSymbol(for: group.id))
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(accent)
+                        ZStack(alignment: .bottomTrailing) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(accent.opacity(palette.isDark ? 0.20 : 0.14))
+                                    .frame(width: 34, height: 34)
+                                Image(systemName: palette.folderSymbol(for: group.id))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(accent)
+                            }
+                            if isCollapsed && group.hasRunning {
+                                Circle()
+                                    .fill(Color.blue)
+                                    .frame(width: 8, height: 8)
+                                    .overlay(Circle().stroke(palette.card, lineWidth: 1.5))
+                                    .offset(x: 2, y: 2)
+                            }
                         }
 
                         VStack(alignment: .leading, spacing: 2.5) {
@@ -510,49 +520,75 @@ struct ModularFolderCardView<RowContent: View>: View {
                         }
 
                         Spacer(minLength: 4)
+
+                        if isCollapsed {
+                            if group.hasRunning {
+                                HStack(spacing: 3.5) {
+                                    Circle()
+                                        .fill(Color.blue)
+                                        .frame(width: 5.5, height: 5.5)
+                                    Text("运行中")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(.blue)
+                                }
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(palette.isDark ? 0.20 : 0.12), in: Capsule())
+                            }
+                            if group.pendingApprovalCount > 0 {
+                                Text("\(group.pendingApprovalCount) 待审")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                            }
+                            Text("\(group.conversations.count)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055), in: Capsule())
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 22, height: 28)
+                        }
                     }
+                    .padding(.leading, 14)
+                    .padding(.trailing, isCollapsed ? 14 : 6)
+                    .padding(.vertical, isCollapsed ? 12 : 11)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
-                if isCollapsed {
-                    if group.pendingApprovalCount > 0 {
-                        Text("\(group.pendingApprovalCount) 待审")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
+                if !isCollapsed {
+                    if let path = group.primaryProjectPath, let onNewInFolder {
+                        Button {
+                            onNewInFolder(path)
+                        } label: {
+                            Image(systemName: "plus.circle")
+                                .font(.system(size: 17))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("在 \(group.name) 中新建会话")
                     }
-                    Text("\(group.conversations.count)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055), in: Capsule())
-                } else if let path = group.primaryProjectPath, let onNewInFolder {
-                    Button {
-                        onNewInFolder(path)
-                    } label: {
-                        Image(systemName: "plus.circle")
-                            .font(.system(size: 17))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
+
+                    Button(action: onToggle) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 28, height: 36)
+                            .padding(.trailing, 10)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("在 \(group.name) 中新建会话")
                 }
-
-                Button(action: onToggle) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 22, height: 28)
-                }
-                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, isCollapsed ? 12 : 11)
             .background(isCollapsed ? palette.card : palette.elevated)
             .contextMenu {
                 if let path = group.primaryProjectPath {
@@ -571,6 +607,14 @@ struct ModularFolderCardView<RowContent: View>: View {
                         }
                     }
                 }
+                if let onDeleteFolder, !group.conversations.isEmpty {
+                    Divider()
+                    Button(role: .destructive) {
+                        onDeleteFolder(group)
+                    } label: {
+                        Label("删除文件夹内所有会话…", systemImage: "trash")
+                    }
+                }
             }
 
             // Expanded Rows
@@ -580,8 +624,6 @@ struct ModularFolderCardView<RowContent: View>: View {
                 VStack(spacing: 0) {
                     ForEach(Array(group.conversations.enumerated()), id: \.element.id) { idx, conv in
                         rowBuilder(conv)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
                         if idx < group.conversations.count - 1 {
                             Divider()
                                 .overlay(palette.hairline)
@@ -611,6 +653,7 @@ struct WorkspaceBentoFolderGrid: View {
     let onNewInFolder: (String) -> Void
     let onOpenFiles: (String) -> Void
     var onOpenGit: ((String) -> Void)? = nil
+    var onDeleteFolder: ((ConversationGroup) -> Void)? = nil
 
     private var visibleGroups: [ConversationGroup] {
         showAllFolders ? groups : Array(groups.prefix(4))
@@ -694,10 +737,17 @@ struct WorkspaceBentoFolderGrid: View {
                         .foregroundStyle(accent)
                     Spacer()
                     if group.hasRunning {
-                        Circle()
-                            .fill(palette.accent)
-                            .frame(width: 7, height: 7)
-                            .shadow(color: palette.accent.opacity(0.6), radius: 3)
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(Color.blue)
+                                .frame(width: 5, height: 5)
+                            Text("运行中")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.blue)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(palette.isDark ? 0.20 : 0.12), in: Capsule())
                     }
                 }
                 .padding(.bottom, 8)
@@ -767,6 +817,14 @@ struct WorkspaceBentoFolderGrid: View {
             } label: {
                 Label(isSelected ? "取消筛选" : "仅查看此项目会话", systemImage: "line.3.horizontal.decrease.circle")
             }
+            if let onDeleteFolder, !group.conversations.isEmpty {
+                Divider()
+                Button(role: .destructive) {
+                    onDeleteFolder(group)
+                } label: {
+                    Label("删除文件夹内所有会话…", systemImage: "trash")
+                }
+            }
         }
     }
 }
@@ -780,6 +838,7 @@ struct IDETreeFolderGroupView<RowContent: View>: View {
     let onToggle: () -> Void
     let onNewInFolder: ((String) -> Void)?
     var onOpenGit: ((String) -> Void)? = nil
+    var onDeleteFolder: ((ConversationGroup) -> Void)? = nil
     @ViewBuilder let rowBuilder: (ConversationSummary) -> RowContent
 
     private var accent: Color { palette.folderAccent(for: group.id) }
@@ -787,13 +846,13 @@ struct IDETreeFolderGroupView<RowContent: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Precision IDE Folder Bar
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(accent)
-                    .frame(width: 3, height: 20)
-
+            HStack(spacing: 0) {
                 Button(action: onToggle) {
                     HStack(spacing: 7) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(accent)
+                            .frame(width: 3, height: 20)
+
                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(.secondary)
@@ -834,7 +893,17 @@ struct IDETreeFolderGroupView<RowContent: View>: View {
                         }
 
                         Spacer(minLength: 4)
+
+                        if (isCollapsed || group.primaryProjectPath == nil || onNewInFolder == nil),
+                           let latest = group.latestUpdatedAt {
+                            Text(shortMonoTimeLabel(latest))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
+                    .padding(.leading, 7)
+                    .padding(.trailing, (!isCollapsed && group.primaryProjectPath != nil && onNewInFolder != nil) ? 4 : 11)
+                    .padding(.vertical, 10)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -846,19 +915,14 @@ struct IDETreeFolderGroupView<RowContent: View>: View {
                         Image(systemName: "plus")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
+                            .frame(width: 34, height: 36)
+                            .padding(.trailing, 4)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("在 \(group.name) 中新建会话")
-                } else if let latest = group.latestUpdatedAt {
-                    Text(shortMonoTimeLabel(latest))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.tertiary)
                 }
             }
-            .padding(.leading, 7)
-            .padding(.trailing, 11)
-            .padding(.vertical, 10)
             .background(palette.elevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -881,6 +945,14 @@ struct IDETreeFolderGroupView<RowContent: View>: View {
                         }
                     }
                 }
+                if let onDeleteFolder, !group.conversations.isEmpty {
+                    Divider()
+                    Button(role: .destructive) {
+                        onDeleteFolder(group)
+                    } label: {
+                        Label("删除文件夹内所有会话…", systemImage: "trash")
+                    }
+                }
             }
 
             // Indented Tree Children with Vertical Guide Line
@@ -898,14 +970,6 @@ struct IDETreeFolderGroupView<RowContent: View>: View {
                         ForEach(group.conversations) { conv in
                             let hasPending = conv.pendingApprovalCount > 0
                             rowBuilder(conv)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(
-                                    hasPending
-                                        ? (palette.isDark ? Color.orange.opacity(0.08) : Color.orange.opacity(0.06))
-                                        : palette.card,
-                                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                                         .stroke(

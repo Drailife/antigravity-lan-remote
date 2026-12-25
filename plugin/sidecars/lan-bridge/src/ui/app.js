@@ -147,8 +147,15 @@ function renderSnapshot() {
   }));
 }
 
+const validProviderFilters = new Set(['all', 'antigravity', 'codex', 'claude', 'deepseek']);
+
 function saveView() {
-  storageSet(state.viewKey, JSON.stringify({ grouped:state.grouped, collapsed:[...state.collapsed] }));
+  if (!state.viewKey) return;
+  storageSet(state.viewKey, JSON.stringify({
+    grouped: state.grouped,
+    collapsed: [...state.collapsed],
+    providerFilter: state.providerFilter,
+  }));
 }
 
 function updateHost(data) {
@@ -159,6 +166,7 @@ function updateHost(data) {
     try { saved = JSON.parse(storageGet(key)); } catch {}
     state.grouped = saved?.grouped !== false;
     state.collapsed = new Set(Array.isArray(saved?.collapsed) ? saved.collapsed : []);
+    state.providerFilter = validProviderFilters.has(saved?.providerFilter) ? saved.providerFilter : 'all';
   }
   for (const key of ['hostName', 'port', 'webUiPort', 'remoteProxyPort', 'tlsEnabled', 'tlsFingerprint',
     'codexAvailable', 'claudeAvailable', 'deepseekAvailable', 'lanAddresses', 'tailscaleAddresses']) {
@@ -498,9 +506,11 @@ async function openTranscript(id) {
 
 function selectView(view, provider = state.providerFilter) {
   if (view === 'sessions') void loadUsage();
+  const providerChanged = provider !== state.providerFilter;
   withViewTransition(() => {
     state.activeView = view;
     state.providerFilter = provider;
+    if (providerChanged) saveView();
     renderNavigation(state);
     renderSessions(state);
   });
@@ -859,6 +869,7 @@ function bindUi() {
     else if (button.matches('#engines-list button.engine-row[data-jump-provider]')) selectView('sessions', data.jumpProvider);
     else if (button.matches('#provider-filters button.filter-pill[data-provider]')) {
       state.providerFilter = data.provider;
+      saveView();
       renderSessions(state);
       const replacement = [...$('provider-filters').querySelectorAll('button.filter-pill[data-provider]')]
         .find((pill) => pill.dataset.provider === data.provider);

@@ -1,5 +1,5 @@
-import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, watch } from 'node:fs';
-import { basename, delimiter, join } from 'node:path';
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, watch } from 'node:fs';
+import { basename, delimiter, join, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -334,25 +334,44 @@ function loadProjectRoots(projectsDir) {
   return roots;
 }
 
-function inferProjectFromHead(headText, projectRoots) {
-  if (!headText) return null;
+function inferProjectFromHead(headText, projectRoots, firstUser = '') {
+  if (!headText && !firstUser) return null;
   const matchRoot = (candidate) => {
     const clean = candidate.replace(/[\\/]+$/, '');
     return projectRoots.find(
       (p) => clean === p.root || clean.startsWith(p.root + '/') || clean.startsWith(p.root + '\\')
     );
   };
+  const resolveCandidate = (candidate) => {
+    const ws = candidate.trim();
+    if (!isLocalAbsPath(ws)) return null;
+    const proj = matchRoot(ws);
+    return proj
+      ? { projectPath: ws, desktopProjectId: proj.id, desktopProjectName: proj.name }
+      : { projectPath: ws };
+  };
+
+  // Prefer explicit [工作目录: ...] prefix from remote-created conversations
+  if (firstUser) {
+    const firstMatch = firstUser.match(/\[工作目录:\s*((?:\/|[A-Za-z]:[\\/])[^\]\r\n]+)\]/);
+    if (firstMatch?.[1]) {
+      const resolved = resolveCandidate(firstMatch[1]);
+      if (resolved) return resolved;
+    }
+  }
 
   // Prefer explicit workspace snapshot path when present
   const wsMatch = headText.match(/\[agy-fast startup snapshot\] Workspace:\s*([^\r\n\\"]+)/);
   if (wsMatch?.[1]) {
-    const ws = wsMatch[1].trim();
-    if (isLocalAbsPath(ws)) {
-      const proj = matchRoot(ws);
-      return proj
-        ? { projectPath: ws, desktopProjectId: proj.id, desktopProjectName: proj.name }
-        : { projectPath: ws };
-    }
+    const resolved = resolveCandidate(wsMatch[1]);
+    if (resolved) return resolved;
+  }
+
+  // Fallback: [工作目录: ...] directly in raw head sample
+  const workDirMatch = headText.match(/\[工作目录:\s*((?:\/|[A-Za-z]:[\\/])[^\]\r\n"]+)\]/);
+  if (workDirMatch?.[1]) {
+    const resolved = resolveCandidate(workDirMatch[1].replace(/\\\\/g, '\\'));
+    if (resolved) return resolved;
   }
 
   // Fallback: longest-prefix match against configured project roots (excluding bare $HOME)
@@ -738,9 +757,9 @@ export class Conversations {
         if ((!prev || prev.title === id) && cached.title) metaPatch.title = cached.title;
       }
       const hasProject = Boolean(prev?.projectPath || metaPatch.projectPath || prev?.desktopProjectId !== undefined || metaPatch.desktopProjectId !== undefined);
-      if (!hasProject && !tail.inferredProject && tail.headSample) {
+      if (!hasProject && !tail.inferredProject && (tail.headSample || tail.firstUser)) {
         tail.inferredProject = true;
-        const inferred = inferProjectFromHead(tail.headSample, projectRoots);
+        const inferred = inferProjectFromHead(tail.headSample, projectRoots, tail.firstUser);
         if (inferred) Object.assign(metaPatch, inferred);
       }
       if (added.length || resetPreview || !prev || Object.keys(metaPatch).length) {
@@ -1511,7 +1530,24 @@ export class Conversations {
       try {
         await agentExec(this.agyBin, ['conversations', 'clean', '--yes', id], { env: agyEnvironment(), timeout: 20_000 });
       } catch (err) {
-        throw new BridgeError(502, 'AGENTAPI_ERROR', redact(err.stderr || err.message || 'Delete failed').slice(0, 300));
+        const detail = String(err.stderr || err.stdout || err.message || '');
+        const missingInCliDb = /\bconversation\b[^\n]*\bnot found\b/i.test(detail);
+        if (!missingInCliDb) {
+          throw new BridgeError(502, 'AGENTAPI_ERROR', redact(detail || 'Delete failed').slice(0, 300));
+        }
+      }
+      if (this.cliBrainDir) {
+        try {
+          const root = realpathSync(this.cliBrainDir);
+          const target = join(root, id);
+          if (target.startsWith(`${root}${sep}`)) {
+            rmSync(target, { recursive: true, force: true });
+          }
+        } catch (err) {
+          if (err?.code !== 'ENOENT') {
+            throw new BridgeError(502, 'AGENTAPI_ERROR', redact(err?.message || 'Failed to remove CLI brain directory').slice(0, 300));
+          }
+        }
       }
     } else {
       const relay = await this.callDesktopRelay('/delete-conversation', { conversationId: id });
@@ -1578,8 +1614,66 @@ export class Conversations {
     this.emit('conversation.deleted', { conversationId: id, archived: true });
     return { ok: true, conversationId: id, archived: true, archivedOnDesktop };
   }
+  async renameConversation(id, title) {
+    if (typeof id !== 'string' || !id.trim()) throw invalid('Invalid conversation ID');
+    const cleanTitle = typeof title === 'string' ? redact(title.replace(/\s+/g, ' ').trim()).slice(0, 120) : '';
+    if (!cleanTitle) throw invalid('会话标题不能为空');
+    if (id.startsWith('codex:')) {
+      if (!this.codex) throw unavailable();
+      return this.codex.renameConversation(id, cleanTitle);
+    }
+    if (id.startsWith('dsh:')) {
+      if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      return this.deepseek.renameConversation(id, cleanTitle);
+    }
+    if (id.startsWith('claude:')) {
+      if (!this.claude) throw claudeUnavailable();
+      return this.claude.renameConversation(id, cleanTitle);
+    }
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
+    const summary = this.summaries.get(id);
+    if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    const source = this.sessionSource.get(id);
+    let syncedToDesktop = false;
+    if (source !== 'cli') {
+      const relay = await this.callDesktopRelay('/rename-conversation', { conversationId: id, title: cleanTitle });
+      if (!relay.reachable) {
+        throw new BridgeError(
+          503,
+          'AGENTAPI_UNAVAILABLE',
+          '桌面端 Sidecar 中继（LAN Remote Agent Relay）未运行，无法同步重命名桌面端会话。'
+        );
+      }
+      if (!relay.ok) {
+        throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error || 'Rename failed');
+      }
+      syncedToDesktop = true;
+    }
+    this.rememberMetadata(id, { title: cleanTitle });
+    this.update(id, { title: cleanTitle });
+    return { ok: true, conversationId: id, title: cleanTitle, syncedToDesktop };
+  }
   async createConversation(prompt, title, options = {}) {
-    if (typeof prompt !== 'string' || !prompt.trim()) throw invalid('Expected a prompt');
+    const rawPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+    const rawImages = Array.isArray(options?.images) ? options.images : [];
+    const validImages = rawImages
+      .filter((p) => isLocalAbsPath(p) && imageExtRe.test(p))
+      .slice(0, 6);
+    if (!rawPrompt && !validImages.length) throw invalid('Expected a prompt');
+    if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
+    const finalPrompt = validImages.length
+      ? [
+          rawPrompt,
+          `[用户从手机上传了 ${validImages.length} 张图片，请使用 read_file 查看以下本地图片路径]\n${validImages.map((p) => `![用户上传图片](${p})`).join('\n')}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : rawPrompt;
+    const fallbackTitle = !rawPrompt && validImages.length
+      ? (validImages.length > 1 ? `[图片×${validImages.length}]` : '[图片]')
+      : undefined;
+    const effectiveTitle = (typeof title === 'string' && title.trim()) ? title : fallbackTitle;
+    const previewInput = rawPrompt || fallbackTitle || '[图片]';
     const { provider = 'antigravity' } = options;
     if (!['antigravity', 'codex', 'deepseek', 'claude'].includes(provider)) throw invalid('Invalid provider');
     validateOptions(options);
@@ -1587,41 +1681,40 @@ export class Conversations {
     const target = typeof options.target === 'string' ? options.target : undefined;
     if (target && !['desktop', 'cli'].includes(target)) throw invalid('Invalid target');
     if (provider === 'codex') {
-      if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
       if (!this.codex) throw unavailable();
-      return this.codex.createConversation(prompt, title, options);
+      return this.codex.createConversation(finalPrompt, effectiveTitle, options);
     }
     if (provider === 'deepseek') {
-      if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
-      return this.deepseek.createConversation(prompt, title, options);
+      return this.deepseek.createConversation(finalPrompt, effectiveTitle, options);
     }
     if (provider === 'claude') {
-      if (title !== undefined && typeof title !== 'string') throw invalid('Invalid title');
       if (!this.claude) throw claudeUnavailable();
-      return this.claude.createConversation(prompt, title, options);
+      return this.claude.createConversation(finalPrompt, effectiveTitle, options);
     }
     if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
       if (target === 'desktop') {
-        const fullPrompt = options.cwd ? `[工作目录: ${options.cwd}]\n\n${prompt}` : prompt;
         const relay = await this.callDesktopRelay('/new-conversation', {
-          prompt: fullPrompt,
-          ...(title ? { title } : {}),
+          prompt: finalPrompt,
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          ...(effectiveTitle ? { title: effectiveTitle } : {}),
           ...(model ? { model } : {}),
         });
         if (relay.reachable) {
           if (!relay.ok) throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error);
           const output = String(relay.data?.stdout || '');
-          let id;
-          try {
-            const parsed = JSON.parse(output);
-            id = parsed.conversationId ?? parsed.conversation_id ?? parsed.id;
-          } catch {}
+          let id = typeof relay.data?.conversationId === 'string' ? relay.data.conversationId.trim() : undefined;
+          if (!id) {
+            try {
+              const parsed = JSON.parse(output);
+              id = parsed.conversationId ?? parsed.conversation_id ?? parsed.id;
+            } catch {}
+          }
           if (!id) id = output.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
           if (id) {
             this.sessionSource.set(id, 'desktop');
             this.observe(
-              { conversationId: id, conversationTitle: title, lastUserInput: prompt, cwd: options.cwd },
+              { conversationId: id, conversationTitle: effectiveTitle, lastUserInput: previewInput, cwd: options.cwd },
               'running'
             );
           }
@@ -1639,20 +1732,20 @@ export class Conversations {
         return this.launchAgy(
           [
             '-p',
-            prompt,
+            finalPrompt,
             '--output-format',
             'stream-json',
             ...(model ? ['--model', model] : []),
           ],
           options.cwd,
-          { title, prompt }
+          { title: effectiveTitle, prompt: previewInput }
         );
       }
     }
     const output = await this.agent([
       'new-conversation',
       ...(model ? [`--model=${model}`] : []),
-      prompt,
+      finalPrompt,
     ]);
     let id;
     try {
@@ -1663,7 +1756,7 @@ export class Conversations {
     }
     if (!id) id = output.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
     if (id)
-      this.observe({ conversationId: id, conversationTitle: title, lastUserInput: prompt }, 'running');
+      this.observe({ conversationId: id, conversationTitle: effectiveTitle, lastUserInput: previewInput }, 'running');
     return { ok: true, ...(id ? { conversationId: id } : {}), output };
   }
 }

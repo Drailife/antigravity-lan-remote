@@ -93,6 +93,22 @@ actor MockHTTP: HTTPTransport {
     #expect(try await client.issueWebSocketTicket().ticket == "short")
 }
 
+@Test func createConversationWithImages() async throws {
+    let profile = testProfile
+    let mock = MockHTTP { req in
+        #expect(req.url?.path == "/api/v1/conversations")
+        let body = try BridgeCoding.decoder().decode([String: JSONValue].self, from: req.httpBody ?? Data())
+        #expect(body == [
+            "prompt": .string(""),
+            "images": .array([.string("/tmp/shot1.jpg"), .string("/tmp/shot2.png")])
+        ])
+        return (200, #"{"ok":true,"conversationId":"img-1"}"#)
+    }
+    let client = LanBridgeClient(profile: profile, platform: "ios", httpTransport: mock)
+    let id = try await client.createConversation(prompt: "", images: ["/tmp/shot1.jpg", "/tmp/shot2.png"])
+    #expect(id == "img-1")
+}
+
 @Test func statusErrorsNeverRetry() async throws {
     let cases: [(Int, String, BridgeClientError)] = [
         (401,"UNAUTHORIZED",.unauthorized), (403,"FORBIDDEN_NETWORK",.forbiddenNetwork),

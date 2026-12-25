@@ -34,7 +34,7 @@ public struct ConversationGroup: Identifiable, Equatable, Sendable {
     public static func migratedCollapsedIDs(_ saved: Set<String>, rows: [ConversationSummary]) -> Set<String> {
         var result = saved
         if result.remove("codex-project:") != nil { result.insert(recentID) }
-        for row in rows where row.effectiveProvider == .antigravity && row.desktopProjectId?.isEmpty == false {
+        for row in rows where row.effectiveProvider == .antigravity && row.cliLabel == nil && row.desktopProjectId?.isEmpty == false {
             let path = row.directory
             if !path.isEmpty && saved.contains(path) {
                 result.remove(path)
@@ -60,7 +60,20 @@ extension ConversationSummary {
         projectPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
+    // Keep legacy summaries with unknown origins in their original project.
+    fileprivate var cliLabel: String? {
+        switch effectiveProvider {
+        case .antigravity: agySource == "cli" ? "Antigravity CLI" : nil
+        case .codex: codexDesktop == false ? "Codex CLI" : nil
+        case .claude: "Claude Code CLI"
+        case .deepseek: "DeepSeek CLI"
+        }
+    }
+
     fileprivate var groupID: String {
+        if cliLabel != nil {
+            return "\(effectiveProvider.rawValue)-cli:" + directory
+        }
         if let id = desktopProjectId {
             return id.isEmpty ? ConversationGroup.recentID : "\(effectiveProvider.rawValue)-project:\(id)"
         }
@@ -75,6 +88,11 @@ extension ConversationSummary {
     }
 
     public var groupDisplayName: String {
+        if let cliLabel {
+            guard !directory.isEmpty else { return cliLabel }
+            let suffix = effectiveProvider == .antigravity ? "CLI" : cliLabel
+            return Self.folderLabel(directory) + " · " + suffix
+        }
         switch groupID {
         case ConversationGroup.recentID: return "最近"
         case ConversationGroup.otherID: return "其他会话"

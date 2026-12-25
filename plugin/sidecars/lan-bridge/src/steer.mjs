@@ -90,6 +90,7 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
               'thread/fork': '无法从这条回答创建分支，请检查桌面版本和会话状态',
               'thread/turns/list': '分支可能已创建，请刷新列表核实最后一轮',
               'thread/start': '桌面未能在指定项目或目录新建会话',
+              'thread/name/set': '重命名 Codex 会话失败，请检查桌面服务版本',
               'turn/start': '桌面未确认发送，请刷新会话后再试',
             };
             return finish(reason[pendingMethod] ?? 'Codex 桌面服务初始化失败');

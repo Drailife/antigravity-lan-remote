@@ -164,6 +164,10 @@ struct SettingsView: View {
                                             Text("VPS: https://\(remote.host):\(remote.port) · \(preferenceLabel(profile.effectiveConnectionPreference))")
                                                 .font(.caption2.monospaced())
                                                 .foregroundStyle(.purple)
+                                        } else if profile.effectiveConnectionPreference == .lanOnly {
+                                            Text("连接策略：\(preferenceLabel(.lanOnly))")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
                                         }
                                         if let ts = profile.tailscaleHost, !ts.isEmpty {
                                             Text("Tailscale: \(ts):\(profile.port)")
@@ -281,7 +285,7 @@ struct SettingsView: View {
                 }
 
                 Section("局域网与远程说明") {
-                    Text("纯局域网无 APNs 模式下，iPhone 退入后台约 30 秒后系统可能挂起 WebSocket。外出脱离 Wi-Fi 时可点击 设备右侧网络图标配置公网 VPS（HTTPS/WSS）或 Tailscale 私网备用地址；在公共 Wi-Fi 下建议选择「仅远程 VPS」防止明文探测局域网。")
+                    Text("纯局域网无 APNs 模式下，iPhone 退入后台约 30 秒后系统可能挂起 WebSocket。外出脱离 Wi-Fi 时可点击设备右侧网络图标配置公网 VPS（HTTPS/WSS）或 Tailscale 私网备用地址；连接策略支持「自动」「局域网」「VPS」，公共 Wi-Fi 下建议选择「VPS」防止明文探测局域网。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -314,8 +318,8 @@ struct SettingsView: View {
     private func preferenceLabel(_ pref: ConnectionPreference) -> String {
         switch pref {
         case .auto: "自动"
-        case .remoteFirst: "远程优先"
-        case .remoteOnly: "仅远程"
+        case .lanOnly: "局域网"
+        case .remoteFirst, .remoteOnly: "VPS"
         }
     }
 }
@@ -342,7 +346,8 @@ struct HostNetworkSettingsSheet: View {
         _customName = State(initialValue: profile.customName ?? "")
         _remoteHost = State(initialValue: profile.remoteEndpoint?.host ?? "")
         _remotePortText = State(initialValue: String(profile.remoteEndpoint?.port ?? 443))
-        _preference = State(initialValue: profile.effectiveConnectionPreference)
+        let initialPref = profile.effectiveConnectionPreference
+        _preference = State(initialValue: initialPref == .remoteFirst ? .remoteOnly : initialPref)
         _tailscaleHost = State(initialValue: profile.tailscaleHost ?? "")
     }
 
@@ -375,11 +380,23 @@ struct HostNetworkSettingsSheet: View {
                         .keyboardType(.URL)
                     TextField("HTTPS 端口（默认 443）", text: $remotePortText)
                         .keyboardType(.numberPad)
-                    Picker("连接策略", selection: $preference) {
-                        Text("自动（局域网优先，断网切远程）").tag(ConnectionPreference.auto)
-                        Text("远程优先（不降级明文）").tag(ConnectionPreference.remoteFirst)
-                        Text("仅远程 VPS（外出最安全）").tag(ConnectionPreference.remoteOnly)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("连接策略")
+                            Spacer()
+                            Picker("连接策略", selection: $preference) {
+                                Text("自动").tag(ConnectionPreference.auto)
+                                Text("局域网").tag(ConnectionPreference.lanOnly)
+                                Text("VPS").tag(ConnectionPreference.remoteOnly)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 210)
+                        }
+                        Text(preferenceHint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.vertical, 2)
                     Button {
                         testRemoteConnection()
                     } label: {
@@ -454,6 +471,17 @@ struct HostNetworkSettingsSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    private var preferenceHint: String {
+        switch preference {
+        case .auto:
+            "优先直连局域网，不可达时自动切换 VPS"
+        case .lanOnly:
+            "仅直连局域网 / Tailscale，不经过 VPS"
+        case .remoteFirst, .remoteOnly:
+            "仅通过公网 VPS 连接（外出或公共 Wi-Fi 最安全）"
         }
     }
 
@@ -577,8 +605,12 @@ struct HostNetworkSettingsSheet: View {
             updated.remoteEndpoint = endpoint
             updated.connectionPreference = preference
         case .success(nil):
+            if preference == .remoteOnly || preference == .remoteFirst {
+                errorMessage = "选择「VPS」连接策略时，请先填写公网 IP 或域名。"
+                return
+            }
             updated.remoteEndpoint = nil
-            updated.connectionPreference = (preference == .remoteOnly || preference == .remoteFirst) ? .auto : preference
+            updated.connectionPreference = preference
         case let .failure(err):
             errorMessage = err.text
             return

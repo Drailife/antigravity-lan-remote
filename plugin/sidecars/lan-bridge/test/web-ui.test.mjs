@@ -72,7 +72,8 @@ test('live Bridge serves all UI assets and isolates the local admin endpoints', 
   const endpoints = [
     ['/usage', data => assert.ok(Array.isArray(data.groups))],
     ['/models', (data) => {
-      for (const provider of ['antigravity', 'codex', 'claude', 'deepseek']) {
+      assert.deepEqual(data.antigravity, [], 'agyBin is disabled in this fixture');
+      for (const provider of ['codex', 'claude', 'deepseek']) {
         assert.ok(data[provider].some(({ id, label }) => id && label), provider);
       }
     }],

@@ -90,3 +90,30 @@ private func row(_ id: String, _ time: TimeInterval, provider: AgentProvider = .
         #expect(store.conversations.map(\.id) == ["running"])
     }
 }
+
+@Test func antigravityCliIsSeparateFromDesktopProject() {
+    let desktop = row("desktop", 1, project: "project", name: "远程控制", path: "/远程控制")
+    var cli = row("cli", 2, project: "project", name: "远程控制", path: "/远程控制")
+    cli.agySource = "cli"
+    let groups = ConversationGroup.grouped([desktop, cli])
+    #expect(groups.map(\.name) == ["远程控制 · CLI", "远程控制"])
+    #expect(groups.map { $0.conversations.count } == [1, 1])
+}
+
+@Test func cliGroupsSeparateEnginesAndKeepDesktopForks() {
+    var desktop = row("root", 8, provider: .codex, project: "p", name: "项目", path: "/app")
+    desktop.codexDesktop = true
+    var branch = desktop
+    branch.id = "fork"
+    var cli = desktop
+    cli.id = "cli"
+    cli.codexDesktop = false
+    let claude = row("claude", 4, provider: .claude, path: "/app")
+    let deepseek = row("deepseek", 3, provider: .deepseek, path: "/app")
+    let groups = ConversationGroup.grouped([branch, cli, desktop, claude, deepseek])
+    #expect(groups.count == 4)
+    #expect(groups.first { $0.name == "项目" }?.conversations.map(\.id) == ["fork", "root"])
+    #expect(Set(groups.map(\.name)) == ["项目", "app · Codex CLI", "app · Claude Code CLI", "app · DeepSeek CLI"])
+    #expect(row("old", 2, provider: .codex, project: "").groupDisplayName == "最近")
+    #expect(row("no-path", 1, provider: .deepseek).groupDisplayName == "DeepSeek CLI")
+}

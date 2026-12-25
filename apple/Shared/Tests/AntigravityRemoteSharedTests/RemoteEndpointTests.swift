@@ -60,6 +60,7 @@ private func remoteProfile(_ preference: ConnectionPreference = .auto) -> HostPr
 
 @Test func preferredEndpointsAndInitialSelection() async {
     for (preference, expected) in [(ConnectionPreference.auto, [lan, tail, remote]),
+                                   (.lanOnly, [lan, tail]),
                                    (.remoteFirst, [remote]), (.remoteOnly, [remote])] {
         let client = LanBridgeClient(profile: remoteProfile(preference))
         #expect(await client.orderedEndpoints() == expected)

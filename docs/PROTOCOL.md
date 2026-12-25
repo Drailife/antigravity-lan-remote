@@ -165,7 +165,7 @@ stateDiagram-v2
 | `GET /api/v1/conversations?limit=20` | Bearer | 列出最近会话（按 `updatedAt` 倒序） |
 | `GET /api/v1/conversations/:id/transcript?afterEventId=&limit=50` | Bearer | 拉取会话增量/历史精简记录。可用 beforeEventId 替代 afterEventId，按时间正序返回指定消息之前最近的 limit 条，两者互斥且不包含游标消息 |
 | `POST /api/v1/conversations/:id/messages` | Bearer | 向已有会话追加消息，请求体包含 `text`。Claude Code 会话按 ID 恢复执行。 |
-| `POST /api/v1/conversations` | Bearer | 创建新会话并开始执行。请求体包含 `prompt`，可选 `title` 和 `provider`，默认创建 Antigravity 会话。 |
+| `POST /api/v1/conversations` | Bearer | 创建新会话并开始执行。请求体包含 `prompt` 和/或 `images`（最多 6 张已通过 `POST /api/v1/media/upload` 上传的本地图片路径），可选 `title` 和 `provider`，默认创建 Antigravity 会话。 |
 | `GET /api/v1/models` | Bearer | 按 provider 返回模型列表。Antigravity 读取本机 `agy models`，失败时复用最近成功的列表，无缓存时返回空数组。iOS 新建和追问均传所选 `model` ID，未选或失效时提示选择。`claude` 是由 `{ id, label }` 对象组成的数组，当前模型 ID 为 `opus`、`sonnet` 和 `haiku`。无需能力标记。 |
 
 创建 Claude Code 会话时指定 `provider: "claude"`，可选 `cwd`、`model` 和 `permissionMode`。

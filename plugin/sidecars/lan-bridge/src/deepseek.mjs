@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import {
   accessSync,
+  appendFileSync,
   constants,
   openSync,
   readSync,
@@ -608,6 +609,38 @@ export class DeepSeekHarness {
     this.transcripts.delete(id);
     this.emit('conversation.deleted', { conversationId: id });
     return { ok: true, conversationId: id, archived: true };
+  }
+
+  renameConversation(id, title) {
+    const raw = id.slice(4);
+    if (!SESSION_ID_RE.test(raw)) throw invalid('Invalid DeepSeek session ID');
+    const cleanTitle = typeof title === 'string' ? redact(title.replace(/\s+/g, ' ').trim()).slice(0, 120) : '';
+    if (!cleanTitle) throw invalid('会话标题不能为空');
+    if (!this.summaries.has(id)) {
+      throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    }
+    let syncedToDesktop = false;
+    for (const [filePath, tail] of this.tails.entries()) {
+      if (tail.id !== id) continue;
+      tail.title = cleanTitle;
+      try {
+        const realRoot = realpathSync(this.sessions);
+        const realFile = realpathSync(filePath);
+        const rel = relative(realRoot, realFile);
+        if (rel && !rel.startsWith('..') && !isAbsolute(rel) && realFile.endsWith('.jsonl')) {
+          appendFileSync(
+            realFile,
+            JSON.stringify({ type: 'session/title', data: { title: cleanTitle } }) + '\n',
+            'utf8'
+          );
+          syncedToDesktop = true;
+        }
+      } catch {
+        /* Keep in-memory title update if file is compressed or read-only */
+      }
+    }
+    this.update(id, { title: cleanTitle });
+    return { ok: true, conversationId: id, title: cleanTitle, syncedToDesktop };
   }
 
   deleteConversation(id) {

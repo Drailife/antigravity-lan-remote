@@ -117,6 +117,80 @@ async function runAgentApi(args, timeoutMs = 30000) {
 
 const VALID_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
+function normalizeProjectPath(p) {
+  if (typeof p !== 'string') return '';
+  const trimmed = p.trim();
+  if (!trimmed) return '';
+  const resolved = path.resolve(trimmed).replace(/[\\/]+$/, '');
+  return windows ? resolved.toLowerCase() : resolved;
+}
+
+function findProjectIdForPath(targetPath) {
+  const target = normalizeProjectPath(targetPath);
+  if (!target) return '';
+  for (const [pid, cachedPath] of projectPathCache.entries()) {
+    if (pid && cachedPath && normalizeProjectPath(cachedPath) === target) {
+      return pid;
+    }
+  }
+  return '';
+}
+
+async function fetchDesktopConversations() {
+  const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!lsAddress || !csrfToken) {
+    return { ok: false, status: 503, error: 'Desktop language server credentials unavailable' };
+  }
+  const resp = await fetch(`http://${lsAddress}/product.v1.ConversationService/ListConversations`, {
+    redirect: 'error',
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'connect-protocol-version': '1',
+      'x-antigravity-csrf-token': csrfToken,
+    },
+    body: JSON.stringify({ pageSize: 100, includeArchived: false }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    return { ok: false, status: 502, error: text || `LS returned ${resp.status}` };
+  }
+  const data = await resp.json();
+  const rawConvs = Array.isArray(data.conversations) ? data.conversations : [];
+  // Resolve unique uncached projectIds once via official agentapi get-conversation-metadata
+  const uncachedByProject = new Map();
+  for (const c of rawConvs) {
+    const pid = c.metadata?.projectId;
+    if (pid && !projectPathCache.has(pid) && !uncachedByProject.has(pid) && VALID_ID_RE.test(c.id || '')) {
+      uncachedByProject.set(pid, c.id);
+    }
+  }
+  await Promise.all(
+    [...uncachedByProject.entries()].map(async ([pid, sampleId]) => {
+      const metaRes = await runAgentApi(['get-conversation-metadata', sampleId], 8000);
+      if (!metaRes.ok || !metaRes.stdout) return;
+      try {
+        const parsed = JSON.parse(metaRes.stdout);
+        const meta = parsed?.response?.conversationMetadata?.metadata;
+        const uri =
+          meta?.workspaces?.[0]?.workspaceFolderAbsoluteUri ||
+          meta?.workspaceUris?.[0] ||
+          '';
+        if (uri.startsWith('file://')) {
+          projectPathCache.set(pid, fileURLToPath(uri));
+        } else if (uri) {
+          projectPathCache.set(pid, uri);
+        } else {
+          projectPathCache.set(pid, '');
+        }
+      } catch {}
+    })
+  );
+  return { ok: true, data, rawConvs };
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
 
@@ -136,57 +210,11 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === 'GET' && url.pathname === '/list-conversations') {
-      const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
-      const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
-      if (!lsAddress || !csrfToken) {
-        return sendJson(res, 503, { ok: false, error: 'Desktop language server credentials unavailable' });
+      const listed = await fetchDesktopConversations();
+      if (!listed.ok) {
+        return sendJson(res, listed.status, { ok: false, error: listed.error });
       }
-      const resp = await fetch(`http://${lsAddress}/product.v1.ConversationService/ListConversations`, {
-        redirect: 'error',
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'connect-protocol-version': '1',
-          'x-antigravity-csrf-token': csrfToken,
-        },
-        body: JSON.stringify({ pageSize: 100, includeArchived: false }),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!resp.ok) {
-        const text = await resp.text().catch(() => '');
-        return sendJson(res, 502, { ok: false, error: text || `LS returned ${resp.status}` });
-      }
-      const data = await resp.json();
-      const rawConvs = Array.isArray(data.conversations) ? data.conversations : [];
-      // Resolve unique uncached projectIds once via official agentapi get-conversation-metadata
-      const uncachedByProject = new Map();
-      for (const c of rawConvs) {
-        const pid = c.metadata?.projectId;
-        if (pid && !projectPathCache.has(pid) && !uncachedByProject.has(pid) && VALID_ID_RE.test(c.id || '')) {
-          uncachedByProject.set(pid, c.id);
-        }
-      }
-      await Promise.all(
-        [...uncachedByProject.entries()].map(async ([pid, sampleId]) => {
-          const metaRes = await runAgentApi(['get-conversation-metadata', sampleId], 8000);
-          if (!metaRes.ok || !metaRes.stdout) return;
-          try {
-            const parsed = JSON.parse(metaRes.stdout);
-            const meta = parsed?.response?.conversationMetadata?.metadata;
-            const uri =
-              meta?.workspaces?.[0]?.workspaceFolderAbsoluteUri ||
-              meta?.workspaceUris?.[0] ||
-              '';
-            if (uri.startsWith('file://')) {
-              projectPathCache.set(pid, fileURLToPath(uri));
-            } else if (uri) {
-              projectPathCache.set(pid, uri);
-            } else {
-              projectPathCache.set(pid, '');
-            }
-          } catch {}
-        })
-      );
+      const { data, rawConvs } = listed;
       const conversations = rawConvs.map((c) => {
         const pid = c.metadata?.projectId || '';
         return {
@@ -241,10 +269,62 @@ const server = http.createServer(async (req, res) => {
       if (!prompt.trim()) {
         return sendJson(res, 400, { ok: false, error: 'Empty prompt' });
       }
+      const requestedCwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
+      let projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+      if (!projectId && requestedCwd) {
+        projectId = findProjectIdForPath(requestedCwd);
+        if (!projectId) {
+          await fetchDesktopConversations().catch(() => {});
+          projectId = findProjectIdForPath(requestedCwd);
+        }
+      }
+
+      const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+      const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+      if (projectId && lsAddress && csrfToken) {
+        try {
+          const createBody = {
+            projectId,
+            ...(body.title ? { title: String(body.title) } : {}),
+            ...(body.model ? { model: String(body.model) } : {}),
+            prompt: [{ text: prompt }],
+          };
+          const resp = await fetch(`http://${lsAddress}/product.v1.ConversationService/CreateConversation`, {
+            redirect: 'error',
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'connect-protocol-version': '1',
+              'x-antigravity-csrf-token': csrfToken,
+            },
+            body: JSON.stringify(createBody),
+            signal: AbortSignal.timeout(30000),
+          });
+          if (resp.ok) {
+            const created = await resp.json().catch(() => ({}));
+            const conv = created?.conversation || created;
+            const conversationId = String(conv?.id || '').trim();
+            if (conversationId) {
+              return sendJson(res, 200, {
+                ok: true,
+                code: 0,
+                conversationId,
+                projectId,
+                stdout: JSON.stringify({ conversationId }),
+                via: 'create-conversation',
+              });
+            }
+          }
+        } catch {}
+      }
+
+      const fallbackPrompt = requestedCwd && !prompt.startsWith('[工作目录:')
+        ? `[工作目录: ${requestedCwd}]\n\n${prompt}`
+        : prompt;
       const args = ['new-conversation'];
       if (body.title) args.push(`--title=${String(body.title)}`);
       if (body.model) args.push(`--model=${String(body.model)}`);
-      args.push('--', prompt);
+      args.push('--', fallbackPrompt);
       const result = await runAgentApi(args, 60000);
       return sendJson(res, result.ok ? 200 : 502, result);
     }
@@ -303,6 +383,38 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 502, { ok: false, error: text || `LS returned ${resp.status}` });
       }
       return sendJson(res, 200, { ok: true, conversationId, archived: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/rename-conversation') {
+      const body = await readJsonBody(req);
+      const conversationId = String(body.conversationId || '').trim();
+      const title = String(body.title || '').trim();
+      if (!VALID_ID_RE.test(conversationId)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid conversationId' });
+      }
+      if (!title || title.length > 120) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid title' });
+      }
+      const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+      const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+      if (!lsAddress || !csrfToken) {
+        return sendJson(res, 503, { ok: false, error: 'Desktop language server credentials unavailable' });
+      }
+      const resp = await fetch(`http://${lsAddress}/product.v1.ConversationService/UpdateConversation`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'connect-protocol-version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+        },
+        body: JSON.stringify({ conversationId, annotations: { title } }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const text = await resp.text().catch(() => '');
+      if (!resp.ok) {
+        return sendJson(res, 502, { ok: false, error: text || `LS returned ${resp.status}` });
+      }
+      return sendJson(res, 200, { ok: true, conversationId, title });
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AntigravityRemoteShared
 
 @main
@@ -127,10 +128,109 @@ struct RootTabView: View {
         .environment(\.userBubbleStyle, userBubbleStyle)
         .environment(\.assistantBubbleStyle, assistantBubbleStyle)
         .preferredColorScheme(appearanceMode.colorScheme)
+        .scrollDismissesKeyboard(.interactively)
+        .background(GlobalKeyboardDismissInstaller())
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 store.handleAppDidBecomeActive()
             }
         }
+    }
+}
+
+/// 在应用主窗口挂载全局轻点手势：键盘弹出时点击非输入区域自动收起键盘，
+/// 同时不拦截按钮、选择器、列表滚动或文本输入框内部的光标/选区操作。
+private struct GlobalKeyboardDismissInstaller: UIViewRepresentable {
+    func makeUIView(context: Context) -> KeyboardDismissHostView {
+        KeyboardDismissHostView()
+    }
+
+    func updateUIView(_ uiView: KeyboardDismissHostView, context: Context) {
+        uiView.attachIfNeeded()
+    }
+}
+
+private final class KeyboardDismissHostView: UIView {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        attachIfNeeded()
+    }
+
+    func attachIfNeeded() {
+        guard let window else { return }
+        KeyboardDismissController.shared.attach(to: window)
+    }
+}
+
+@MainActor
+private final class KeyboardDismissController: NSObject, UIGestureRecognizerDelegate {
+    static let shared = KeyboardDismissController()
+    private var isKeyboardVisible = false
+    private let attachedWindows = NSHashTable<UIWindow>.weakObjects()
+
+    override private init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillShow),
+            name: UIResponder.keyboardWillShowNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillHide),
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleKeyboardWillShow() {
+        isKeyboardVisible = true
+    }
+
+    @objc private func handleKeyboardWillHide() {
+        isKeyboardVisible = false
+    }
+
+    func attach(to window: UIWindow) {
+        guard !attachedWindows.contains(window) else { return }
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleWindowTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        window.addGestureRecognizer(tap)
+        attachedWindows.add(window)
+    }
+
+    @objc private func handleWindowTap(_ recognizer: UITapGestureRecognizer) {
+        guard isKeyboardVisible, let window = recognizer.view as? UIWindow else { return }
+        window.endEditing(true)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard isKeyboardVisible else { return false }
+        var current = touch.view
+        while let view = current {
+            if view is UITextField || view is UITextView || view is UISearchBar || view is UITextInput {
+                return false
+            }
+            let typeName = String(describing: type(of: view))
+            if typeName.contains("TextSelection")
+                || typeName.contains("EditMenu")
+                || typeName.contains("CalloutBar")
+                || typeName.contains("Keyboard") {
+                return false
+            }
+            current = view.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 }

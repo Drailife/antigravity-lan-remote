@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
-  accessSync, closeSync, constants, lstatSync, openSync, readdirSync, readFileSync,
+  accessSync, appendFileSync, closeSync, constants, lstatSync, openSync, readdirSync, readFileSync,
   readSync, statSync, watch,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -188,7 +188,9 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
     if (typeof raw !== 'string' || !raw) return;
     tail.id = 'codex:' + raw;
     tail.sessionId = p.session_id;
-    tail.source = p.source;
+    // A spawned agent can also have forked_from_id. Only its source identifies it as a child.
+    tail.source = p.source && typeof p.source === 'object' && Object.hasOwn(p.source, 'subagent')
+      ? 'subagent' : p.source;
     tail.originator = p.originator;
     if (typeof p.forked_from_id === 'string' && p.forked_from_id !== raw) {
       tail.forkedFrom = p.forked_from_id;
@@ -1018,6 +1020,47 @@ export class Codex {
     this.transcripts.delete(id);
     this.emit('conversation.deleted', { conversationId: id });
     return { ok: true, conversationId: id, deleted: true };
+  }
+
+  async renameConversation(id, title) {
+    const raw = id.slice(6);
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
+    const cleanTitle = typeof title === 'string' ? redact(title.replace(/\s+/g, ' ').trim()).slice(0, 120) : '';
+    if (!cleanTitle) throw invalid('会话标题不能为空');
+    const session = this.summaries.get(id);
+    if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    let syncedToDesktop = false;
+    if (this.hasDaemonSocket() && !this.closed) {
+      try {
+        await projectSession(
+          join(this.dir, 'app-server-control', 'app-server-control.sock'),
+          process.platform === 'win32' ? this.bin : null,
+          (function* () {
+            yield { method: 'thread/name/set', params: { threadId: raw, name: cleanTitle } };
+          })(),
+          15000
+        );
+        syncedToDesktop = true;
+      } catch {
+        /* Fallback to session_index.jsonl below */
+      }
+    }
+    if (!syncedToDesktop) {
+      try {
+        const indexPath = join(this.dir, 'session_index.jsonl');
+        appendFileSync(
+          indexPath,
+          JSON.stringify({ id: raw, thread_name: cleanTitle, updated_at: new Date().toISOString() }) + '\n',
+          'utf8'
+        );
+        syncedToDesktop = true;
+      } catch (err) {
+        throw new BridgeError(502, 'CODEX_RENAME_FAILED', redact(err.message || 'Rename failed').slice(0, 200));
+      }
+    }
+    this.titles.set(raw, cleanTitle);
+    this.update(id, { title: cleanTitle });
+    return { ok: true, conversationId: id, title: cleanTitle, syncedToDesktop };
   }
 
   async archiveConversation(id) {

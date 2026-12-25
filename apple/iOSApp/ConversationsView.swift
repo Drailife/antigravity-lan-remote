@@ -215,6 +215,14 @@ struct ConversationsView: View {
     @State private var quotaSheetTab: QuotaProviderTab?
     @State private var navigatedConversation: ConversationSummary?
     @State private var pendingDeleteConversation: ConversationSummary?
+    @State private var pendingDeleteFolder: ConversationGroup?
+    @State private var pendingRenameConversation: ConversationSummary?
+    @State private var pendingCodexBranchConversation: ConversationSummary?
+    @State private var pendingExcerptBranchConversation: ConversationSummary?
+    @State private var branchErrorMessage: String?
+    @State private var isForkingDesktopSession = false
+    @State private var openSwipedRowId: String?
+    @State private var renameDraft = ""
     @State private var selectedBentoFolderId: String?
     @State private var showAllBentoFolders = false
 
@@ -356,7 +364,8 @@ struct ConversationsView: View {
                                         palette: palette,
                                         onToggle: { toggleFolder(group.id) },
                                         onNewInFolder: { path in openNewConversation(initialCwd: path) },
-                                        onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) }
+                                        onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) },
+                                        onDeleteFolder: { target in pendingDeleteFolder = target }
                                     ) { conv in
                                         conversationActionRow(conv, showFolder: false, isPinned: false)
                                     }
@@ -377,7 +386,8 @@ struct ConversationsView: View {
                                     palette: palette,
                                     onNewInFolder: { path in openNewConversation(initialCwd: path) },
                                     onOpenFiles: { path in openProjectFiles(initialPath: path, tab: .files) },
-                                    onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) }
+                                    onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) },
+                                    onDeleteFolder: { target in pendingDeleteFolder = target }
                                 )
                             }
 
@@ -407,11 +417,11 @@ struct ConversationsView: View {
                                         conv,
                                         showFolder: activeBentoGroup == nil,
                                         isPinned: false,
-                                        showEngineChip: true
+                                        showEngineChip: true,
+                                        horizontalPadding: 14,
+                                        verticalPadding: 12,
+                                        cornerRadius: palette.rowRadius
                                     )
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 12)
-                                    .background(palette.card, in: RoundedRectangle(cornerRadius: palette.rowRadius, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: palette.rowRadius, style: .continuous)
                                             .stroke(
@@ -433,24 +443,17 @@ struct ConversationsView: View {
                                         palette: palette,
                                         onToggle: { toggleFolder(group.id) },
                                         onNewInFolder: { path in openNewConversation(initialCwd: path) },
-                                        onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) }
+                                        onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) },
+                                        onDeleteFolder: { target in pendingDeleteFolder = target }
                                     ) { conv in
-                                        conversationActionRow(conv, showFolder: false, isPinned: false)
+                                        ideTreeRow(conv, showFolder: false)
                                     }
                                 }
                             } else {
                                 VStack(spacing: 8) {
                                     ForEach(unpinnedConversations) { conv in
                                         let hasPending = conv.pendingApprovalCount > 0
-                                        conversationActionRow(conv, showFolder: true, isPinned: false)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 10)
-                                            .background(
-                                                hasPending
-                                                    ? (palette.isDark ? Color.orange.opacity(0.08) : Color.orange.opacity(0.06))
-                                                    : palette.card,
-                                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                            )
+                                        ideTreeRow(conv, showFolder: true)
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                                                     .stroke(hasPending ? Color.orange.opacity(0.45) : palette.border, lineWidth: 0.85)
@@ -525,6 +528,10 @@ struct ConversationsView: View {
             }
             .onChange(of: store.activeProfile?.id) { _, _ in
                 selectedBentoFolderId = nil
+                openSwipedRowId = nil
+            }
+            .onChange(of: selectedProviderFilterRaw) { _, _ in
+                openSwipedRowId = nil
             }
             .task(id: store.activeProfile?.id) {
                 if let agent = AgentProvider(rawValue: filter.rawValue), !store.agents.enabled.contains(agent) {
@@ -545,6 +552,7 @@ struct ConversationsView: View {
                 }
             }
             .refreshable {
+                openSwipedRowId = nil
                 await store.refreshAll()
                 async let quotaTask: Void = store.refreshQuota(force: true)
                 async let metaTask: Void = store.refreshModelsAndWorkspaces(force: true)
@@ -579,6 +587,77 @@ struct ConversationsView: View {
                     cleanupLocalConversationState(conv.id)
                 }
                 .presentationDetents([.fraction(0.68), .large])
+            }
+            .sheet(item: $pendingDeleteFolder) { group in
+                DeleteFolderConversationsSheet(store: store, group: group) { deletedIds in
+                    for id in deletedIds {
+                        cleanupLocalConversationState(id)
+                    }
+                    if selectedBentoFolderId == group.id {
+                        selectedBentoFolderId = nil
+                    }
+                }
+                .presentationDetents([.fraction(0.72), .large])
+            }
+            .sheet(item: $pendingExcerptBranchConversation) { conv in
+                ExcerptNewConversationSheet(
+                    store: store,
+                    sourceConversation: conv,
+                    targetAnswer: nil,
+                    transcriptItems: store.transcriptsByConversation[conv.id] ?? [],
+                    selectedModel: nil
+                ) { created in
+                    pendingExcerptBranchConversation = nil
+                    navigatedConversation = created
+                }
+            }
+            .alert(
+                "创建分支继续聊？",
+                isPresented: Binding(
+                    get: { pendingCodexBranchConversation != nil },
+                    set: { if !$0 { pendingCodexBranchConversation = nil } }
+                ),
+                presenting: pendingCodexBranchConversation
+            ) { conv in
+                Button("分支续聊") {
+                    forkCodexDesktopConversation(conv)
+                }
+                .disabled(isForkingDesktopSession)
+                Button("取消", role: .cancel) {}
+            } message: { conv in
+                Text("将从「\(conv.title)」新建分支会话继续对话，原桌面会话与工作区文件不受影响。")
+            }
+            .alert(
+                "新开分支失败",
+                isPresented: Binding(
+                    get: { branchErrorMessage != nil },
+                    set: { if !$0 { branchErrorMessage = nil } }
+                )
+            ) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(branchErrorMessage ?? "")
+            }
+            .alert(
+                "重命名会话",
+                isPresented: Binding(
+                    get: { pendingRenameConversation != nil },
+                    set: { if !$0 { pendingRenameConversation = nil } }
+                ),
+                presenting: pendingRenameConversation
+            ) { conv in
+                TextField("输入新标题", text: $renameDraft)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    let targetTitle = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !targetTitle.isEmpty else { return }
+                    Task {
+                        _ = await store.renameConversation(id: conv.id, title: targetTitle)
+                    }
+                }
+                .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } message: { _ in
+                Text("将同步更新电脑桌面端的会话名称。")
             }
         }
     }
@@ -636,8 +715,6 @@ struct ConversationsView: View {
             VStack(spacing: 0) {
                 ForEach(Array(pinnedConversations.enumerated()), id: \.element.id) { idx, conv in
                     conversationActionRow(conv, showFolder: true, isPinned: true)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
                     if idx < pinnedConversations.count - 1 {
                         Divider()
                             .overlay(palette.hairline)
@@ -666,8 +743,6 @@ struct ConversationsView: View {
             VStack(spacing: 0) {
                 ForEach(Array(conversations.enumerated()), id: \.element.id) { idx, conv in
                     conversationActionRow(conv, showFolder: true, isPinned: false)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
                     if idx < conversations.count - 1 {
                         Divider()
                             .overlay(palette.hairline)
@@ -675,7 +750,8 @@ struct ConversationsView: View {
                     }
                 }
             }
-            .background(palette.card, in: RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
+            .background(palette.card)
+            .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
                     .stroke(palette.border, lineWidth: 0.8)
@@ -698,16 +774,61 @@ struct ConversationsView: View {
         )
     }
 
+    private func ideTreeRowBackground(hasPending: Bool) -> Color {
+        if hasPending {
+            return palette.isDark ? Color.orange.opacity(0.08) : Color.orange.opacity(0.06)
+        }
+        return palette.card
+    }
+
+    @ViewBuilder
+    private func ideTreeRow(_ conv: ConversationSummary, showFolder: Bool) -> some View {
+        conversationActionRow(
+            conv,
+            showFolder: showFolder,
+            isPinned: false,
+            horizontalPadding: 12,
+            verticalPadding: 10,
+            rowBackground: ideTreeRowBackground(hasPending: conv.pendingApprovalCount > 0),
+            cornerRadius: 11
+        )
+    }
+
     @ViewBuilder
     private func conversationActionRow(
         _ conv: ConversationSummary,
         showFolder: Bool,
         isPinned: Bool,
-        showEngineChip: Bool = false
+        showEngineChip: Bool = false,
+        horizontalPadding: CGFloat = 14,
+        verticalPadding: CGFloat = 10,
+        rowBackground: Color? = nil,
+        cornerRadius: CGFloat = 0
     ) -> some View {
-        Button {
-            navigatedConversation = conv
-        } label: {
+        SwipeableConversationRow(
+            rowId: conv.id,
+            openRowId: $openSwipedRowId,
+            isPinned: isPinned,
+            rowBackground: rowBackground ?? palette.card,
+            cornerRadius: cornerRadius,
+            onTap: {
+                navigatedConversation = conv
+            },
+            onTogglePin: {
+                withAnimation(.snappy(duration: 0.24)) {
+                    togglePin(conv.id)
+                }
+            },
+            onBranch: {
+                triggerBranch(for: conv)
+            },
+            onArchive: {
+                archiveConversation(conv)
+            },
+            onDelete: {
+                pendingDeleteConversation = conv
+            }
+        ) {
             ConversationRowView(
                 conversation: conv,
                 showFolder: showFolder,
@@ -718,14 +839,27 @@ struct ConversationsView: View {
                 unavailableReason: unavailableReason(for: conv, store: store, includeConnectionWarning: false)
             )
             .equatable()
-            .contentShape(Rectangle())
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
         }
-        .buttonStyle(.plain)
         .contextMenu {
             Button {
-                togglePin(conv.id)
+                withAnimation(.snappy(duration: 0.24)) {
+                    togglePin(conv.id)
+                }
             } label: {
                 Label(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin")
+            }
+            Button {
+                triggerBranch(for: conv)
+            } label: {
+                Label("新开分支", systemImage: "arrow.triangle.branch")
+            }
+            Button {
+                renameDraft = conv.title
+                pendingRenameConversation = conv
+            } label: {
+                Label("重命名会话…", systemImage: "pencil")
             }
             if let path = conv.projectPath, !path.isEmpty {
                 Button {
@@ -740,11 +874,7 @@ struct ConversationsView: View {
                 }
             }
             Button {
-                Task {
-                    if await store.archiveConversation(id: conv.id) {
-                        cleanupLocalConversationState(conv.id)
-                    }
-                }
+                archiveConversation(conv)
             } label: {
                 Label("归档会话", systemImage: "archivebox")
             }
@@ -753,6 +883,36 @@ struct ConversationsView: View {
                 pendingDeleteConversation = conv
             } label: {
                 Label("删除会话…", systemImage: "trash")
+            }
+        }
+    }
+
+    private func archiveConversation(_ conv: ConversationSummary) {
+        Task {
+            if await store.archiveConversation(id: conv.id) {
+                cleanupLocalConversationState(conv.id)
+            }
+        }
+    }
+
+    private func triggerBranch(for conv: ConversationSummary) {
+        if conv.codexDesktop == true {
+            pendingCodexBranchConversation = conv
+        } else {
+            pendingExcerptBranchConversation = conv
+        }
+    }
+
+    private func forkCodexDesktopConversation(_ conv: ConversationSummary) {
+        guard !isForkingDesktopSession else { return }
+        isForkingDesktopSession = true
+        Task {
+            let result = await store.openDesktopSession(id: conv.id, fork: true)
+            isForkingDesktopSession = false
+            if let created = result {
+                navigatedConversation = created
+            } else {
+                branchErrorMessage = store.lastError ?? "创建分支会话失败，请检查电脑端连接状态。"
             }
         }
     }
@@ -827,33 +987,28 @@ private struct GlobalConnectionStrip: View {
             }
             .buttonStyle(.plain)
         } else {
-            Menu {
-                Section("切换已绑定设备") {
-                    ForEach(store.savedProfiles) { profile in
-                        let isActive = store.activeProfile?.id == profile.id
-                        Button {
-                            if !isActive {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                store.connect(profile: profile)
-                            }
-                        } label: {
-                            HStack {
-                                Text(profile.displayName)
-                                if isActive {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
+            CompactPopoverButton(arrowEdge: .top, width: 192) { dismiss, dismissThen in
+                CompactMenuSectionHeader("切换已绑定设备")
+                ForEach(store.savedProfiles) { profile in
+                    let isActive = store.activeProfile?.id == profile.id
+                    CompactMenuRow(
+                        profile.displayName,
+                        systemImage: isActive ? "desktopcomputer" : "macbook",
+                        isSelected: isActive
+                    ) {
+                        dismiss()
+                        if !isActive {
+                            store.connect(profile: profile)
                         }
                     }
                 }
-                Divider()
-                Button(action: onTap) {
-                    Label("设备与网络设置…", systemImage: "gearshape")
+                CompactMenuDivider()
+                CompactMenuRow("设备与网络设置…", systemImage: "gearshape") {
+                    dismissThen { onTap() }
                 }
             } label: {
                 pillLabel
             }
-            .buttonStyle(.plain)
         }
     }
 }
@@ -990,6 +1145,146 @@ private struct DeleteConversationSheet: View {
     }
 }
 
+// MARK: - Folder Batch Delete Confirmation Sheet
+
+private struct DeleteFolderConversationsSheet: View {
+    @Bindable var store: ApprovalStore
+    let group: ConversationGroup
+    let onDeleted: ([String]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmed = false
+    @State private var isDeleting = false
+    @State private var progressCount = 0
+    @State private var deletedIds: [String] = []
+    @State private var failures: [String] = []
+
+    private var deletableConversations: [ConversationSummary] {
+        group.conversations.filter { $0.runState != .running && $0.runState != .cancelling }
+    }
+
+    private var busyConversations: [ConversationSummary] {
+        group.conversations.filter { $0.runState == .running || $0.runState == .cancelling }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("永久删除文件夹内所有会话")
+                                .font(.headline)
+                            Text("将同步删除电脑本地的会话记录与历史上下文，无法恢复。不会删除电脑上的项目代码文件夹。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("待删除文件夹") {
+                    LabeledContent("文件夹") {
+                        Text(group.name)
+                            .lineLimit(1)
+                    }
+                    LabeledContent("会话总数") {
+                        Text("\(group.conversations.count) 个")
+                    }
+                    if !busyConversations.isEmpty {
+                        LabeledContent("运行中（跳过）") {
+                            Text("\(busyConversations.count) 个")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+
+                if deletableConversations.isEmpty {
+                    Section {
+                        Label("该文件夹下的会话都在运行中，请先停止任务后再删除。", systemImage: "hand.raised.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    Section {
+                        Toggle(isOn: $confirmed) {
+                            Text("我已确认永久删除这 \(deletableConversations.count) 个会话，此操作不可撤销")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .tint(.red)
+                    }
+                }
+
+                if isDeleting {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在删除 \(progressCount) / \(deletableConversations.count)…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if !failures.isEmpty {
+                    Section("部分会话删除失败（\(failures.count)）") {
+                        ForEach(failures, id: \.self) { msg in
+                            Label(msg, systemImage: "xmark.octagon.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("删除文件夹会话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(failures.isEmpty ? "取消" : "完成") {
+                        if !deletedIds.isEmpty { onDeleted(deletedIds) }
+                        dismiss()
+                    }
+                    .disabled(isDeleting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isDeleting ? "删除中…" : "确认删除", role: .destructive) {
+                        isDeleting = true
+                        progressCount = 0
+                        deletedIds = []
+                        failures = []
+                        let targets = deletableConversations
+                        Task {
+                            for conv in targets {
+                                let ok = await store.deleteConversation(id: conv.id)
+                                progressCount += 1
+                                if ok {
+                                    deletedIds.append(conv.id)
+                                } else {
+                                    let reason = store.lastError ?? "删除失败"
+                                    failures.append("\(conv.title)：\(reason)")
+                                }
+                            }
+                            isDeleting = false
+                            if !deletedIds.isEmpty {
+                                onDeleted(deletedIds)
+                            }
+                            if failures.isEmpty {
+                                dismiss()
+                            }
+                        }
+                    }
+                    .tint(.red)
+                    .fontWeight(.semibold)
+                    .disabled(!confirmed || deletableConversations.isEmpty || isDeleting)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - New Conversation Sheet (Folder + Model + Mode)
 
 private struct NewConversationSheet: View {
@@ -1009,6 +1304,12 @@ private struct NewConversationSheet: View {
     @State private var showFolderPicker = false
     @State private var showSkillPicker = false
     @State private var insertedSkill: SkillOption?
+    @State private var pendingImages: [PendingDraftImage] = []
+    @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
+    @State private var screenshotsOnly = false
+    @State private var showCameraPicker = false
+    @State private var previewingPendingImage: PendingImagePreviewTarget?
     @State private var isCreating = false
     @State private var createError: String?
 
@@ -1268,6 +1569,86 @@ private struct NewConversationSheet: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
+                    Menu {
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            Button {
+                                showCameraPicker = true
+                            } label: {
+                                Label("拍照上传", systemImage: "camera")
+                            }
+                        }
+                        Button {
+                            screenshotsOnly = true
+                            showPhotoPicker = true
+                        } label: {
+                            Label("插入手机截图", systemImage: "iphone")
+                        }
+                        Button {
+                            screenshotsOnly = false
+                            showPhotoPicker = true
+                        } label: {
+                            Label("从相册选择", systemImage: "photo.on.rectangle")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .foregroundStyle(.indigo)
+                            Text("插入图片")
+                                .font(.subheadline)
+                                .foregroundStyle(.indigo)
+                            Spacer()
+                            if !pendingImages.isEmpty {
+                                Text("\(pendingImages.count)/4")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .disabled(isCreating || pendingImages.count >= 4)
+
+                    if !pendingImages.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(pendingImages) { img in
+                                    ZStack(alignment: .topTrailing) {
+                                        Button {
+                                            if let full = img.fullImage() {
+                                                previewingPendingImage = PendingImagePreviewTarget(id: img.id, image: full)
+                                            }
+                                        } label: {
+                                            Image(uiImage: img.thumbnail)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 64, height: 64)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10)
+                                                        .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            pendingImages.removeAll { $0.id == img.id }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 17))
+                                                .symbolRenderingMode(.palette)
+                                                .foregroundStyle(.white, .black.opacity(0.75))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .offset(x: 5, y: -5)
+                                    }
+                                    .padding(.top, 5)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
                     ZStack(alignment: .topLeading) {
                         if prompt.isEmpty {
                             Text("输入你想让 AI 完成的任务…")
@@ -1289,6 +1670,7 @@ private struct NewConversationSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .disabled(isCreating)
             .navigationTitle("新建会话")
             .task(id: "\(store.activeProfile?.id ?? "")/\(usesDesktopProjects)/\(projectRefresh)") {
@@ -1317,7 +1699,7 @@ private struct NewConversationSheet: View {
                         submit()
                     }
                     .fontWeight(.semibold)
-                    .disabled(isCreating || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isCreating || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImages.isEmpty))
                 }
             }
             .task {
@@ -1353,6 +1735,55 @@ private struct NewConversationSheet: View {
                 }
                 .presentationDetents([.medium, .large])
             }
+            .photosPicker(
+                isPresented: $showPhotoPicker,
+                selection: $photoPickerItems,
+                maxSelectionCount: max(1, 4 - pendingImages.count),
+                matching: screenshotsOnly ? .screenshots : .images
+            )
+            .onChange(of: photoPickerItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                let picked = newItems
+                photoPickerItems = []
+                Task {
+                    var loaded: [PendingDraftImage] = []
+                    for item in picked {
+                        if let data = try? await item.loadTransferable(type: Data.self),
+                           let compressed = PendingDraftImage.compress(data) {
+                            loaded.append(compressed)
+                        }
+                    }
+                    if loaded.count < picked.count {
+                        createError = "部分图片加载失败，请重新选择"
+                    }
+                    for img in loaded where pendingImages.count < 4 {
+                        pendingImages.append(img)
+                    }
+                }
+            }
+            .fullScreenCover(isPresented: $showCameraPicker) {
+                CameraImagePicker { captured in
+                    showCameraPicker = false
+                    guard let captured,
+                          let jpeg = captured.jpegData(compressionQuality: 0.9),
+                          let compressed = PendingDraftImage.compress(jpeg) else { return }
+                    if pendingImages.count < 4 {
+                        pendingImages.append(compressed)
+                    }
+                }
+                .ignoresSafeArea()
+            }
+            .fullScreenCover(item: $previewingPendingImage) { target in
+                LocalFullScreenImageViewer(
+                    image: target.image,
+                    onDelete: {
+                        pendingImages.removeAll { $0.id == target.id }
+                    },
+                    onDismiss: {
+                        previewingPendingImage = nil
+                    }
+                )
+            }
         }
     }
 
@@ -1375,7 +1806,8 @@ private struct NewConversationSheet: View {
 
     private func submit() {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else { return }
+        let imagesToSend = pendingImages
+        guard !trimmedPrompt.isEmpty || !imagesToSend.isEmpty else { return }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         if usesDesktopProjects && projectMatches.count > 1 && projectSelection == nil {
@@ -1392,6 +1824,21 @@ private struct NewConversationSheet: View {
         createError = nil
         ModelPreferenceStore.setLastModel(chosenModel, forProvider: provider)
         Task {
+            var uploaded: [TranscriptImage] = []
+            for img in imagesToSend {
+                guard host == store.activeProfile?.id else { isCreating = false; return }
+                if let item = await store.uploadMedia(
+                    data: img.jpegData,
+                    mimeType: "image/jpeg",
+                    conversationId: nil
+                ) {
+                    uploaded.append(item)
+                } else {
+                    createError = store.lastError ?? "图片上传失败"
+                    isCreating = false
+                    return
+                }
+            }
             guard host == store.activeProfile?.id else { isCreating = false; return }
             let result = await store.createConversationAndReturnId(
                 prompt: trimmedPrompt,
@@ -1401,22 +1848,26 @@ private struct NewConversationSheet: View {
                 sandbox: provider == .codex ? sandbox : nil,
                 model: chosenModel,
                 target: provider == .claude ? "cli" : target.rawValue,
-                codexProject: selection
+                codexProject: selection,
+                images: uploaded
             )
             isCreating = false
             guard host == store.activeProfile?.id else { return }
             if result.ok {
+                let fallbackTitle = trimmedPrompt.isEmpty
+                    ? (uploaded.count > 1 ? "[图片×\(uploaded.count)]" : "[图片]")
+                    : String(trimmedPrompt.prefix(40))
                 let targetConv: ConversationSummary?
                 if let newId = result.conversationId {
                     ModelPreferenceStore.setModel(chosenModel, forConversation: newId)
                     targetConv = store.conversations.first(where: { $0.id == newId })
                         ?? ConversationSummary(
                             id: newId,
-                            title: trimmedTitle.isEmpty ? String(trimmedPrompt.prefix(40)) : trimmedTitle,
+                            title: trimmedTitle.isEmpty ? fallbackTitle : trimmedTitle,
                             projectPath: trimmedCwd.isEmpty ? nil : trimmedCwd,
                             runState: .running,
                             pendingApprovalCount: 0,
-                            lastMessagePreview: trimmedPrompt,
+                            lastMessagePreview: trimmedPrompt.isEmpty ? fallbackTitle : trimmedPrompt,
                             updatedAt: Date(),
                             provider: provider
                         )
@@ -1995,46 +2446,44 @@ struct ConversationDetailView: View {
 
     @ViewBuilder
     private var permissionCapsule: some View {
-        Menu {
+        CompactPopoverButton(
+            arrowEdge: .bottom,
+            width: 214,
+            disabled: updatingPermission || !store.canAttemptSend
+        ) { dismiss, _ in
             if conversation.effectiveProvider == .claude {
-                Section("Claude Code 权限模式") {
-                    ForEach(ClaudePermissionMode.allCases) { mode in
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            claudePermissionMode = mode
-                        } label: {
-                            HStack {
-                                Text("\(mode.shortLabel) · \(mode.detailLabel)")
-                                if claudePermissionMode == mode {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
+                CompactMenuSectionHeader("Claude Code 权限模式")
+                ForEach(ClaudePermissionMode.allCases) { mode in
+                    CompactMenuRow(
+                        mode.shortLabel,
+                        subtitle: mode.detailLabel,
+                        isSelected: claudePermissionMode == mode,
+                        tint: .orange
+                    ) {
+                        claudePermissionMode = mode
+                        dismiss()
                     }
                 }
-                Menu("远程审批桥接") {
-                    bridgeApprovalMenuItems
-                }
+                CompactMenuDivider()
+                CompactMenuSectionHeader("远程审批桥接")
+                bridgeApprovalMenuItems(dismiss: dismiss)
             } else {
-                Section(
+                CompactMenuSectionHeader(
                     conversation.effectiveProvider == .antigravity
-                        ? (store.hostTurboMode ? "桌面端 Antigravity：Turbo 模式" : "桌面端 Antigravity：标准模式")
-                        : "远程审批与放行策略"
-                ) {
-                    bridgeApprovalMenuItems
-                }
+                        ? (store.hostTurboMode ? "桌面端 Antigravity：Turbo" : "桌面端 Antigravity：标准")
+                        : "远程审批策略"
+                )
+                bridgeApprovalMenuItems(dismiss: dismiss)
                 if conversation.effectiveProvider == .antigravity, let rules = store.rules {
-                    Divider()
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    CompactMenuDivider()
+                    CompactMenuRow(
+                        "跟随桌面 Turbo",
+                        subtitle: "桌面 Turbo 时不弹窗",
+                        isSelected: rules.respectHostTurboMode,
+                        tint: permissionPillTint
+                    ) {
+                        dismiss()
                         Task { _ = await store.setRespectHostTurboMode(!rules.respectHostTurboMode) }
-                    } label: {
-                        HStack {
-                            Text("跟随桌面 Turbo（不弹窗）")
-                            if rules.respectHostTurboMode {
-                                Image(systemName: "checkmark")
-                            }
-                        }
                     }
                 }
             }
@@ -2052,39 +2501,26 @@ struct ConversationDetailView: View {
             .overlay(Capsule().stroke(permissionPillTint.opacity(0.28), lineWidth: 0.6))
             .foregroundStyle(permissionPillTint)
         }
-        .disabled(updatingPermission || !store.canAttemptSend)
         .accessibilityLabel("权限与审批模式：\(permissionPillTitle)")
     }
 
     @ViewBuilder
-    private var bridgeApprovalMenuItems: some View {
+    private func bridgeApprovalMenuItems(dismiss: @escaping () -> Void) -> some View {
         let isAuto = store.mode == .remote && store.rules?.autoApproveSafe == true
         let isStrict = store.mode == .remote && store.rules?.autoApproveSafe != true
         let isDesk = store.mode == .desk
 
-        Button {
+        CompactMenuRow("Auto", subtitle: "仅拦截高危与跨目录", isSelected: isAuto, tint: .green) {
+            dismiss()
             applyBridgeApprovalPreset(mode: .remote, autoApproveSafe: true)
-        } label: {
-            HStack {
-                Text("Auto · 仅拦截高危与跨目录")
-                if isAuto { Image(systemName: "checkmark") }
-            }
         }
-        Button {
+        CompactMenuRow("严格审批", subtitle: "非白名单均弹窗", isSelected: isStrict, tint: .orange) {
+            dismiss()
             applyBridgeApprovalPreset(mode: .remote, autoApproveSafe: false)
-        } label: {
-            HStack {
-                Text("严格审批 · 非白名单均弹窗")
-                if isStrict { Image(systemName: "checkmark") }
-            }
         }
-        Button {
+        CompactMenuRow("桌面模式", subtitle: "交回 Mac 处理", isSelected: isDesk, tint: .secondary) {
+            dismiss()
             applyBridgeApprovalPreset(mode: .desk)
-        } label: {
-            HStack {
-                Text("桌面模式 · 交回 Mac 处理")
-                if isDesk { Image(systemName: "checkmark") }
-            }
         }
     }
 
@@ -2109,6 +2545,8 @@ struct ConversationDetailView: View {
     @State private var showInlineQuota = false
     @State private var showProjectFiles = false
     @State private var showBubbleGallery = false
+    @State private var showRenameAlert = false
+    @State private var renameDraft = ""
     @State private var projectFilesTab: ProjectBrowserTab = .files
     @State private var showSkillPicker = false
     @State private var insertedSkill: SkillOption?
@@ -2550,9 +2988,10 @@ struct ConversationDetailView: View {
                     case .claude: .orange
                     default: .indigo
                     }
-                    Menu {
+                    CompactPopoverButton(arrowEdge: .bottom, width: 192) { dismiss, _ in
                         if modelOptions.isEmpty || activeModelSelection == nil {
-                            Button("重新获取模型") {
+                            CompactMenuRow("重新获取模型", systemImage: "arrow.clockwise", tint: modelPillTint) {
+                                dismiss()
                                 Task { await store.refreshModelsAndWorkspaces(force: true) }
                             }
                         }
@@ -2562,16 +3001,17 @@ struct ConversationDetailView: View {
                                 provider: conversation.effectiveProvider,
                                 usage: store.quotaUsage
                             )
-                            Button {
+                            let isSelected = activeModelSelection?.family.name == family.name
+                            CompactMenuRow(
+                                family.name,
+                                badge: exhausted ? "已用完" : nil,
+                                badgeTint: .orange,
+                                isSelected: isSelected,
+                                tint: modelPillTint
+                            ) {
                                 let picked = family.preferredOption(matchingEffort: activeModelSelection?.variant.effort)
                                 applyModelSelection(picked.id)
-                            } label: {
-                                HStack {
-                                    Text(exhausted ? "\(family.name)（额度已用完）" : family.name)
-                                    if activeModelSelection?.family.name == family.name {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
+                                dismiss()
                             }
                         }
                     } label: {
@@ -2591,18 +3031,21 @@ struct ConversationDetailView: View {
                     }
 
                     if let active = activeModelSelection, active.family.hasMultipleEfforts {
-                        Menu {
-                            if conversation.codexDesktop == true { Text("Fast 由电脑端控制") }
+                        CompactPopoverButton(arrowEdge: .bottom, width: 136) { dismiss, _ in
+                            if conversation.codexDesktop == true {
+                                CompactMenuSectionHeader("Fast 由电脑端控制")
+                            }
                             ForEach(active.family.variants) { variant in
-                                Button {
+                                let isFast = variant.effort.contains("Fast")
+                                CompactMenuRow(
+                                    variant.effort.isEmpty ? variant.option.label : variant.effort,
+                                    badge: isFast ? "高用量" : nil,
+                                    badgeTint: .purple,
+                                    isSelected: selectedModel == variant.option.id,
+                                    tint: .purple
+                                ) {
                                     applyModelSelection(variant.option.id)
-                                } label: {
-                                    HStack {
-                                        Text(variant.effort.isEmpty ? variant.option.label : variant.effort + (variant.effort.contains("Fast") ? "（用量更高）" : ""))
-                                        if selectedModel == variant.option.id {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
+                                    dismiss()
                                 }
                             }
                         } label: {
@@ -2691,25 +3134,27 @@ struct ConversationDetailView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 8) {
-                    Menu {
+                    CompactPopoverButton(
+                        arrowEdge: .bottom,
+                        width: 156,
+                        disabled: isSending || pendingImages.count >= 4
+                    ) { _, dismissThen in
                         if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                            Button {
-                                showCameraPicker = true
-                            } label: {
-                                Label("拍照上传", systemImage: "camera")
+                            CompactMenuRow("拍照上传", systemImage: "camera") {
+                                dismissThen { showCameraPicker = true }
                             }
                         }
-                        Button {
-                            screenshotsOnly = true
-                            showPhotoPicker = true
-                        } label: {
-                            Label("插入手机截图", systemImage: "iphone")
+                        CompactMenuRow("插入手机截图", systemImage: "iphone") {
+                            dismissThen {
+                                screenshotsOnly = true
+                                showPhotoPicker = true
+                            }
                         }
-                        Button {
-                            screenshotsOnly = false
-                            showPhotoPicker = true
-                        } label: {
-                            Label("从相册选择", systemImage: "photo.on.rectangle")
+                        CompactMenuRow("从相册选择", systemImage: "photo.on.rectangle") {
+                            dismissThen {
+                                screenshotsOnly = false
+                                showPhotoPicker = true
+                            }
                         }
                     } label: {
                         Image(systemName: "photo.on.rectangle.angled")
@@ -2718,7 +3163,6 @@ struct ConversationDetailView: View {
                             .frame(width: 36, height: 36)
                             .background(Color.indigo.opacity(0.1), in: Circle())
                     }
-                    .disabled(isSending || pendingImages.count >= 4)
                     .photosPicker(
                         isPresented: $showPhotoPicker,
                         selection: $photoPickerItems,
@@ -2870,19 +3314,27 @@ struct ConversationDetailView: View {
             .overlay(alignment: .top) { Divider().overlay(palette.hairline) }
         }
         .background(palette.canvas.ignoresSafeArea())
-        .navigationTitle(conversation.title)
+        .navigationTitle(liveConversation.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if liveConversation.codexDesktop == true {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button("连接原会话", systemImage: "link") { openDesktopSession(fork: false) }
-                        Button("分支续聊", systemImage: "arrow.triangle.branch") { confirmBranch = true }
+                    CompactPopoverButton(
+                        arrowEdge: .top,
+                        width: 152,
+                        disabled: openingThread || isSending
+                    ) { dismiss, dismissThen in
+                        CompactMenuRow("连接原会话", systemImage: "link") {
+                            dismiss()
+                            openDesktopSession(fork: false)
+                        }
+                        CompactMenuRow("分支续聊", systemImage: "arrow.triangle.branch") {
+                            dismissThen { confirmBranch = true }
+                        }
                     } label: {
                         Image(systemName: openingThread ? "hourglass" : "arrow.triangle.branch")
                     }
                     .accessibilityLabel("接管与分支续聊")
-                    .disabled(openingThread || isSending)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -2895,24 +3347,28 @@ struct ConversationDetailView: View {
                 .accessibilityLabel("聊天气泡装扮")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        projectFilesTab = .files
-                        showProjectFiles = true
-                    } label: {
-                        Label("查看项目文件", systemImage: "doc.text.magnifyingglass")
+                CompactPopoverButton(arrowEdge: .top, width: 170) { _, dismissThen in
+                    CompactMenuRow("查看项目文件", systemImage: "doc.text.magnifyingglass") {
+                        dismissThen {
+                            projectFilesTab = .files
+                            showProjectFiles = true
+                        }
                     }
-                    Button {
-                        projectFilesTab = .git
-                        showProjectFiles = true
-                    } label: {
-                        Label("查看 Git 提交记录", systemImage: "clock.arrow.circlepath")
+                    CompactMenuRow("查看 Git 提交记录", systemImage: "clock.arrow.circlepath") {
+                        dismissThen {
+                            projectFilesTab = .git
+                            showProjectFiles = true
+                        }
                     }
-                    Divider()
-                    Button {
-                        showBubbleGallery = true
-                    } label: {
-                        Label("聊天气泡装扮", systemImage: "paintpalette")
+                    CompactMenuDivider()
+                    CompactMenuRow("重命名会话…", systemImage: "pencil") {
+                        dismissThen {
+                            renameDraft = liveConversation.title
+                            showRenameAlert = true
+                        }
+                    }
+                    CompactMenuRow("聊天气泡装扮", systemImage: "paintpalette") {
+                        dismissThen { showBubbleGallery = true }
                     }
                 } label: {
                     Image(systemName: "doc.text.magnifyingglass")
@@ -2946,7 +3402,22 @@ struct ConversationDetailView: View {
             Text("复制已保存的上下文和当前草稿，不自动发送。原任务会继续运行，两个会话可能修改同一目录。")
         }
         .sheet(isPresented: $showProjectFiles) {
-            ProjectFilesSheet(store: store, initialPath: conversation.projectPath, initialTab: projectFilesTab)
+            ProjectFilesSheet(store: store, initialPath: liveConversation.projectPath, initialTab: projectFilesTab)
+        }
+        .alert("重命名会话", isPresented: $showRenameAlert) {
+            TextField("输入新标题", text: $renameDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let targetTitle = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !targetTitle.isEmpty else { return }
+                Task {
+                    let ok = await store.renameConversation(id: conversation.id, title: targetTitle)
+                    if !ok { actionError = store.lastError ?? "重命名失败，请检查电脑连接状态" }
+                }
+            }
+            .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("将同步更新电脑桌面端的会话名称。")
         }
         .sheet(isPresented: $showBubbleGallery) {
             ChatBubbleGallerySheet()
@@ -3893,7 +4364,7 @@ private struct CameraImagePicker: UIViewControllerRepresentable {
 private struct ExcerptNewConversationSheet: View {
     @Bindable var store: ApprovalStore
     let sourceConversation: ConversationSummary
-    let targetAnswer: TranscriptItem
+    let targetAnswer: TranscriptItem?
     let transcriptItems: [TranscriptItem]
     let selectedModel: String?
     let onCreated: (ConversationSummary) -> Void
@@ -3905,12 +4376,14 @@ private struct ExcerptNewConversationSheet: View {
     @State private var followUpPrompt = ""
     @State private var showFullExcerpt = false
     @State private var isCreating = false
+    @State private var isLoadingTranscript = false
+    @State private var loadedItems: [TranscriptItem]
     @State private var errorMessage: String?
 
     init(
         store: ApprovalStore,
         sourceConversation: ConversationSummary,
-        targetAnswer: TranscriptItem,
+        targetAnswer: TranscriptItem?,
         transcriptItems: [TranscriptItem],
         selectedModel: String?,
         onCreated: @escaping (ConversationSummary) -> Void
@@ -3921,6 +4394,7 @@ private struct ExcerptNewConversationSheet: View {
         self.transcriptItems = transcriptItems
         self.selectedModel = selectedModel
         self.onCreated = onCreated
+        _loadedItems = State(initialValue: transcriptItems)
         let baseTitle = sourceConversation.title.hasPrefix("分支 · ")
             ? sourceConversation.title
             : "分支 · \(sourceConversation.title)"
@@ -3929,16 +4403,20 @@ private struct ExcerptNewConversationSheet: View {
 
     private var excerptTurns: [(role: String, text: String)] {
         let upToTarget: ArraySlice<TranscriptItem>
-        if let idx = transcriptItems.firstIndex(where: { $0.id == targetAnswer.id }) {
-            upToTarget = transcriptItems[...idx]
+        if let targetAnswer {
+            if let idx = loadedItems.firstIndex(where: { $0.id == targetAnswer.id }) {
+                upToTarget = loadedItems[...idx]
+            } else {
+                upToTarget = [targetAnswer][...]
+            }
         } else {
-            upToTarget = [targetAnswer][...]
+            upToTarget = loadedItems[...]
         }
         let textTurns = upToTarget.filter {
             ($0.role == .user || $0.role == .assistant) && $0.kind == .text
         }
         let recent = Array(textTurns.suffix(4))
-        return recent.enumerated().compactMap { index, entry in
+        let extracted: [(role: String, text: String)] = recent.enumerated().compactMap { index, entry in
             let cleaned = cleanMessageForCopy(entry.text).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return nil }
             let isTarget = index == recent.count - 1
@@ -3946,9 +4424,20 @@ private struct ExcerptNewConversationSheet: View {
             let clipped = cleaned.count > limit ? String(cleaned.prefix(limit)) + "…" : cleaned
             return (entry.role == .user ? "用户" : "助手", clipped)
         }
+        if !extracted.isEmpty {
+            return extracted
+        }
+        if let preview = sourceConversation.lastMessagePreview?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preview.isEmpty {
+            return [("最近摘要", preview)]
+        }
+        return []
     }
 
     private var formattedExcerpt: String {
+        if excerptTurns.isEmpty {
+            return "[延续自会话「\(sourceConversation.title)」]"
+        }
         let body = excerptTurns
             .map { "\($0.role)：\($0.text)" }
             .joined(separator: "\n\n")
@@ -3996,10 +4485,19 @@ private struct ExcerptNewConversationSheet: View {
                             .textSelection(.enabled)
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "doc.text")
-                                .foregroundStyle(.indigo)
-                            Text("已自动摘录 \(excerptTurns.count) 条上下文（截至本条回答）")
-                                .font(.subheadline)
+                            if isLoadingTranscript {
+                                ProgressView().controlSize(.mini)
+                                Text("正在加载会话上下文…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Image(systemName: "doc.text")
+                                    .foregroundStyle(.indigo)
+                                Text(targetAnswer != nil
+                                     ? "已自动摘录 \(excerptTurns.count) 条上下文（截至本条回答）"
+                                     : "已自动摘录最近 \(excerptTurns.count) 条上下文")
+                                    .font(.subheadline)
+                            }
                         }
                     }
                 } footer: {
@@ -4014,8 +4512,16 @@ private struct ExcerptNewConversationSheet: View {
                     }
                 }
             }
-            .navigationTitle("从这里摘录开新会话")
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(targetAnswer != nil ? "从这里摘录开新会话" : "新开分支会话")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                guard targetAnswer == nil, loadedItems.isEmpty else { return }
+                isLoadingTranscript = true
+                await store.loadTranscript(conversationId: sourceConversation.id)
+                loadedItems = store.transcriptsByConversation[sourceConversation.id] ?? []
+                isLoadingTranscript = false
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
