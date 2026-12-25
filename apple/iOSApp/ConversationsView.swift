@@ -157,7 +157,7 @@ private func resolveModelSelection(id: String, in families: [ModelFamilyGroup]) 
 }
 
 private func formattedModelDisplayName(id: String, options: [ModelOption]) -> String {
-    if id.isEmpty { return "默认模型" }
+    if id.isEmpty { return "选择模型" }
     let families = groupModelFamilies(options)
     if let resolved = resolveModelSelection(id: id, in: families) {
         if resolved.family.hasMultipleEfforts && !resolved.variant.effort.isEmpty {
@@ -198,7 +198,7 @@ struct ConversationsView: View {
     @Environment(\.appUITheme) private var uiTheme
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var filter: ProviderFilter = .all
+    @AppStorage("selectedProviderFilter") private var selectedProviderFilterRaw = ProviderFilter.all.rawValue
     @State private var searchText = ""
     @AppStorage("groupByFolder") private var groupByFolder = true
     @AppStorage("pinnedConversationIds") private var pinnedIdsRaw = ""
@@ -225,6 +225,11 @@ struct ConversationsView: View {
 
     private var pendingActionCount: Int {
         store.pendingApprovals.count + store.pendingQuestions.count
+    }
+
+    private var filter: ProviderFilter {
+        get { ProviderFilter(rawValue: selectedProviderFilterRaw) ?? .all }
+        nonmutating set { selectedProviderFilterRaw = newValue.rawValue }
     }
 
     private var filterOptions: [ThemedProviderFilterOption] {
@@ -514,9 +519,13 @@ struct ConversationsView: View {
                     filter = .all
                 }
             }
-            .task(id: store.activeProfile?.id) {
-                filter = .all
+            .onChange(of: store.activeProfile?.id) { _, _ in
                 selectedBentoFolderId = nil
+            }
+            .task(id: store.activeProfile?.id) {
+                if let agent = AgentProvider(rawValue: filter.rawValue), !store.agents.enabled.contains(agent) {
+                    filter = .all
+                }
                 guard store.activeProfile != nil else { return }
                 // 切换设备即发起 HTTP 刷新，不等待实时连接建立。
                 async let stateTask: Void = store.refreshAll()
@@ -1195,14 +1204,14 @@ private struct NewConversationSheet: View {
                     Picker("模型", selection: Binding(
                         get: { resolved?.family.name ?? "" },
                         set: { newFamilyName in
-                            if newFamilyName.isEmpty {
-                                selectedModel = ""
-                            } else if let family = families.first(where: { $0.name == newFamilyName }) {
+                            if let family = families.first(where: { $0.name == newFamilyName }) {
                                 selectedModel = family.preferredOption(matchingEffort: resolved?.variant.effort).id
                             }
                         }
                     )) {
-                        Text("默认模型").tag("")
+                        if resolved == nil {
+                            Text(modelOptions.isEmpty ? "暂无模型" : "请选择模型").tag("").disabled(true)
+                        }
                         ForEach(families) { family in
                             let exhausted = isModelFamilyExhausted(
                                 familyName: family.name,
@@ -1213,6 +1222,11 @@ private struct NewConversationSheet: View {
                         }
                     }
 
+                    if modelOptions.isEmpty {
+                        Button("重新获取模型") {
+                            Task { await store.refreshModelsAndWorkspaces(force: true) }
+                        }
+                    }
                     if let activeFamily = resolved?.family, activeFamily.hasMultipleEfforts {
                         Picker("思考强度", selection: $selectedModel) {
                             ForEach(activeFamily.variants) { variant in
@@ -1363,11 +1377,15 @@ private struct NewConversationSheet: View {
             createError = "多个项目共用此目录，请选择归属或仅使用文件夹。"
             return
         }
+        guard let chosenModel = modelOptions.first(where: { $0.id == selectedModel })?.id else {
+            createError = "请先选择可用模型"
+            return
+        }
         let selection = projectSelection
         let host = store.activeProfile?.id
         isCreating = true
         createError = nil
-        ModelPreferenceStore.setLastModel(selectedModel, forProvider: provider)
+        ModelPreferenceStore.setLastModel(chosenModel, forProvider: provider)
         Task {
             guard host == store.activeProfile?.id else { isCreating = false; return }
             let result = await store.createConversationAndReturnId(
@@ -1376,7 +1394,7 @@ private struct NewConversationSheet: View {
                 provider: provider,
                 cwd: trimmedCwd.isEmpty ? nil : trimmedCwd,
                 sandbox: provider == .codex ? sandbox : nil,
-                model: selectedModel.isEmpty ? nil : selectedModel,
+                model: chosenModel,
                 target: provider == .claude ? "cli" : target.rawValue,
                 codexProject: selection
             )
@@ -1385,9 +1403,7 @@ private struct NewConversationSheet: View {
             if result.ok {
                 let targetConv: ConversationSummary?
                 if let newId = result.conversationId {
-                    if !selectedModel.isEmpty {
-                        ModelPreferenceStore.setModel(selectedModel, forConversation: newId)
-                    }
+                    ModelPreferenceStore.setModel(chosenModel, forConversation: newId)
                     targetConv = store.conversations.first(where: { $0.id == newId })
                         ?? ConversationSummary(
                             id: newId,
@@ -1921,6 +1937,7 @@ struct ConversationDetailView: View {
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
     @State private var showProjectFiles = false
+    @State private var showBubbleGallery = false
     @State private var projectFilesTab: ProjectBrowserTab = .files
     @State private var showSkillPicker = false
     @State private var insertedSkill: SkillOption?
@@ -1993,22 +2010,17 @@ struct ConversationDetailView: View {
     }
 
     private var selectedFamilyLabel: String {
-        if selectedModel.isEmpty { return "默认模型" }
-        return activeModelSelection?.family.name
-            ?? modelOptions.first(where: { $0.id == selectedModel })?.label
-            ?? selectedModel
+        if modelOptions.isEmpty { return "刷新模型" }
+        if selectedModel.isEmpty { return "选择模型" }
+        return activeModelSelection?.family.name ?? "请重选模型"
     }
 
     private func applyModelSelection(_ newModelId: String) {
-        guard newModelId != selectedModel else { return }
+        guard !newModelId.isEmpty, newModelId != selectedModel else { return }
         selectedModel = newModelId
         ModelPreferenceStore.setModel(newModelId, forConversation: conversation.id)
-        if !newModelId.isEmpty {
-            ModelPreferenceStore.setLastModel(newModelId, forProvider: conversation.effectiveProvider)
-        }
-        let noticeText = newModelId.isEmpty
-            ? "已恢复默认模型"
-            : "已切换模型为 \(formattedModelDisplayName(id: newModelId, options: modelOptions))"
+        ModelPreferenceStore.setLastModel(newModelId, forProvider: conversation.effectiveProvider)
+        let noticeText = "已切换模型为 \(formattedModelDisplayName(id: newModelId, options: modelOptions))"
         store.appendLocalNotice(conversationId: conversation.id, text: noticeText)
         scrollToBottomTrigger += 1
     }
@@ -2035,6 +2047,9 @@ struct ConversationDetailView: View {
                 draftStore.setText(draft.text, hostId: host, conversationId: result.id)
                 draftStore.appendImages(draft.images, hostId: host, conversationId: result.id)
             }
+            if activeModelSelection != nil {
+                ModelPreferenceStore.setModel(selectedModel, forConversation: result.id)
+            }
             branch = result
         }
     }
@@ -2045,9 +2060,13 @@ struct ConversationDetailView: View {
         let text = continueOnly ? "请从上次停止的地方继续。" : currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let imagesToSend = continueOnly ? [] : pendingImages
         guard !text.isEmpty || !imagesToSend.isEmpty, !isSending, store.canAttemptSend else { return }
+        guard let modelToUse = activeModelSelection?.variant.option.id else {
+            actionError = modelOptions.isEmpty ? "未获取到模型，请点击刷新模型" : "请先选择可用模型"
+            return
+        }
+        ModelPreferenceStore.setModel(modelToUse, forConversation: snapshotConv)
         draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
         actionError = nil
-        let modelToUse = selectedModel.isEmpty ? nil : selectedModel
         let expectedTurn = mode == .takeover ? takeoverTurn : nil
         Task {
             var uploaded: [TranscriptImage] = []
@@ -2345,12 +2364,9 @@ struct ConversationDetailView: View {
                     default: .indigo
                     }
                     Menu {
-                        Button {
-                            applyModelSelection("")
-                        } label: {
-                            HStack {
-                                Text("默认模型")
-                                if selectedModel.isEmpty { Image(systemName: "checkmark") }
+                        if modelOptions.isEmpty || activeModelSelection == nil {
+                            Button("重新获取模型") {
+                                Task { await store.refreshModelsAndWorkspaces(force: true) }
                             }
                         }
                         ForEach(modelFamilies) { family in
@@ -2628,6 +2644,15 @@ struct ConversationDetailView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showBubbleGallery = true
+                } label: {
+                    Image(systemName: "paintpalette")
+                        .symbolRenderingMode(.hierarchical)
+                }
+                .accessibilityLabel("聊天气泡装扮")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
                         projectFilesTab = .files
@@ -2640,6 +2665,12 @@ struct ConversationDetailView: View {
                         showProjectFiles = true
                     } label: {
                         Label("查看 Git 提交记录", systemImage: "clock.arrow.circlepath")
+                    }
+                    Divider()
+                    Button {
+                        showBubbleGallery = true
+                    } label: {
+                        Label("聊天气泡装扮", systemImage: "paintpalette")
                     }
                 } label: {
                     Image(systemName: "doc.text.magnifyingglass")
@@ -2674,6 +2705,9 @@ struct ConversationDetailView: View {
         }
         .sheet(isPresented: $showProjectFiles) {
             ProjectFilesSheet(store: store, initialPath: conversation.projectPath, initialTab: projectFilesTab)
+        }
+        .sheet(isPresented: $showBubbleGallery) {
+            ChatBubbleGallerySheet()
         }
         .sheet(isPresented: $showSkillPicker) {
             SkillPickerSheet(store: store, provider: conversation.effectiveProvider) { skill in
@@ -2717,7 +2751,13 @@ struct ConversationDetailView: View {
             .presentationDetents([.medium, .large])
         }
         .task(id: conversation.id) {
-            selectedModel = ModelPreferenceStore.model(forConversation: conversation.id)
+            let saved = ModelPreferenceStore.model(forConversation: conversation.id)
+            selectedModel = saved.isEmpty
+                ? ModelPreferenceStore.lastModel(forProvider: conversation.effectiveProvider)
+                : saved
+            if conversation.effectiveProvider == .codex && conversation.codexDesktop != false && selectedModel.hasSuffix(":fast") {
+                selectedModel.removeLast(5)
+            }
             if store.quotaUsage == nil {
                 Task { await store.refreshQuota() }
             }
@@ -3293,6 +3333,8 @@ struct TranscriptItemRow: View, @MainActor Equatable {
     var branchTarget: TranscriptItem? = nil
     @Environment(\.appUITheme) private var uiTheme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.userBubbleStyle) private var userBubbleStyle
+    @Environment(\.assistantBubbleStyle) private var assistantBubbleStyle
     @State private var isExpanded = false
 
     private var palette: ThemePalette {
@@ -3405,31 +3447,22 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                                 .contextMenu { messageContextMenu }
                         }
                         if hasVisibleText {
-                            VStack(alignment: .trailing, spacing: 5) {
-                                MarkdownMessageView(text: displayText, isUser: true)
-                                    .equatable()
-                                if isLongMessage {
-                                    Button(isExpanded ? "收起" : "展开全文") {
-                                        isExpanded.toggle()
+                            StyledChatBubble(style: userBubbleStyle, role: .user, palette: palette) { appearance in
+                                VStack(alignment: .trailing, spacing: 5) {
+                                    MarkdownMessageView(text: displayText, isUser: true, ink: appearance.ink)
+                                        .equatable()
+                                    if isLongMessage {
+                                        Button(isExpanded ? "收起" : "展开全文") {
+                                            isExpanded.toggle()
+                                        }
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(appearance.ink.accent)
                                     }
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(.white.opacity(0.9))
+                                    Text(item.timestamp, style: .time)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(appearance.ink.secondary)
                                 }
-                                Text(item.timestamp, style: .time)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.white.opacity(0.75))
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(
-                                LinearGradient(
-                                    colors: [palette.userBubbleStart, palette.userBubbleEnd],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            )
-                            .shadow(color: palette.accent.opacity(palette.isDark ? 0.24 : 0.16), radius: 4, y: 2)
                             .contextMenu {
                                 messageContextMenu
                             }
@@ -3449,28 +3482,22 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                                 .contextMenu { messageContextMenu }
                         }
                         if hasVisibleText {
-                            VStack(alignment: .leading, spacing: 5) {
-                                MarkdownMessageView(text: displayText, isUser: false)
-                                    .equatable()
-                                if isLongMessage {
-                                    Button(isExpanded ? "收起" : "展开全文") {
-                                        isExpanded.toggle()
+                            StyledChatBubble(style: assistantBubbleStyle, role: .assistant, palette: palette) { appearance in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    MarkdownMessageView(text: displayText, isUser: false, ink: appearance.ink)
+                                        .equatable()
+                                    if isLongMessage {
+                                        Button(isExpanded ? "收起" : "展开全文") {
+                                            isExpanded.toggle()
+                                        }
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(appearance.ink.accent)
                                     }
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(palette.accent)
+                                    Text(item.timestamp, style: .time)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(appearance.ink.secondary)
                                 }
-                                Text(item.timestamp, style: .time)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.tertiary)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(palette.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(palette.border, lineWidth: 0.8)
-                            )
-                            .shadow(color: palette.shadow, radius: 4, y: 1)
                             .contextMenu {
                                 messageContextMenu
                             }

@@ -224,6 +224,8 @@ extension EnvironmentValues {
 enum ThemeStorageKeys {
     static let uiTheme = "appUITheme"
     static let appearanceMode = "appAppearanceMode"
+    static let userBubbleStyle = "chatUserBubbleStyle"
+    static let assistantBubbleStyle = "chatAssistantBubbleStyle"
 }
 
 // MARK: - Theme Preview Mini-Card (for Settings)

@@ -72,6 +72,8 @@ struct RootTabView: View {
     @State private var selectedTab = 0
     @AppStorage(ThemeStorageKeys.uiTheme) private var uiThemeRaw = AppUITheme.modularCards.rawValue
     @AppStorage(ThemeStorageKeys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.system.rawValue
+    @AppStorage(ThemeStorageKeys.userBubbleStyle) private var userBubbleRaw = ChatBubbleStyle.classic.rawValue
+    @AppStorage(ThemeStorageKeys.assistantBubbleStyle) private var assistantBubbleRaw = ChatBubbleStyle.classic.rawValue
     @Environment(\.colorScheme) private var systemColorScheme
 
     private var uiTheme: AppUITheme {
@@ -80,6 +82,14 @@ struct RootTabView: View {
 
     private var appearanceMode: AppAppearanceMode {
         AppAppearanceMode(rawValue: appearanceModeRaw) ?? .system
+    }
+
+    private var userBubbleStyle: ChatBubbleStyle {
+        ChatBubbleStyle(rawValue: userBubbleRaw) ?? .classic
+    }
+
+    private var assistantBubbleStyle: ChatBubbleStyle {
+        ChatBubbleStyle(rawValue: assistantBubbleRaw) ?? .classic
     }
 
     private var effectiveColorScheme: ColorScheme {
@@ -113,6 +123,8 @@ struct RootTabView: View {
         .tint(palette.accent)
         .environment(\.appUITheme, uiTheme)
         .environment(\.appAppearanceMode, appearanceMode)
+        .environment(\.userBubbleStyle, userBubbleStyle)
+        .environment(\.assistantBubbleStyle, assistantBubbleStyle)
         .preferredColorScheme(appearanceMode.colorScheme)
     }
 }

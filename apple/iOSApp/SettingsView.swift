@@ -9,9 +9,12 @@ struct SettingsView: View {
 
     @AppStorage(ThemeStorageKeys.uiTheme) private var uiThemeRaw = AppUITheme.modularCards.rawValue
     @AppStorage(ThemeStorageKeys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.system.rawValue
+    @AppStorage(ThemeStorageKeys.userBubbleStyle) private var userBubbleRaw = ChatBubbleStyle.classic.rawValue
+    @AppStorage(ThemeStorageKeys.assistantBubbleStyle) private var assistantBubbleRaw = ChatBubbleStyle.classic.rawValue
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showPairingSheet = false
+    @State private var showBubbleGallery = false
     @State private var editingNetworkProfile: HostProfile?
 
     private var selectedTheme: AppUITheme {
@@ -20,6 +23,14 @@ struct SettingsView: View {
 
     private var selectedAppearance: AppAppearanceMode {
         AppAppearanceMode(rawValue: appearanceModeRaw) ?? .system
+    }
+
+    private var selectedUserBubble: ChatBubbleStyle {
+        ChatBubbleStyle(rawValue: userBubbleRaw) ?? .classic
+    }
+
+    private var selectedAssistantBubble: ChatBubbleStyle {
+        ChatBubbleStyle(rawValue: assistantBubbleRaw) ?? .classic
     }
 
     private var palette: ThemePalette {
@@ -65,10 +76,45 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .padding(.vertical, 2)
+
+                    Button {
+                        showBubbleGallery = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "paintpalette.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color(red: 0.96, green: 0.56, blue: 0.72), Color(red: 0.48, green: 0.64, blue: 0.98)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("聊天气泡装扮")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("我：\(selectedUserBubble.title) · AI：\(selectedAssistantBubble.title)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 } header: {
                     Text("外观与主题")
                 } footer: {
-                    Text("三套主题均支持浅色与夜间暗黑模式，切换后立即生效。")
+                    Text("三套主题与 15 款聊天气泡均支持浅色和暗黑模式，切换后立即生效。")
                 }
 
                 Section("已绑定设备") {
@@ -253,6 +299,9 @@ struct SettingsView: View {
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showPairingSheet) {
                 PairingSheetView(store: store, discovery: discovery)
+            }
+            .sheet(isPresented: $showBubbleGallery) {
+                ChatBubbleGallerySheet()
             }
             .sheet(item: $editingNetworkProfile) { profile in
                 HostNetworkSettingsSheet(profile: profile) { updated in

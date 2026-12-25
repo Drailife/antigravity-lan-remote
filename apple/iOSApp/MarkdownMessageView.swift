@@ -62,13 +62,19 @@ private final class MarkdownParseCache {
 struct MarkdownMessageView: View, @MainActor Equatable {
     let text: String
     let isUser: Bool
+    var ink: ChatBubbleInk? = nil
+
+    private var resolvedInk: ChatBubbleInk {
+        ink ?? .standard(isUser: isUser)
+    }
 
     static func == (lhs: MarkdownMessageView, rhs: MarkdownMessageView) -> Bool {
-        lhs.text == rhs.text && lhs.isUser == rhs.isUser
+        lhs.text == rhs.text && lhs.isUser == rhs.isUser && lhs.ink == rhs.ink
     }
 
     var body: some View {
         let blocks = MarkdownParseCache.shared.blocks(for: text)
+        let tone = resolvedInk
         VStack(alignment: .leading, spacing: 5) {
             ForEach(blocks) { block in
                 switch block {
@@ -76,15 +82,15 @@ struct MarkdownMessageView: View, @MainActor Equatable {
                     Text(MarkdownParseCache.shared.inline(for: headingText))
                         .font(headingFont(level))
                         .fontWeight(.bold)
-                        .foregroundStyle(isUser ? Color.white : Color.primary)
+                        .foregroundStyle(tone.primary)
                         .padding(.top, level == 1 ? 3 : 1)
                         .textSelection(.enabled)
 
                 case let .paragraph(_, bodyText):
                     Text(MarkdownParseCache.shared.inline(for: bodyText))
                         .font(.system(size: 13.5))
-                        .foregroundStyle(isUser ? Color.white : Color.primary)
-                        .tint(isUser ? Color.white : Color.accentColor)
+                        .foregroundStyle(tone.primary)
+                        .tint(tone.accent)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
 
@@ -92,12 +98,12 @@ struct MarkdownMessageView: View, @MainActor Equatable {
                     HStack(alignment: .top, spacing: 5) {
                         Text(marker)
                             .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(isUser ? Color.white.opacity(0.85) : Color.accentColor)
+                            .foregroundStyle(tone.usesLightInk ? tone.primary.opacity(0.85) : tone.accent)
                             .frame(minWidth: marker == "•" ? 9 : 16, alignment: .leading)
                         Text(MarkdownParseCache.shared.inline(for: bodyText))
                             .font(.system(size: 13.5))
-                            .foregroundStyle(isUser ? Color.white : Color.primary)
-                            .tint(isUser ? Color.white : Color.accentColor)
+                            .foregroundStyle(tone.primary)
+                            .tint(tone.accent)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
@@ -105,18 +111,18 @@ struct MarkdownMessageView: View, @MainActor Equatable {
                 case let .quote(_, quoteText):
                     HStack(spacing: 7) {
                         RoundedRectangle(cornerRadius: 2)
-                            .fill(isUser ? Color.white.opacity(0.6) : Color.accentColor.opacity(0.75))
+                            .fill(tone.quoteBar)
                             .frame(width: 2.5)
                         Text(MarkdownParseCache.shared.inline(for: quoteText))
                             .font(.system(size: 13))
-                            .foregroundStyle(isUser ? Color.white.opacity(0.9) : Color.secondary)
+                            .foregroundStyle(tone.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
                     .padding(.vertical, 2.5)
                     .padding(.horizontal, 6)
                     .background(
-                        (isUser ? Color.white.opacity(0.1) : Color.secondary.opacity(0.08)),
+                        tone.quoteFill,
                         in: RoundedRectangle(cornerRadius: 6)
                     )
 
@@ -124,11 +130,11 @@ struct MarkdownMessageView: View, @MainActor Equatable {
                     CodeBlockCard(language: language, content: content)
 
                 case let .table(_, table):
-                    MarkdownTableView(table: table, isUser: isUser)
+                    MarkdownTableView(table: table, isUser: isUser, customInk: tone)
 
                 case .divider:
                     Divider()
-                        .overlay(isUser ? Color.white.opacity(0.25) : Color.secondary.opacity(0.25))
+                        .overlay(tone.divider)
                         .padding(.vertical, 1)
                 }
             }
@@ -147,13 +153,15 @@ struct MarkdownMessageView: View, @MainActor Equatable {
 private struct MarkdownTableView: View {
     let table: MarkdownTable
     let isUser: Bool
+    var customInk: ChatBubbleInk? = nil
     @ScaledMetric(relativeTo: .footnote) private var fontSize: CGFloat = 13
     @State private var page = 0
     @State private var viewport: CGFloat = 0
     private let pageSize = 20
 
-    private var ink: Color { isUser ? .white : .primary }
-    private var rule: Color { ink.opacity(isUser ? 0.25 : 0.13) }
+    private var tone: ChatBubbleInk { customInk ?? .standard(isUser: isUser) }
+    private var ink: Color { tone.primary }
+    private var rule: Color { tone.tableRule }
 
     // 只测量当前页，避免展开长消息时一次创建整张表的富文本视图。
     private func widths(for rows: ArraySlice<[String]>) -> [CGFloat] {
@@ -193,7 +201,7 @@ private struct MarkdownTableView: View {
             ScrollView(.horizontal) {
                 VStack(spacing: 0) {
                     row(table.header, widths: widths, header: true)
-                        .background(isUser ? Color.white.opacity(0.18) : Color.indigo.opacity(0.1))
+                        .background(tone.tableHeaderFill)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(rows.indices, id: \.self) { index in
                         Rectangle().fill(rule).frame(height: 0.5)
@@ -254,7 +262,7 @@ private struct MarkdownTableView: View {
                 Text(MarkdownParseCache.shared.inline(for: text))
                     .font(.system(size: fontSize, weight: header ? .semibold : .regular))
                     .foregroundStyle(ink)
-                    .tint(isUser ? .white : .accentColor)
+                    .tint(tone.accent)
                     .multilineTextAlignment(alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
