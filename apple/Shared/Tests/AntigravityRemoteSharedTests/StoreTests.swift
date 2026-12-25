@@ -49,8 +49,9 @@ import Testing
 
 @MainActor @Test func concurrentDecisionsAndConflict() async throws {
     for conflict in [false, true] {
-        let terminal = approvalJSON.replacingOccurrences(of: #""pending""#, with: #""approved""#)
+        let terminal = approvalJSON.replacingOccurrences(of: #""status":"pending""#, with: #""status":"approved","decision":"allow""#)
         let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
         let http = MockHTTP { req in
             if req.url?.path.hasSuffix("/decision") == true {
                 for await _ in gate.stream { break }
@@ -67,18 +68,125 @@ import Testing
         let a = try fixture(ApprovalRequest.self, approvalJSON)
         store.apply(event: .approvalRequested(a))
         let first = Task { await store.decide(approvalId: "a", decision: .allow) }
-        try await eventually { store.inFlightApprovalIds.contains("a") }
-        let duplicate = Task { await store.decide(approvalId: "a", decision: .deny) }
+        try await eventually { await http.requests.contains { $0.httpMethod == "POST" } }
+        let duplicate = Task { await store.decideDetailed(approvalId: "a", decision: .allow) }
+        let opposite = Task { await store.decide(approvalId: "a", decision: .deny) }
         await Task.yield()
         gate.continuation.yield(())
         gate.continuation.finish()
         #expect(await first.value)
-        #expect(await duplicate.value)
+        let duplicateOutcome = await duplicate.value
+        #expect(duplicateOutcome == .applied || duplicateOutcome == .alreadyApplied)
+        #expect(await !opposite.value)
         #expect(await http.requests.filter { $0.url?.path.hasSuffix("/decision") == true }.count == 1)
         #expect(store.pendingApprovals.isEmpty && store.inFlightApprovalIds.isEmpty)
-        #expect(store.lastError == nil)
+        #expect(store.recentApprovals.first?.decision == .allow)
+        #expect(store.lastError?.contains("允许") == true)
+        #expect(await store.decideDetailed(approvalId: "a", decision: .allow) == .alreadyApplied)
         store.disconnect()
     }
+}
+
+@MainActor @Test func approvalConflictsRequireMatchingConfirmedDecision() async throws {
+    let cases: [(ApprovalStatus?, ApprovalDecision?, ApprovalDecision, Bool, String?)] = [
+        (.denied, .deny, .deny, true, nil),
+        (.denied, .deny, .allow, false, "拒绝"),
+        (.expired, .ask, .ask, false, "超时"),
+        (.approved, nil, .allow, false, "无法确认"),
+        (nil, nil, .allow, false, "无法确认"),
+    ]
+    let pending = try fixture(ApprovalRequest.self, approvalJSON)
+    for (status, decision, submitted, accepted, message) in cases {
+        var terminal = pending
+        terminal.status = status ?? .pending
+        terminal.decision = decision
+        let recent = try String(decoding: BridgeCoding.encoder().encode(status == nil ? [] : [terminal]), as: UTF8.self)
+        let http = MockHTTP { request in
+            if request.httpMethod == "POST" {
+                return (409, #"{"error":{"code":"APPROVAL_ALREADY_RESOLVED","message":"done"}}"#)
+            }
+            #expect(request.url?.query() == "status=recent")
+            return (200, #"{"approvals":\#(recent)}"#)
+        }
+        let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+            LanBridgeClient(profile: p, platform: platform, httpTransport: http, wsTransportFactory: { MockSocket() })
+        })
+        store.connect(profile: testProfile)
+        defer { store.disconnect() }
+        var notifications: [String] = []
+        store.onApprovalResolved = { notifications.append($0) }
+        store.apply(event: .approvalRequested(pending))
+
+        let expected: ApprovalDecisionOutcome = accepted ? .alreadyApplied : .conflict(status: status, decision: decision)
+        #expect(await store.decideDetailed(approvalId: pending.id, decision: submitted) == expected)
+        #expect(store.pendingApprovals.isEmpty)
+        #expect(store.recentApprovals == (status == nil ? [] : [terminal]))
+        #expect(notifications == [pending.id])
+        if let message { #expect(store.lastError?.contains(message) == true) } else { #expect(store.lastError == nil) }
+        #expect(await store.decide(approvalId: pending.id, decision: submitted) == accepted)
+        #expect(await http.requests.map(\.httpMethod) == ["POST", "GET"])
+    }
+}
+
+@MainActor @Test func websocketResolutionConfirmsConflictWhenRecentHistoryIsUnavailable() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let http = MockHTTP { request in
+        if request.httpMethod == "POST" {
+            return (409, #"{"error":{"code":"APPROVAL_ALREADY_RESOLVED","message":"done"}}"#)
+        }
+        for await _ in gate.stream { break }
+        throw URLError(.timedOut)
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+        LanBridgeClient(profile: p, platform: platform, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    defer { store.disconnect() }
+    let pending = try fixture(ApprovalRequest.self, approvalJSON)
+    store.apply(event: .approvalRequested(pending))
+    var notifications: [String] = []
+    store.onApprovalResolved = { notifications.append($0) }
+    let submit = Task { await store.decideDetailed(approvalId: pending.id, decision: .allow) }
+    try await eventually { await http.requests.contains { $0.httpMethod == "GET" } }
+    #expect(store.pendingApprovals.isEmpty)
+    store.apply(event: .approvalResolved(.init(id: pending.id, status: .approved, decision: .allow, resolvedBy: "watch")))
+    gate.continuation.finish()
+
+    #expect(await submit.value == .alreadyApplied)
+    #expect(store.recentApprovals.first?.resolvedBy == "watch")
+    #expect(notifications == [pending.id])
+    #expect(store.lastError == nil)
+}
+
+@MainActor @Test func ruleUpdatesSendTopLevelFieldsWithoutOverwritingProjectOverrides() async throws {
+    let serverJSON = rulesJSON.replacingOccurrences(of: #"{"denyCommandPatterns":["x"]}"#,
+        with: #"{"denyCommandPatterns":["mac-only"],"autoApproveSafe":true,"readOnlyTools":[]}"#)
+    let http = MockHTTP { _ in (200, serverJSON) }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+        LanBridgeClient(profile: p, platform: platform, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    defer { store.disconnect() }
+    let editedRules = try fixture(ApprovalRules.self, rulesJSON)
+    #expect(await store.saveRules(editedRules))
+    #expect(await store.setAutoApproveSafe(false))
+    #expect(await store.setRespectHostTurboMode(false))
+    #expect(store.rules?.projectOverrides["p"] == ProjectRuleOverride(
+        autoApproveSafe: true, readOnlyTools: [], denyCommandPatterns: ["mac-only"]
+    ))
+    let bodies = try await http.requests.map { request in
+        #expect(request.httpMethod == "PUT")
+        #expect(request.url?.path == "/api/v1/rules")
+        return try BridgeCoding.decoder().decode([String: JSONValue].self, from: #require(request.httpBody))
+    }
+    #expect(bodies == [
+        ["autoAllowReadOnly": .bool(true), "respectHostTurboMode": .bool(true), "autoApproveSafe": .bool(false),
+         "readOnlyTools": .array([]), "allowCommandPatterns": .array([]), "denyCommandPatterns": .array([]),
+         "highRiskPatterns": .array([])],
+        ["autoApproveSafe": .bool(false)],
+        ["respectHostTurboMode": .bool(false)],
+    ])
 }
 
 @MainActor @Test func profilePersistenceAndDiscoveryMetadata() async throws {
@@ -131,6 +239,151 @@ import Testing
         store.disconnect()
         #expect(store.stoppedByUser.isEmpty)
     }
+}
+
+@MainActor @Test func lateTranscriptPagePreservesLiveOrderAndVersions() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let timestamp = Date(timeIntervalSince1970: 100)
+    func item(_ id: String, text: String? = nil) -> TranscriptItem {
+        TranscriptItem(id: id, conversationId: "c", role: .assistant, kind: .text,
+                       text: text ?? id, timestamp: timestamp)
+    }
+    let page = [item("first"), item("existing", text: "stale"), item("second"), item("overlap", text: "stale")]
+    let pageJSON = try String(decoding: BridgeCoding.encoder().encode(page), as: UTF8.self)
+    let http = MockHTTP { _ in
+        for await _ in gate.stream { break }
+        return (200, #"{"conversationId":"c","items":\#(pageJSON)}"#)
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+        LanBridgeClient(profile: p, platform: platform, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    defer { store.disconnect() }
+    func delta(_ items: [TranscriptItem]) {
+        store.apply(event: .transcriptDelta(.init(conversationId: "c", items: items)))
+    }
+    delta([item("existing")])
+    let load = Task { await store.loadTranscript(conversationId: "c") }
+    try await eventually { await http.requests.count == 1 }
+    delta([item("existing"), item("overlap"), item("live-z"), item("live-a")])
+    delta([item("live-z", text: "updated")])
+    #expect(store.transcriptsByConversation["c"]?.map(\.id) == ["existing", "overlap", "live-z", "live-a"])
+    gate.continuation.finish()
+    await load.value
+
+    #expect(store.transcriptsByConversation["c"] == [
+        item("first"), item("existing"), item("second"), item("overlap"), item("live-z", text: "updated"), item("live-a"),
+    ])
+}
+
+@MainActor @Test func overlappingOlderPageKeepsLiveVersions() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let http = MockHTTP { request in
+        let prefix: String
+        if request.url?.query()?.contains("beforeEventId") == true {
+            for await _ in gate.stream { break }
+            prefix = [0, 9].map { itemJSON.replacingOccurrences(of: #""i""#, with: "\"\($0)\"") }.joined(separator: ",")
+        } else {
+            prefix = (9..<90).map { itemJSON.replacingOccurrences(of: #""i""#, with: "\"\($0)\"") }.joined(separator: ",")
+        }
+        return (200, #"{"conversationId":"c","items":[\#(prefix)]}"#)
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+        LanBridgeClient(profile: p, platform: platform, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    defer { store.disconnect() }
+    await store.loadTranscript(conversationId: "c")
+    #expect(store.olderCursor["c"] == "10")
+    let load = Task { await store.loadOlderTranscript(conversationId: "c") }
+    try await eventually { await http.requests.count == 2 }
+    var live = try fixture(TranscriptItem.self, itemJSON)
+    live.id = "9"
+    live.text = "now complete"
+    store.apply(event: .transcriptDelta(.init(conversationId: "c", items: [live])))
+    gate.continuation.finish()
+    await load.value
+
+    let transcript = try #require(store.transcriptsByConversation["c"])
+    #expect(transcript.map(\.id) == ["0"] + (9..<90).map(String.init))
+    #expect(transcript[1] == live)
+}
+
+@MainActor @Test func snapshotRestoresActiveTranscriptSubscriptionsAfterForegroundRecovery() async throws {
+    let sockets = [MockSocket(), MockSocket()]
+    let pool = SocketPool(sockets)
+    let http = MockHTTP { request in
+        switch request.url?.path {
+        case "/api/v1/approvals": return (200, #"{"approvals":[]}"#)
+        case "/api/v1/rules": return (200, rulesJSON)
+        case "/api/v1/devices": return (200, #"{"devices":[]}"#)
+        case "/api/v1/conversations/c/transcript": return (200, #"{"conversationId":"c","items":[]}"#)
+        default: return (200, "{}")
+        }
+    }
+    let bridge = LanBridgeClient(profile: testProfile, httpTransport: http, wsTransportFactory: { pool.next() })
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { _, _ in bridge })
+    store.connect(profile: testProfile)
+    defer { store.disconnect() }
+    await store.subscribeTranscript(conversationId: "c")
+    try await eventually { await sockets[0].hasCommand("subscribe") }
+    await bridge.disconnect()
+    try await eventually { store.connectionState == .disconnected }
+    store.handleAppDidBecomeActive()
+    try await eventually { await !sockets[1].requests.isEmpty }
+    let snapshot = #"{"mode":"remote","hostName":"Mac","pendingApprovals":[],"conversations":[]}"#
+    sockets[1].incoming.continuation.yield(#"{"type":"snapshot","seq":1,"payload":\#(snapshot)}"#)
+    try await eventually { await sockets[1].hasCommand("subscribe") }
+    sockets[1].incoming.continuation.yield(#"{"type":"snapshot","seq":2,"payload":\#(snapshot)}"#)
+    sockets[1].incoming.continuation.yield(#"{"type":"transcript.delta","seq":3,"payload":{"conversationId":"c","items":[\#(itemJSON)]}}"#)
+    try await eventually {
+        let transcriptRequests = await http.requests.filter { $0.url?.path.hasSuffix("/transcript") == true }
+        return store.transcriptsByConversation["c"]?.first?.id == "i" && transcriptRequests.count == 2
+    }
+    #expect(await sockets[1].commands.count == 1)
+}
+
+@MainActor @Test func approvalSnapshotAndRefreshRemoveNotificationsForDisappearedApprovals() async throws {
+    let first = try fixture(ApprovalRequest.self, approvalJSON)
+    var other = first
+    other.id = "still-pending"
+    let remaining = other
+    let recent = try String(decoding: BridgeCoding.encoder().encode([remaining]), as: UTF8.self)
+    let http = MockHTTP { request in
+        switch request.url?.path {
+        case "/api/v1/approvals":
+            return request.url?.query() == "status=pending" ? (200, #"{"approvals":\#(recent)}"#) : (200, #"{"approvals":[]}"#)
+        case "/api/v1/conversations": return (200, #"{"conversations":[]}"#)
+        case "/api/v1/status":
+            return (200, #"{"mode":"remote","hostName":"Mac","bridgeId":"b","onlineDeviceCount":1,"pendingApprovalCount":1,"activeConversationCount":0}"#)
+        case "/api/v1/rules": return (200, rulesJSON)
+        case "/api/v1/devices": return (200, #"{"devices":[]}"#)
+        default: return (200, "{}")
+        }
+    }
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+        LanBridgeClient(profile: p, platform: platform, httpTransport: http, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+    defer { store.disconnect() }
+    var resolved: [String] = []
+    store.onApprovalResolved = { resolved.append($0) }
+    store.apply(event: .approvalRequested(first))
+    store.apply(event: .approvalRequested(remaining))
+    let snapshot = ServerEvent.snapshot(.init(mode: .remote, hostName: "Mac", pendingApprovals: [remaining], conversations: []))
+    store.apply(event: snapshot)
+    store.apply(event: snapshot)
+    #expect(resolved == [first.id])
+
+    var next = first
+    next.id = "offline-resolution"
+    store.apply(event: .approvalRequested(next))
+    await store.refreshAll()
+    await store.refreshAll()
+    #expect(store.pendingApprovals == [remaining])
+    #expect(resolved == [first.id, next.id])
 }
 
 @Test func completedAnswerCollapsesOnlyItsOwnProgress() {

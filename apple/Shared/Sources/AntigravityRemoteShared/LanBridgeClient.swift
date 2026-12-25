@@ -228,7 +228,15 @@ public actor LanBridgeClient {
 
     public func fetchRules() async throws -> ApprovalRules { try await get(["rules"]) }
     public func updateRules(_ rules: ApprovalRules) async throws -> ApprovalRules {
-        let result = try await data("PUT", ["rules"], body: BridgeCoding.encoder().encode(rules))
+        try await putRules(rules)
+    }
+
+    public func updateRulesPatch(_ patch: ApprovalRulesPatch) async throws -> ApprovalRules {
+        try await putRules(patch)
+    }
+
+    private func putRules(_ update: some Encodable) async throws -> ApprovalRules {
+        let result = try await data("PUT", ["rules"], body: BridgeCoding.encoder().encode(update))
         return try BridgeCoding.decoder().decode(ApprovalRules.self, from: result)
     }
 

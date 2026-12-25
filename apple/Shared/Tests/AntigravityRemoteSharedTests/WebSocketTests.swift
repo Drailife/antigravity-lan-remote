@@ -65,6 +65,53 @@ func eventually(isolation: isolated (any Actor)? = #isolation, _ check: () async
     #expect(await sockets[2].closed)
 }
 
+@Test func terminatingEventConsumerRetainsSubscriptionsUntilExplicitDisconnect() async throws {
+    let sockets = [MockSocket(), MockSocket(), MockSocket()]
+    let pool = SocketPool(sockets)
+    let client = LanBridgeClient(profile: testProfile, wsTransportFactory: { pool.next() })
+    let first = await client.connectEvents()
+    let consumer = Task { for await _ in first {} }
+    await client.subscribe(conversationId: "c")
+    try await eventually { await sockets[0].hasCommand("subscribe") }
+
+    consumer.cancel()
+    await consumer.value
+    try await eventually { await sockets[0].closed }
+    let replacement = await client.connectEvents()
+    defer { withExtendedLifetime(replacement) {} }
+    try await eventually { await sockets[1].hasCommand("subscribe") }
+
+    await client.disconnect()
+    let afterDisconnect = await client.connectEvents()
+    defer { withExtendedLifetime(afterDisconnect) {} }
+    try await eventually { await !sockets[2].requests.isEmpty }
+    #expect(await client.subscriptions.isEmpty)
+    #expect(await !sockets[2].hasCommand("subscribe"))
+    await client.disconnect()
+}
+
+@Test func cancelledConnectionRequestLeavesActiveEventStreamOpen() async throws {
+    let socket = MockSocket()
+    let pool = SocketPool([socket])
+    let client = LanBridgeClient(profile: testProfile, wsTransportFactory: { pool.next() })
+    let active = await client.connectEvents()
+    defer { withExtendedLifetime(active) {} }
+    try await eventually { await !socket.requests.isEmpty }
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let stale = Task {
+        for await _ in gate.stream { break }
+        return await client.connectEvents()
+    }
+    stale.cancel()
+    let rejected = await stale.value
+    var iterator = rejected.makeAsyncIterator()
+    #expect(await iterator.next() == nil)
+    await client.subscribe(conversationId: "c")
+    #expect(await socket.hasCommand("subscribe"))
+    await client.disconnect()
+}
+
 import os
 
 final class SocketPool: Sendable {

@@ -2,10 +2,14 @@ import Foundation
 
 extension LanBridgeClient {
     public func connectEvents(historyMonths: Int = 0) -> AsyncStream<BridgeEventNotification> {
+        let (stream, output) = AsyncStream<BridgeEventNotification>.makeStream()
+        guard !Task.isCancelled else {
+            output.finish()
+            return stream
+        }
         self.historyMonths = historyMonths
         let old = endStream()
         if let old { Task { await old.close() } }
-        let (stream, output) = AsyncStream<BridgeEventNotification>.makeStream()
         let id = UUID()
         streamID = id
         continuation = output
@@ -28,7 +32,9 @@ extension LanBridgeClient {
     }
 
     private func cancelStream(id: UUID) async {
-        if streamID == id { await disconnect() }
+        guard streamID == id else { return }
+        let old = endStream()
+        await old?.close()
     }
 
     public func disconnect() async {

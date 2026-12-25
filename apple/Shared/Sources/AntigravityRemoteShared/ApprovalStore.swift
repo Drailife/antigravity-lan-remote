@@ -8,17 +8,40 @@ private func unique<T: Identifiable>(_ items: [T]) -> [T] {
 
 private let optimisticPrefix = "local_optimistic_"
 
-private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptItem]) -> [TranscriptItem] {
+private extension ApprovalDecision {
+    var terminalStatus: ApprovalStatus {
+        switch self {
+        case .allow: .approved
+        case .deny: .denied
+        case .ask: .deferredToMac
+        }
+    }
+}
+
+private extension ApprovalRequest {
+    var resolution: ApprovalResolvedPayload {
+        .init(id: id, status: status, decision: decision, resolvedBy: resolvedBy, resolvedAt: resolvedAt)
+    }
+
+    func resolved(with payload: ApprovalResolvedPayload) -> Self {
+        var approval = self
+        approval.status = payload.status
+        approval.decision = payload.decision
+        approval.resolvedBy = payload.resolvedBy
+        approval.resolvedAt = payload.resolvedAt
+        return approval
+    }
+}
+
+private func retainUnreconciledItems(_ existing: [TranscriptItem], incoming: [TranscriptItem]) -> [TranscriptItem] {
     guard !incoming.isEmpty else { return existing }
-    let incomingIds = Set(incoming.map(\.id))
     let incomingUserTexts = Set(
         incoming
             .filter { $0.role == .user && $0.kind == .text }
             .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
     )
     let latestIncomingTs = incoming.map(\.timestamp).max() ?? .distantPast
-    let keptExisting = existing.filter { item in
-        if incomingIds.contains(item.id) { return false }
+    return existing.filter { item in
         if item.id.hasPrefix(optimisticPrefix) {
             let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if incomingUserTexts.contains(trimmed) || latestIncomingTs > item.timestamp.addingTimeInterval(30) {
@@ -27,8 +50,47 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         }
         return true
     }
-    var seen: Set<String> = []
-    return (keptExisting + incoming).filter { seen.insert($0.id).inserted }
+}
+
+private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptItem]) -> [TranscriptItem] {
+    guard !incoming.isEmpty else { return existing }
+    let incoming = unique(incoming)
+    let updates = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+    let existing = retainUnreconciledItems(existing, incoming: incoming)
+    let keptIds = Set(existing.map(\.id))
+    return existing.map { updates[$0.id] ?? $0 } + incoming.filter { !keptIds.contains($0.id) }
+}
+
+private func mergeTranscriptHistory(existing: [TranscriptItem], page: [TranscriptItem],
+                                    initialIds: Set<String>, liveIds: Set<String>) -> [TranscriptItem] {
+    guard !page.isEmpty else { return existing }
+    let page = unique(page)
+    let pageIds = Set(page.map(\.id))
+    let existing = retainUnreconciledItems(existing, incoming: page)
+    let live = Dictionary(uniqueKeysWithValues: existing.filter { liveIds.contains($0.id) }.map { ($0.id, $0) })
+    let liveTailIds = liveIds.subtracting(initialIds)
+    let cached = existing.filter { !liveTailIds.contains($0.id) && !$0.id.hasPrefix(optimisticPrefix) }
+    let cachedIndices = Dictionary(uniqueKeysWithValues: cached.enumerated().map { ($0.element.id, $0.offset) })
+    var index = 0
+    var merged: [TranscriptItem] = []
+    for item in page {
+        // Shared IDs anchor cached history even when multiple rows have the same timestamp.
+        if let anchor = cachedIndices[item.id], anchor >= index {
+            merged.append(contentsOf: cached[index..<anchor].filter { !pageIds.contains($0.id) })
+            index = anchor + 1
+        } else {
+            while index < cached.count, !pageIds.contains(cached[index].id), cached[index].timestamp <= item.timestamp {
+                merged.append(cached[index])
+                index += 1
+            }
+        }
+        merged.append(live[item.id] ?? item)
+    }
+    merged.append(contentsOf: cached[index...].filter { !pageIds.contains($0.id) })
+    merged.append(contentsOf: existing.filter {
+        !pageIds.contains($0.id) && (liveTailIds.contains($0.id) || $0.id.hasPrefix(optimisticPrefix))
+    })
+    return merged
 }
 
 @Observable @MainActor public final class ApprovalStore {
@@ -97,18 +159,34 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         lastError = nil
     }
 
+    private struct DecisionSubmission {
+        let decision: ApprovalDecision
+        let task: Task<ApprovalDecisionOutcome, Never>
+    }
+
+    private enum ApprovalResolution {
+        case confirmed(ApprovalResolvedPayload)
+        case unconfirmed
+    }
+
+    private struct TranscriptLoad {
+        let id = UUID()
+        var liveIds: Set<String> = []
+    }
+
     private let credentials: any SecureCredentialStore
     private let snapshotStore: AppGroupSnapshotStore?
     private let platform: String
     private let makeClient: @Sendable (HostProfile, String) -> LanBridgeClient
     @ObservationIgnored private var client: LanBridgeClient?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
-    @ObservationIgnored private var decisions: [String: Task<Bool, Never>] = [:]
-    @ObservationIgnored private var resolved: Set<String> = []
+    @ObservationIgnored private var decisions: [String: DecisionSubmission] = [:]
+    @ObservationIgnored private var resolved: [String: ApprovalResolution] = [:]
     @ObservationIgnored private var answered: Set<String> = []
     @ObservationIgnored private var stops: [String: TaskStoppedPayload] = [:]
     @ObservationIgnored private var activeTranscriptIds: Set<String> = []
     @ObservationIgnored private var transcriptAccessOrder: [String] = []
+    @ObservationIgnored private var transcriptLoads: [String: TranscriptLoad] = [:]
     @ObservationIgnored private var mediaCache: [String: Data] = [:]
     @ObservationIgnored private var mediaCacheOrder: [String] = []
     @ObservationIgnored private var mediaCacheBytes: Int = 0
@@ -220,11 +298,21 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                     self.apply(event: event)
                     if case .snapshot = event {
                         Task { [weak self] in
-                            guard let self else { return }
-                            await self.refreshDetails(bridge)
-                            for convId in self.activeTranscriptIds {
+                            guard let self, self.client === bridge else { return }
+                            let conversations = self.activeTranscriptIds
+                            for convId in conversations {
+                                guard self.client === bridge else { return }
+                                if self.activeTranscriptIds.contains(convId) {
+                                    await bridge.subscribe(conversationId: convId)
+                                }
+                            }
+                            async let details: Void = self.refreshDetails(bridge)
+                            for convId in conversations {
+                                guard self.client === bridge else { return }
+                                guard self.activeTranscriptIds.contains(convId) else { continue }
                                 await self.loadTranscript(conversationId: convId)
                             }
+                            await details
                         }
                     }
                 }
@@ -281,10 +369,11 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         mediaCacheBytes = 0
         activeTranscriptIds.removeAll()
         transcriptAccessOrder.removeAll()
-        for decision in decisions.values { decision.cancel() }
+        transcriptLoads.removeAll()
+        for decision in decisions.values { decision.task.cancel() }
         decisions = [:]
         lastError = nil
-        resolved = []
+        resolved = [:]
         answered = []
         stops = [:]
         revision += 1
@@ -307,8 +396,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         case let .snapshot(snapshot):
             if hostName != snapshot.hostName { hostName = snapshot.hostName }
             if mode != snapshot.mode { mode = snapshot.mode }
-            let nextApprovals = unique(snapshot.pendingApprovals.filter { $0.status == .pending && !resolved.contains($0.id) })
-            if pendingApprovals != nextApprovals { pendingApprovals = nextApprovals }
+            replacePendingApprovals(snapshot.pendingApprovals)
             let nextQuestions = unique((snapshot.pendingQuestions ?? []).filter { $0.status == "pending" && !answered.contains($0.id) })
             if pendingQuestions != nextQuestions { pendingQuestions = nextQuestions }
             let nextConversations = unique(visibleHistory(snapshot.conversations))
@@ -316,21 +404,18 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             let nextDevices = unique(snapshot.connectedDevices ?? [])
             if devices != nextDevices { devices = nextDevices }
         case let .approvalRequested(approval):
-            guard approval.status == .pending, !resolved.contains(approval.id),
+            guard approval.status == .pending, resolved[approval.id] == nil,
                   !pendingApprovals.contains(where: { $0.id == approval.id }) else { return }
             pendingApprovals.append(approval)
             saveSnapshot()
             onApprovalRequested?(approval)
         case let .approvalResolved(payload):
-            trackResolved(payload.id)
-            if var approval = pendingApprovals.first(where: { $0.id == payload.id }) {
-                approval.status = payload.status
-                approval.decision = payload.decision
-                approval.resolvedBy = payload.resolvedBy
-                approval.resolvedAt = payload.resolvedAt
-                record(approval)
+            guard payload.status != .pending else { return }
+            if let approval = pendingApprovals.first(where: { $0.id == payload.id })
+                ?? recentApprovals.first(where: { $0.id == payload.id }) {
+                record(approval.resolved(with: payload))
             } else {
-                onApprovalResolved?(payload.id)
+                markResolved(payload.id, as: .confirmed(payload))
             }
         case let .conversationUpdated(conversation):
             guard !visibleHistory([conversation]).isEmpty else {
@@ -350,10 +435,12 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             transcriptsByConversation[conversationId] = nil
             activeTranscriptIds.remove(conversationId)
             transcriptAccessOrder.removeAll { $0 == conversationId }
+            transcriptLoads[conversationId] = nil
             stops[conversationId] = nil
             olderCursor[conversationId] = nil
             stoppedByUser.remove(conversationId)
         case let .transcriptDelta(delta):
+            transcriptLoads[delta.conversationId]?.liveIds.formUnion(delta.items.map(\.id))
             transcriptsByConversation[delta.conversationId] = mergeTranscript(
                 existing: transcriptsByConversation[delta.conversationId] ?? [],
                 incoming: delta.items
@@ -381,11 +468,24 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         saveSnapshot()
     }
 
-    private func trackResolved(_ id: String) {
-        if resolved.count >= maxTrackedResolvedIds {
-            resolved = Set(recentApprovals.prefix(200).map(\.id))
+    private func replacePendingApprovals(_ approvals: [ApprovalRequest]) {
+        let next = unique(approvals.filter { $0.status == .pending && resolved[$0.id] == nil })
+        guard next != pendingApprovals else { return }
+        let nextIds = Set(next.map(\.id))
+        let removed = pendingApprovals.filter { !nextIds.contains($0.id) }
+        pendingApprovals = next
+        for approval in removed { onApprovalResolved?(approval.id) }
+    }
+
+    private func markResolved(_ id: String, as resolution: ApprovalResolution) {
+        let firstResolution = resolved[id] == nil
+        if firstResolution, resolved.count >= maxTrackedResolvedIds {
+            let recentIds = Set(recentApprovals.prefix(200).map(\.id))
+            resolved = resolved.filter { recentIds.contains($0.key) }
         }
-        resolved.insert(id)
+        resolved[id] = resolution
+        pendingApprovals.removeAll { $0.id == id }
+        if firstResolution { onApprovalResolved?(id) }
     }
 
     private func trackAnswered(_ id: String) {
@@ -407,6 +507,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         for candidate in transcriptAccessOrder where transcriptsByConversation.count > maxCachedTranscripts {
             if activeTranscriptIds.contains(candidate) || runningIds.contains(candidate) { continue }
             transcriptsByConversation.removeValue(forKey: candidate)
+            transcriptLoads[candidate] = nil
             olderCursor.removeValue(forKey: candidate)
             transcriptAccessOrder.removeAll { $0 == candidate }
         }
@@ -429,11 +530,13 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         }
     }
 
-    private func record(_ approval: ApprovalRequest) {
-        trackResolved(approval.id)
-        pendingApprovals.removeAll { $0.id == approval.id }
+    private func record(_ result: ApprovalRequest) {
+        var approval = result
+        if approval.decision == nil, let final = confirmedResolution(approval.id), final.status == approval.status {
+            approval.decision = final.decision
+        }
         recentApprovals = unique([approval] + recentApprovals)
-        onApprovalResolved?(approval.id)
+        markResolved(approval.id, as: .confirmed(approval.resolution))
     }
 
     // Ignore a response (including its error) if the user selected a different host while it was in flight.
@@ -516,11 +619,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     }
 
     private func refreshPendingApprovals(_ bridge: LanBridgeClient, before: Int) async {
-        _ = await perform(bridge, { try await bridge.fetchApprovals() }) { values in
-            if before == revision {
-                let nextApprovals = unique(values.filter { $0.status == .pending && !resolved.contains($0.id) })
-                if pendingApprovals != nextApprovals { pendingApprovals = nextApprovals }
-            }
+        _ = await perform(bridge, { try await bridge.fetchApprovals() }) { approvals in
+            if before == revision { replacePendingApprovals(approvals) }
         }
     }
 
@@ -547,46 +647,102 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     }
 
     public func decide(approvalId: String, decision: ApprovalDecision, reason: String? = nil, rememberRule: Bool = false) async -> Bool {
-        guard let bridge = client else { return false }
-        if let existing = decisions[approvalId] { return await existing.value }
-        if resolved.contains(approvalId) { return true }
+        switch await decideDetailed(approvalId: approvalId, decision: decision, reason: reason, rememberRule: rememberRule) {
+        case .applied, .alreadyApplied: true
+        case .conflict, .failed: false
+        }
+    }
+
+    public func decideDetailed(approvalId: String, decision: ApprovalDecision, reason: String? = nil,
+                               rememberRule: Bool = false) async -> ApprovalDecisionOutcome {
+        guard let bridge = client, !Task.isCancelled else { return .failed }
+        while let existing = decisions[approvalId] {
+            if existing.decision == decision { return await existing.task.value }
+            // An opposite decision must be evaluated against the first request's actual terminal state.
+            _ = await existing.task.value
+            guard client === bridge, !Task.isCancelled else { return .failed }
+        }
+        if resolved[approvalId] != nil || recentApprovals.contains(where: { $0.id == approvalId && $0.status != .pending }) {
+            return alreadyResolvedOutcome(approvalId, requested: decision)
+        }
         inFlightApprovalIds.insert(approvalId)
-        let task = Task {
+        let task = Task<ApprovalDecisionOutcome, Never> {
             defer {
                 if client === bridge {
                     decisions[approvalId] = nil
                     inFlightApprovalIds.remove(approvalId)
                 }
             }
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else { return .failed }
             return await submit(bridge, approvalId: approvalId, decision: decision, reason: reason, rememberRule: rememberRule)
         }
-        decisions[approvalId] = task
+        decisions[approvalId] = DecisionSubmission(decision: decision, task: task)
         return await task.value
     }
 
+    private func confirmedResolution(_ id: String) -> ApprovalResolvedPayload? {
+        if case let .confirmed(payload) = resolved[id], payload.decision != nil || payload.status == .expired {
+            return payload
+        }
+        if let recent = recentApprovals.first(where: { $0.id == id && $0.status != .pending }) {
+            return recent.resolution
+        }
+        if case let .confirmed(payload) = resolved[id] { return payload }
+        return nil
+    }
+
+    private func alreadyResolvedOutcome(_ id: String, requested: ApprovalDecision) -> ApprovalDecisionOutcome {
+        let final = confirmedResolution(id)
+        if final?.status == requested.terminalStatus, final?.decision == requested { return .alreadyApplied }
+        if final?.status == .expired {
+            lastError = "此审批已超时，请在 Mac 上查看后续状态。"
+        } else if let final, let decision = final.decision, final.status == decision.terminalStatus {
+            lastError = switch decision {
+            case .allow: "此审批已被允许。"
+            case .deny: "此审批已被拒绝。"
+            case .ask: "此审批已交回 Mac 确认。"
+            }
+        } else {
+            lastError = "此审批已结束，暂时无法确认最终结果。"
+        }
+        return .conflict(status: final?.status, decision: final?.decision)
+    }
+
     private func submit(_ bridge: LanBridgeClient, approvalId: String, decision: ApprovalDecision,
-                        reason: String?, rememberRule: Bool) async -> Bool {
+                        reason: String?, rememberRule: Bool) async -> ApprovalDecisionOutcome {
         do {
-            let approval = try await bridge.decideApproval(id: approvalId, decision: decision, reason: reason, rememberRule: rememberRule)
-            guard client === bridge else { return false }
+            var approval = try await bridge.decideApproval(id: approvalId, decision: decision, reason: reason, rememberRule: rememberRule)
+            guard client === bridge else { return .failed }
+            guard approval.id == approvalId, approval.status != .pending else {
+                lastError = "审批结果无法确认，请刷新后查看。"
+                return .failed
+            }
+            if approval.status == decision.terminalStatus, approval.decision == nil { approval.decision = decision }
             record(approval)
-        } catch BridgeClientError.approvalAlreadyResolved {
-            guard client === bridge else { return false }
-            resolved.insert(approvalId)
-            pendingApprovals.removeAll { $0.id == approvalId }
             revision += 1
             saveSnapshot()
-            if let history = try? await bridge.fetchApprovals(status: "recent"), client === bridge,
-               let result = history.first(where: { $0.id == approvalId }) { record(result) }
+            if approval.status == decision.terminalStatus, approval.decision == decision { return .applied }
+            return alreadyResolvedOutcome(approvalId, requested: decision)
+        } catch BridgeClientError.approvalAlreadyResolved {
+            guard client === bridge else { return .failed }
+            let pending = pendingApprovals.first { $0.id == approvalId }
+            if resolved[approvalId] == nil { markResolved(approvalId, as: .unconfirmed) }
+            revision += 1
+            saveSnapshot()
+            let history = try? await bridge.fetchApprovals(status: "recent")
+            guard client === bridge else { return .failed }
+            if let result = history?.first(where: { $0.id == approvalId && $0.status != .pending }) {
+                record(result)
+                revision += 1
+            } else if let pending, let final = confirmedResolution(approvalId) {
+                record(pending.resolved(with: final))
+                revision += 1
+            }
+            return alreadyResolvedOutcome(approvalId, requested: decision)
         } catch {
-            if client === bridge { lastError = error.localizedDescription }
-            return false
+            if client === bridge, !(error is CancellationError) { lastError = error.localizedDescription }
+            return .failed
         }
-        guard client === bridge else { return false }
-        revision += 1
-        saveSnapshot()
-        return true
     }
 
     public func switchMode(_ mode: RemoteMode) async {
@@ -595,20 +751,28 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     }
 
     public func saveRules(_ rules: ApprovalRules) async -> Bool {
-        guard let bridge = client else { return false }
-        return await perform(bridge, { try await bridge.updateRules(rules) }) { self.rules = $0 }
+        await saveRulesPatch(.init(
+            autoAllowReadOnly: rules.autoAllowReadOnly,
+            respectHostTurboMode: rules.respectHostTurboMode,
+            autoApproveSafe: rules.autoApproveSafe,
+            readOnlyTools: rules.readOnlyTools,
+            allowCommandPatterns: rules.allowCommandPatterns,
+            denyCommandPatterns: rules.denyCommandPatterns,
+            highRiskPatterns: rules.highRiskPatterns
+        ))
     }
 
     public func setAutoApproveSafe(_ enabled: Bool) async -> Bool {
-        guard var current = rules else { return false }
-        current.autoApproveSafe = enabled
-        return await saveRules(current)
+        await saveRulesPatch(.init(autoApproveSafe: enabled))
     }
 
     public func setRespectHostTurboMode(_ enabled: Bool) async -> Bool {
-        guard var current = rules else { return false }
-        current.respectHostTurboMode = enabled
-        return await saveRules(current)
+        await saveRulesPatch(.init(respectHostTurboMode: enabled))
+    }
+
+    private func saveRulesPatch(_ patch: ApprovalRulesPatch) async -> Bool {
+        guard let bridge = client else { return false }
+        return await perform(bridge, { try await bridge.updateRulesPatch(patch) }) { rules = $0 }
     }
 
     public func loadMedia(path: String, thumbnail: Bool = false) async -> Data? {
@@ -675,15 +839,21 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func loadTranscript(conversationId: String) async {
         guard let bridge = client else { return }
+        let load = TranscriptLoad()
+        let initialIds = Set((transcriptsByConversation[conversationId] ?? []).map(\.id))
+        transcriptLoads[conversationId] = load
+        defer {
+            if transcriptLoads[conversationId]?.id == load.id { transcriptLoads[conversationId] = nil }
+        }
         _ = await perform(bridge, { try await bridge.fetchTranscript(conversationId: conversationId, limit: 81) }) { page in
+            guard let current = transcriptLoads[conversationId], current.id == load.id else { return }
             let items = Array(page.suffix(80))
             let existing = transcriptsByConversation[conversationId] ?? []
             if page.count <= 80 || !existing.contains(where: { $0.id == items.first?.id }) {
                 olderCursor[conversationId] = page.count > 80 ? items.first?.id : nil
             }
-            transcriptsByConversation[conversationId] = mergeTranscript(
-                existing: transcriptsByConversation[conversationId] ?? [],
-                incoming: items
+            transcriptsByConversation[conversationId] = mergeTranscriptHistory(
+                existing: existing, page: items, initialIds: initialIds, liveIds: current.liveIds
             )
             touchTranscriptCache(conversationId)
         }
@@ -693,10 +863,11 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         guard let bridge = client, let cursor = olderCursor[id], loadingOlder.insert(id).inserted else { return }
         defer { if client === bridge { loadingOlder.remove(id) } }
         let loaded = transcriptsByConversation[id]?.count ?? 0
+        let latestBeforeRequest = transcriptsByConversation[id]?.last?.id
         _ = await perform(bridge, {
             let page = try await bridge.fetchTranscript(conversationId: id, beforeEventId: cursor, limit: 81)
             // Older bridges ignore beforeEventId and return the newest page.
-            if page.contains(where: { $0.id == cursor }) || page.last?.id == self.transcriptsByConversation[id]?.last?.id && !page.isEmpty {
+            if page.contains(where: { $0.id == cursor }) || (latestBeforeRequest != nil && page.last?.id == latestBeforeRequest) {
                 let recent = try await bridge.fetchTranscript(conversationId: id, limit: loaded + 81)
                 return Array(recent.prefix { $0.id != cursor }.suffix(81))
             }
@@ -704,8 +875,9 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         }) { page in
             guard olderCursor[id] == cursor else { return }
             let existing = transcriptsByConversation[id] ?? []
+            let cached = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
             let items = Array(page.suffix(80))
-            transcriptsByConversation[id] = unique(items + existing)
+            transcriptsByConversation[id] = unique(items.map { cached[$0.id] ?? $0 } + existing)
             olderCursor[id] = page.count > 80 ? items.first?.id : nil
         }
     }

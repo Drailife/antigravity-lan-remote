@@ -25,6 +25,16 @@ public enum ApprovalDecision: String, Codable, Sendable, Equatable {
     case ask
 }
 
+public enum ApprovalDecisionOutcome: Sendable, Equatable {
+    /// The server accepted this submission.
+    case applied
+    /// A confirmed terminal decision matches the requested decision.
+    case alreadyApplied
+    /// The approval ended with a different or unconfirmed decision. Expiration also uses this outcome.
+    case conflict(status: ApprovalStatus?, decision: ApprovalDecision?)
+    case failed
+}
+
 public enum ConversationRunState: String, Codable, Sendable, Equatable {
     case idle
     case running
@@ -440,15 +450,59 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
 }
 
 public struct ProjectRuleOverride: Codable, Sendable, Equatable {
+    public var autoAllowReadOnly: Bool?
+    public var respectHostTurboMode: Bool?
+    public var autoApproveSafe: Bool?
+    public var readOnlyTools: [String]?
     public var allowCommandPatterns: [String]?
     public var denyCommandPatterns: [String]?
+    public var highRiskPatterns: [String]?
 
     public init(
+        autoAllowReadOnly: Bool? = nil,
+        respectHostTurboMode: Bool? = nil,
+        autoApproveSafe: Bool? = nil,
+        readOnlyTools: [String]? = nil,
         allowCommandPatterns: [String]? = nil,
-        denyCommandPatterns: [String]? = nil
+        denyCommandPatterns: [String]? = nil,
+        highRiskPatterns: [String]? = nil
     ) {
+        self.autoAllowReadOnly = autoAllowReadOnly
+        self.respectHostTurboMode = respectHostTurboMode
+        self.autoApproveSafe = autoApproveSafe
+        self.readOnlyTools = readOnlyTools
         self.allowCommandPatterns = allowCommandPatterns
         self.denyCommandPatterns = denyCommandPatterns
+        self.highRiskPatterns = highRiskPatterns
+    }
+}
+
+/// Only non-nil top-level rules are included in the update.
+public struct ApprovalRulesPatch: Encodable, Sendable {
+    public var autoAllowReadOnly: Bool?
+    public var respectHostTurboMode: Bool?
+    public var autoApproveSafe: Bool?
+    public var readOnlyTools: [String]?
+    public var allowCommandPatterns: [String]?
+    public var denyCommandPatterns: [String]?
+    public var highRiskPatterns: [String]?
+
+    public init(
+        autoAllowReadOnly: Bool? = nil,
+        respectHostTurboMode: Bool? = nil,
+        autoApproveSafe: Bool? = nil,
+        readOnlyTools: [String]? = nil,
+        allowCommandPatterns: [String]? = nil,
+        denyCommandPatterns: [String]? = nil,
+        highRiskPatterns: [String]? = nil
+    ) {
+        self.autoAllowReadOnly = autoAllowReadOnly
+        self.respectHostTurboMode = respectHostTurboMode
+        self.autoApproveSafe = autoApproveSafe
+        self.readOnlyTools = readOnlyTools
+        self.allowCommandPatterns = allowCommandPatterns
+        self.denyCommandPatterns = denyCommandPatterns
+        self.highRiskPatterns = highRiskPatterns
     }
 }
 

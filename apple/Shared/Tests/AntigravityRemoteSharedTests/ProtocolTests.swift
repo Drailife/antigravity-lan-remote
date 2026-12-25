@@ -20,6 +20,21 @@ func fixture<T: Codable & Equatable>(_ type: T.Type, _ json: String) throws -> T
     return value
 }
 
+@Test func projectApprovalRulesRoundTripAllOptionalOverrides() throws {
+    let overrides = try fixture(ProjectRuleOverride.self, """
+        {"autoAllowReadOnly":false,"respectHostTurboMode":false,"autoApproveSafe":true,
+         "readOnlyTools":[],"allowCommandPatterns":["^git"],"denyCommandPatterns":["^rm"],
+         "highRiskPatterns":["^sudo"]}
+        """)
+    #expect(overrides == ProjectRuleOverride(
+        autoAllowReadOnly: false, respectHostTurboMode: false, autoApproveSafe: true, readOnlyTools: [],
+        allowCommandPatterns: ["^git"], denyCommandPatterns: ["^rm"], highRiskPatterns: ["^sudo"]
+    ))
+    let rules = try fixture(ApprovalRules.self, rulesJSON)
+    #expect(rules.projectOverrides == ["p": ProjectRuleOverride(denyCommandPatterns: ["x"])])
+    #expect(try fixture(ProjectRuleOverride.self, "{}") == ProjectRuleOverride())
+}
+
 @Test func wireModels() throws {
     let approval = try fixture(ApprovalRequest.self, approvalJSON)
     #expect(abs(approval.expiresAt.timeIntervalSince(approval.createdAt) - 0.123) < 0.000001)
