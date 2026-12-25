@@ -1928,6 +1928,7 @@ struct ConversationDetailView: View {
     @State private var branch: ConversationSummary?
     @State private var confirmBranch = false
     @State private var branchAnswer: TranscriptItem?
+    @State private var excerptAnswer: TranscriptItem?
     @State private var openingThread = false
     @State private var resumed = false
     @State private var confirmTakeover = false
@@ -2385,8 +2386,12 @@ struct ConversationDetailView: View {
                 isRunning: liveConversation.runState == .running,
                 provider: conversation.effectiveProvider,
                 onBranch: { answer in
-                    guard liveConversation.codexDesktop == true, !openingThread, !isSending else { return }
-                    branchAnswer = answer
+                    guard !openingThread, !isSending else { return }
+                    if liveConversation.codexDesktop == true, answer.forkTurnId != nil {
+                        branchAnswer = answer
+                    } else {
+                        excerptAnswer = answer
+                    }
                 },
                 onEdit: editPrompt,
                 scrollToBottomTrigger: scrollToBottomTrigger
@@ -2954,6 +2959,18 @@ struct ConversationDetailView: View {
         }
         .sheet(isPresented: $showBubbleGallery) {
             ChatBubbleGallerySheet()
+        }
+        .sheet(item: $excerptAnswer) { answer in
+            ExcerptNewConversationSheet(
+                store: store,
+                sourceConversation: liveConversation,
+                targetAnswer: answer,
+                transcriptItems: store.transcriptsByConversation[conversation.id] ?? [],
+                selectedModel: activeModelSelection?.variant.option.id
+            ) { created in
+                excerptAnswer = nil
+                branch = created
+            }
         }
         .sheet(isPresented: $showSkillPicker) {
             SkillPickerSheet(store: store, provider: conversation.effectiveProvider) { skill in
@@ -3559,9 +3576,54 @@ struct TranscriptItemRow: View, @MainActor Equatable {
 
     @State private var exporting = false
     @State private var selectionTarget: MessageSelection?
+    @GestureState private var excerptDrag: CGSize = .zero
+
+    private var canExcerptBranch: Bool {
+        item.role == .assistant && item.kind == .text && branchTarget == nil
+    }
+
+    private var excerptDistance: CGFloat { max(0, excerptDrag.width) }
+    private let excerptThreshold: CGFloat = 72
+
+    private func excerptSwipeDistance(_ value: DragGesture.Value) -> CGFloat {
+        let delta = value.translation
+        guard -delta.width > abs(delta.height) * 1.8 else { return 0 }
+        return min(-delta.width, 92)
+    }
+
+    private var excerptSwipe: some Gesture {
+        DragGesture(minimumDistance: 18, coordinateSpace: .local)
+            .updating($excerptDrag) { value, state, _ in
+                guard canExcerptBranch, state.width >= 0 else { return }
+                let dx = excerptSwipeDistance(value)
+                if state == .zero && dx == 0 { state.width = -1; return }
+                state = CGSize(width: dx, height: value.startLocation.y)
+            }
+            .onEnded { value in
+                guard canExcerptBranch else { return }
+                if excerptDrag.width >= 0 && excerptSwipeDistance(value) >= excerptThreshold {
+                    onBranch(item)
+                }
+            }
+    }
 
     var body: some View {
         rowContent
+            .offset(x: canExcerptBranch ? -excerptDistance : 0)
+            .background(alignment: .topTrailing) {
+                if canExcerptBranch && excerptDistance > 0 {
+                    VStack(spacing: 5) {
+                        Image(systemName: "arrow.triangle.branch").font(.title3)
+                        Text("摘录新聊").font(.caption2.bold())
+                    }
+                    .foregroundStyle(excerptDistance >= excerptThreshold ? Color.indigo : Color.secondary)
+                    .frame(width: excerptThreshold)
+                    .opacity(min(1, excerptDistance / excerptThreshold))
+                    .offset(y: max(0, excerptDrag.height - 22))
+                }
+            }
+            .simultaneousGesture(excerptSwipe)
+            .sensoryFeedback(.impact(weight: .light), trigger: excerptDistance >= excerptThreshold) { _, reached in reached }
             .sheet(isPresented: $exporting) {
                 MessageImageExport(item: item, store: store)
             }
@@ -3741,6 +3803,10 @@ struct TranscriptItemRow: View, @MainActor Equatable {
             Button { onBranch(target) } label: {
                 Label("从这里新建分支", systemImage: "arrow.triangle.branch")
             }
+        } else if canExcerptBranch {
+            Button { onBranch(item) } label: {
+                Label("从这里摘录开新会话", systemImage: "arrow.triangle.branch")
+            }
         }
         Button { exporting = true } label: {
             Label("导出为图片", systemImage: "photo.on.rectangle")
@@ -3829,6 +3895,210 @@ private struct CameraImagePicker: UIViewControllerRepresentable {
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
             onPicked(nil)
+        }
+    }
+}
+
+private struct ExcerptNewConversationSheet: View {
+    @Bindable var store: ApprovalStore
+    let sourceConversation: ConversationSummary
+    let targetAnswer: TranscriptItem
+    let transcriptItems: [TranscriptItem]
+    let selectedModel: String?
+    let onCreated: (ConversationSummary) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var promptFocused: Bool
+
+    @State private var titleText: String
+    @State private var followUpPrompt = ""
+    @State private var showFullExcerpt = false
+    @State private var isCreating = false
+    @State private var errorMessage: String?
+
+    init(
+        store: ApprovalStore,
+        sourceConversation: ConversationSummary,
+        targetAnswer: TranscriptItem,
+        transcriptItems: [TranscriptItem],
+        selectedModel: String?,
+        onCreated: @escaping (ConversationSummary) -> Void
+    ) {
+        self.store = store
+        self.sourceConversation = sourceConversation
+        self.targetAnswer = targetAnswer
+        self.transcriptItems = transcriptItems
+        self.selectedModel = selectedModel
+        self.onCreated = onCreated
+        let baseTitle = sourceConversation.title.hasPrefix("分支 · ")
+            ? sourceConversation.title
+            : "分支 · \(sourceConversation.title)"
+        _titleText = State(initialValue: baseTitle)
+    }
+
+    private var excerptTurns: [(role: String, text: String)] {
+        let upToTarget: ArraySlice<TranscriptItem>
+        if let idx = transcriptItems.firstIndex(where: { $0.id == targetAnswer.id }) {
+            upToTarget = transcriptItems[...idx]
+        } else {
+            upToTarget = [targetAnswer][...]
+        }
+        let textTurns = upToTarget.filter {
+            ($0.role == .user || $0.role == .assistant) && $0.kind == .text
+        }
+        let recent = Array(textTurns.suffix(4))
+        return recent.enumerated().compactMap { index, entry in
+            let cleaned = cleanMessageForCopy(entry.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
+            let isTarget = index == recent.count - 1
+            let limit = isTarget ? 1200 : 360
+            let clipped = cleaned.count > limit ? String(cleaned.prefix(limit)) + "…" : cleaned
+            return (entry.role == .user ? "用户" : "助手", clipped)
+        }
+    }
+
+    private var formattedExcerpt: String {
+        let body = excerptTurns
+            .map { "\($0.role)：\($0.text)" }
+            .joined(separator: "\n\n")
+        return "[延续自会话「\(sourceConversation.title)」的上下文摘录]\n\(body)"
+    }
+
+    private var finalPrompt: String {
+        let userInput = followUpPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if userInput.isEmpty {
+            return "\(formattedExcerpt)\n\n---\n请基于以上上下文继续处理。"
+        }
+        return "\(formattedExcerpt)\n\n---\n基于以上上下文，继续处理：\n\(userInput)"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("新会话标题", text: $titleText)
+                    if let folder = sourceConversation.projectPath, !folder.isEmpty {
+                        LabeledContent("工作目录", value: ConversationSummary.folderLabel(folder))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Agent", value: providerDisplayName)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("新会话信息")
+                }
+
+                Section {
+                    TextField("输入新的续聊方向或追问（留空则直接延续上下文）…", text: $followUpPrompt, axis: .vertical)
+                        .lineLimit(3...8)
+                        .focused($promptFocused)
+                } header: {
+                    Text("续聊指令")
+                }
+
+                Section {
+                    DisclosureGroup(isExpanded: $showFullExcerpt) {
+                        Text(formattedExcerpt)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.text")
+                                .foregroundStyle(.indigo)
+                            Text("已自动摘录 \(excerptTurns.count) 条上下文（截至本条回答）")
+                                .font(.subheadline)
+                        }
+                    }
+                } footer: {
+                    Text("原会话与工作区文件均不受影响，将以摘录上下文在同目录下新建会话。")
+                }
+
+                if let errorMessage, !errorMessage.isEmpty {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("从这里摘录开新会话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isCreating)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        createBranchConversation()
+                    } label: {
+                        if isCreating {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("创建并进入").fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isCreating || !store.canAttemptSend)
+                }
+            }
+            .onAppear {
+                promptFocused = true
+            }
+        }
+    }
+
+    private var providerDisplayName: String {
+        switch sourceConversation.effectiveProvider {
+        case .antigravity: "Antigravity"
+        case .codex: "Codex"
+        case .claude: "Claude Code"
+        case .deepseek: "DeepSeek"
+        }
+    }
+
+    private func createBranchConversation() {
+        guard !isCreating else { return }
+        isCreating = true
+        errorMessage = nil
+        let cleanTitle = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleToUse = cleanTitle.isEmpty ? "分支 · \(sourceConversation.title)" : cleanTitle
+        let promptToSend = finalPrompt
+        let provider = sourceConversation.effectiveProvider
+        let cwd = sourceConversation.projectPath
+        let model = selectedModel
+        Task {
+            let result = await store.createConversationAndReturnId(
+                prompt: promptToSend,
+                title: titleToUse,
+                provider: provider,
+                cwd: cwd,
+                model: model
+            )
+            isCreating = false
+            if result.ok {
+                if let newId = result.conversationId,
+                   let found = store.conversations.first(where: { $0.id == newId }) {
+                    onCreated(found)
+                } else if let newId = result.conversationId {
+                    let placeholder = ConversationSummary(
+                        id: newId,
+                        title: titleToUse,
+                        projectPath: cwd,
+                        runState: .running,
+                        pendingApprovalCount: 0,
+                        lastMessagePreview: followUpPrompt.isEmpty ? "延续上下文" : followUpPrompt,
+                        updatedAt: Date(),
+                        provider: provider
+                    )
+                    onCreated(placeholder)
+                } else {
+                    dismiss()
+                }
+            } else {
+                errorMessage = store.lastError ?? "创建新会话失败，请稍后重试"
+            }
         }
     }
 }
