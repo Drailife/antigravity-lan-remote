@@ -89,8 +89,13 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public private(set) var savedProfiles: [HostProfile] = []
 
     public var onApprovalRequested: (@MainActor (ApprovalRequest) -> Void)?
+    public var onApprovalResolved: (@MainActor (String) -> Void)?
     public var onTaskStopped: (@MainActor (TaskStoppedPayload) -> Void)?
     public var onQuestionRequested: (@MainActor (RemoteQuestion) -> Void)?
+
+    public func clearError() {
+        lastError = nil
+    }
 
     private let credentials: any SecureCredentialStore
     private let snapshotStore: AppGroupSnapshotStore?
@@ -103,7 +108,14 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     @ObservationIgnored private var answered: Set<String> = []
     @ObservationIgnored private var stops: [String: TaskStoppedPayload] = [:]
     @ObservationIgnored private var activeTranscriptIds: Set<String> = []
+    @ObservationIgnored private var transcriptAccessOrder: [String] = []
     @ObservationIgnored private var mediaCache: [String: Data] = [:]
+    @ObservationIgnored private var mediaCacheOrder: [String] = []
+    @ObservationIgnored private var mediaCacheBytes: Int = 0
+    @ObservationIgnored private let maxMediaCacheItems = 80
+    @ObservationIgnored private let maxMediaCacheBytes = 40 * 1024 * 1024
+    @ObservationIgnored private let maxCachedTranscripts = 24
+    @ObservationIgnored private let maxTrackedResolvedIds = 500
     @ObservationIgnored private var quotaRefresh: Task<Void, Never>?
     @ObservationIgnored private var metadataRefresh: Task<Void, Never>?
     @ObservationIgnored private var revision = 0
@@ -265,7 +277,10 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         availableModels = AvailableModels()
         workspaces = []
         mediaCache.removeAll()
+        mediaCacheOrder.removeAll()
+        mediaCacheBytes = 0
         activeTranscriptIds.removeAll()
+        transcriptAccessOrder.removeAll()
         for decision in decisions.values { decision.cancel() }
         decisions = [:]
         lastError = nil
@@ -307,13 +322,15 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             saveSnapshot()
             onApprovalRequested?(approval)
         case let .approvalResolved(payload):
-            resolved.insert(payload.id)
+            trackResolved(payload.id)
             if var approval = pendingApprovals.first(where: { $0.id == payload.id }) {
                 approval.status = payload.status
                 approval.decision = payload.decision
                 approval.resolvedBy = payload.resolvedBy
                 approval.resolvedAt = payload.resolvedAt
                 record(approval)
+            } else {
+                onApprovalResolved?(payload.id)
             }
         case let .conversationUpdated(conversation):
             guard !visibleHistory([conversation]).isEmpty else {
@@ -332,6 +349,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             conversations.removeAll { $0.id == conversationId }
             transcriptsByConversation[conversationId] = nil
             activeTranscriptIds.remove(conversationId)
+            transcriptAccessOrder.removeAll { $0 == conversationId }
             stops[conversationId] = nil
             olderCursor[conversationId] = nil
             stoppedByUser.remove(conversationId)
@@ -340,6 +358,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 existing: transcriptsByConversation[delta.conversationId] ?? [],
                 incoming: delta.items
             )
+            touchTranscriptCache(delta.conversationId)
             return
         case let .taskStopped(payload):
             guard stops[payload.conversationId] != payload else { return }
@@ -354,7 +373,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             pendingQuestions.append(question)
             onQuestionRequested?(question)
         case let .questionAnswered(payload):
-            answered.insert(payload.id)
+            trackAnswered(payload.id)
             pendingQuestions.removeAll { $0.id == payload.id }
         case .pong, .unknown: return
         }
@@ -362,10 +381,59 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         saveSnapshot()
     }
 
+    private func trackResolved(_ id: String) {
+        if resolved.count >= maxTrackedResolvedIds {
+            resolved = Set(recentApprovals.prefix(200).map(\.id))
+        }
+        resolved.insert(id)
+    }
+
+    private func trackAnswered(_ id: String) {
+        if answered.count >= maxTrackedResolvedIds {
+            answered.removeAll(keepingCapacity: true)
+        }
+        answered.insert(id)
+    }
+
+    private func touchTranscriptCache(_ conversationId: String) {
+        transcriptAccessOrder.removeAll { $0 == conversationId }
+        transcriptAccessOrder.append(conversationId)
+        evictInactiveTranscriptsIfNeeded()
+    }
+
+    private func evictInactiveTranscriptsIfNeeded() {
+        guard transcriptsByConversation.count > maxCachedTranscripts else { return }
+        let runningIds = Set(conversations.filter { $0.runState == .running }.map(\.id))
+        for candidate in transcriptAccessOrder where transcriptsByConversation.count > maxCachedTranscripts {
+            if activeTranscriptIds.contains(candidate) || runningIds.contains(candidate) { continue }
+            transcriptsByConversation.removeValue(forKey: candidate)
+            olderCursor.removeValue(forKey: candidate)
+            transcriptAccessOrder.removeAll { $0 == candidate }
+        }
+    }
+
+    private func storeMediaCache(_ data: Data, forKey key: String) {
+        if let existing = mediaCache[key] {
+            mediaCacheBytes -= existing.count
+            mediaCacheOrder.removeAll { $0 == key }
+        }
+        mediaCache[key] = data
+        mediaCacheOrder.append(key)
+        mediaCacheBytes += data.count
+        while (mediaCacheOrder.count > maxMediaCacheItems || mediaCacheBytes > maxMediaCacheBytes),
+              let oldest = mediaCacheOrder.first, oldest != key {
+            mediaCacheOrder.removeFirst()
+            if let removed = mediaCache.removeValue(forKey: oldest) {
+                mediaCacheBytes = max(0, mediaCacheBytes - removed.count)
+            }
+        }
+    }
+
     private func record(_ approval: ApprovalRequest) {
-        resolved.insert(approval.id)
+        trackResolved(approval.id)
         pendingApprovals.removeAll { $0.id == approval.id }
         recentApprovals = unique([approval] + recentApprovals)
+        onApprovalResolved?(approval.id)
     }
 
     // Ignore a response (including its error) if the user selected a different host while it was in flight.
@@ -383,15 +451,28 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         }
     }
 
-    private func refreshDetails(_ bridge: LanBridgeClient) async {
-        let before = revision
+    private func refreshRecentApprovals(_ bridge: LanBridgeClient, before: Int) async {
         _ = await perform(bridge, { try await bridge.fetchApprovals(status: "recent") }) { recent in
             if before == revision { recentApprovals = unique(recent) }
         }
+    }
+
+    private func refreshRules(_ bridge: LanBridgeClient) async {
         _ = await perform(bridge, { try await bridge.fetchRules() }) { rules = $0 }
+    }
+
+    private func refreshDevices(_ bridge: LanBridgeClient) async {
         _ = await perform(bridge, { try await bridge.fetchDevices() }) { devices = unique($0) }
-        await refreshNotificationSettings(bridge)
-        await syncLanTlsPinIfTrusted(bridge)
+    }
+
+    private func refreshDetails(_ bridge: LanBridgeClient) async {
+        let before = revision
+        async let recentTask: Void = refreshRecentApprovals(bridge, before: before)
+        async let rulesTask: Void = refreshRules(bridge)
+        async let devicesTask: Void = refreshDevices(bridge)
+        async let notificationsTask: Void = refreshNotificationSettings(bridge)
+        async let tlsPinTask: Void = syncLanTlsPinIfTrusted(bridge)
+        _ = await (recentTask, rulesTask, devicesTask, notificationsTask, tlsPinTask)
     }
 
     /// Securely upgrades an existing HTTP LAN profile to pinned HTTPS/WSS when verified
@@ -416,10 +497,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         }
     }
 
-    public func refreshAll() async {
-        guard let bridge = client else { return }
-        lastError = nil
-        var before = revision
+    private func refreshStatus(_ bridge: LanBridgeClient, before: Int) async {
         _ = await perform(bridge, { try await bridge.fetchStatus() }) { status in
             codexDesktopAvailable = status.codexDesktopAvailable
             let nextCodex = status.codexAvailable ?? false
@@ -435,22 +513,37 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 if hostName != status.hostName { hostName = status.hostName }
             }
         }
-        before = revision
+    }
+
+    private func refreshPendingApprovals(_ bridge: LanBridgeClient, before: Int) async {
         _ = await perform(bridge, { try await bridge.fetchApprovals() }) { values in
             if before == revision {
                 let nextApprovals = unique(values.filter { $0.status == .pending && !resolved.contains($0.id) })
                 if pendingApprovals != nextApprovals { pendingApprovals = nextApprovals }
             }
         }
-        before = revision
+    }
+
+    private func refreshConversationsList(_ bridge: LanBridgeClient, before: Int) async {
         _ = await perform(bridge, { try await bridge.fetchConversations(limit: 160) }) { values in
             if before == revision {
                 let nextConversations = unique(visibleHistory(values))
                 if conversations != nextConversations { conversations = nextConversations }
             }
         }
+    }
+
+    public func refreshAll() async {
+        guard let bridge = client else { return }
+        lastError = nil
+        let before = revision
+
+        async let statusTask: Void = refreshStatus(bridge, before: before)
+        async let approvalsTask: Void = refreshPendingApprovals(bridge, before: before)
+        async let conversationsTask: Void = refreshConversationsList(bridge, before: before)
+        async let detailsTask: Void = refreshDetails(bridge)
+        _ = await (statusTask, approvalsTask, conversationsTask, detailsTask)
         saveSnapshot()
-        await refreshDetails(bridge)
     }
 
     public func decide(approvalId: String, decision: ApprovalDecision, reason: String? = nil, rememberRule: Bool = false) async -> Bool {
@@ -520,12 +613,20 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func loadMedia(path: String, thumbnail: Bool = false) async -> Data? {
         let key = (thumbnail ? "thumb:" : "full:") + path
-        if let cached = mediaCache[key] { return cached }
-        if thumbnail, let fullCached = mediaCache["full:" + path] { return fullCached }
+        if let cached = mediaCache[key] {
+            mediaCacheOrder.removeAll { $0 == key }
+            mediaCacheOrder.append(key)
+            return cached
+        }
+        if thumbnail, let fullCached = mediaCache["full:" + path] {
+            let fullKey = "full:" + path
+            mediaCacheOrder.removeAll { $0 == fullKey }
+            mediaCacheOrder.append(fullKey)
+            return fullCached
+        }
         guard let bridge = client else { return nil }
         guard let bytes = try? await bridge.fetchMedia(path: path, thumbnail: thumbnail), client === bridge else { return nil }
-        if mediaCache.count > 60 { mediaCache.removeAll(keepingCapacity: true) }
-        mediaCache[key] = bytes
+        storeMediaCache(bytes, forKey: key)
         return bytes
     }
 
@@ -534,9 +635,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         do {
             let uploaded = try await bridge.uploadMedia(data: data, mimeType: mimeType, conversationId: conversationId)
             guard client === bridge else { return nil }
-            if mediaCache.count > 60 { mediaCache.removeAll(keepingCapacity: true) }
-            mediaCache["full:" + uploaded.path] = data
-            mediaCache["thumb:" + uploaded.path] = data
+            storeMediaCache(data, forKey: "full:" + uploaded.path)
+            storeMediaCache(data, forKey: "thumb:" + uploaded.path)
             return TranscriptImage(path: uploaded.path, mimeType: uploaded.mimeType)
         } catch {
             if client === bridge { lastError = error.localizedDescription }
@@ -585,6 +685,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 existing: transcriptsByConversation[conversationId] ?? [],
                 incoming: items
             )
+            touchTranscriptCache(conversationId)
         }
     }
 
@@ -611,11 +712,13 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func subscribeTranscript(conversationId: String) async {
         activeTranscriptIds.insert(conversationId)
+        touchTranscriptCache(conversationId)
         await client?.subscribe(conversationId: conversationId)
     }
 
     public func unsubscribeTranscript(conversationId: String) async {
         activeTranscriptIds.remove(conversationId)
+        evictInactiveTranscriptsIfNeeded()
         await client?.unsubscribe(conversationId: conversationId)
     }
 
@@ -702,9 +805,10 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 isTransientlyReconnecting = false
             }
         case .disconnected:
-            reconnectGraceTask?.cancel()
-            reconnectGraceTask = nil
-            isTransientlyReconnecting = false
+            if !isTransientlyReconnecting {
+                reconnectGraceTask?.cancel()
+                reconnectGraceTask = nil
+            }
         }
     }
 
@@ -714,11 +818,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         reconnectGraceTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2.5))
             guard let self, !Task.isCancelled else { return }
-            if case .connected = self.connectionState {
-                self.isTransientlyReconnecting = false
-            } else {
-                self.isTransientlyReconnecting = false
-            }
+            self.isTransientlyReconnecting = false
+            self.reconnectGraceTask = nil
         }
     }
 

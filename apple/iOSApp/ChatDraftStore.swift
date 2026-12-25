@@ -92,6 +92,7 @@ struct ConversationDraft {
 
 @Observable @MainActor final class ChatDraftStore {
     private var drafts: [String: ConversationDraft] = [:]
+    @ObservationIgnored private var persistTasks: [String: Task<Void, Never>] = [:]
     private let textStoragePrefix = "agy.chatDraft.text."
 
     func key(hostId: String?, conversationId: String) -> String {
@@ -160,21 +161,36 @@ struct ConversationDraft {
         d.images.removeAll { sentImageIds.contains($0.id) }
         d.isSending = false
         d.revision += 1
-        save(d, forKey: k)
+        save(d, forKey: k, immediate: true)
     }
 
-    private func save(_ draft: ConversationDraft, forKey k: String) {
+    private func save(_ draft: ConversationDraft, forKey k: String, immediate: Bool = false) {
         if !draft.hasContent && !draft.isSending {
+            persistTasks[k]?.cancel()
+            persistTasks[k] = nil
             drafts.removeValue(forKey: k)
             UserDefaults.standard.removeObject(forKey: textStoragePrefix + k)
             return
         }
         drafts[k] = draft
         let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            UserDefaults.standard.removeObject(forKey: textStoragePrefix + k)
-        } else {
-            UserDefaults.standard.set(draft.text, forKey: textStoragePrefix + k)
+        let storageKey = textStoragePrefix + k
+        persistTasks[k]?.cancel()
+        if immediate || trimmed.isEmpty {
+            persistTasks[k] = nil
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: storageKey)
+            } else {
+                UserDefaults.standard.set(draft.text, forKey: storageKey)
+            }
+            return
+        }
+        let textToSave = draft.text
+        persistTasks[k] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled else { return }
+            UserDefaults.standard.set(textToSave, forKey: storageKey)
+            self.persistTasks[k] = nil
         }
     }
 }

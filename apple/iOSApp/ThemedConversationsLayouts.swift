@@ -3,6 +3,18 @@ import AntigravityRemoteShared
 
 // MARK: - Helpers
 
+private let themedMonthDayDashFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "MM-dd"
+    return formatter
+}()
+
+private let themedMonthDaySlashFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "MM/dd"
+    return formatter
+}()
+
 func compactTimeLabel(_ date: Date) -> String {
     let seconds = max(0, Int(Date().timeIntervalSince(date)))
     if seconds < 60 { return "刚刚" }
@@ -12,9 +24,7 @@ func compactTimeLabel(_ date: Date) -> String {
     if hours < 24 { return "\(hours)小时前" }
     let days = hours / 24
     if days < 7 { return "\(days)天前" }
-    let formatter = DateFormatter()
-    formatter.dateFormat = "MM-dd"
-    return formatter.string(from: date)
+    return themedMonthDayDashFormatter.string(from: date)
 }
 
 func shortMonoTimeLabel(_ date: Date) -> String {
@@ -26,9 +36,7 @@ func shortMonoTimeLabel(_ date: Date) -> String {
     if hours < 24 { return "\(hours)h" }
     let days = hours / 24
     if days < 30 { return "\(days)d" }
-    let formatter = DateFormatter()
-    formatter.dateFormat = "MM/dd"
-    return formatter.string(from: date)
+    return themedMonthDaySlashFormatter.string(from: date)
 }
 
 extension ConversationGroup {

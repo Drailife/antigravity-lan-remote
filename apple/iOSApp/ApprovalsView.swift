@@ -4,6 +4,7 @@ import AntigravityRemoteShared
 struct ApprovalsView: View {
     @Bindable var store: ApprovalStore
     @Binding var selectedTab: Int
+    var onOpenConversation: (String) -> Void = { _ in }
     @Environment(\.appUITheme) private var uiTheme
     @Environment(\.appVisualTheme) private var visualTheme
     @Environment(\.colorScheme) private var colorScheme
@@ -22,9 +23,25 @@ struct ApprovalsView: View {
 
                 if let error = store.lastError {
                     Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                            .font(.footnote)
+                        HStack(alignment: .top, spacing: 10) {
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                                .font(.footnote)
+                            Spacer(minLength: 8)
+                            Button("重试") {
+                                Task { await store.refreshAll() }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            Button {
+                                store.clearError()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭错误提示")
+                        }
                     }
                 }
 
@@ -76,6 +93,9 @@ struct ApprovalsView: View {
                                             reason: "Deferred to desktop from iPhone"
                                         )
                                     }
+                                },
+                                onOpenConversation: approval.conversationId.isEmpty ? nil : {
+                                    onOpenConversation(approval.conversationId)
                                 }
                             )
                             .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
@@ -90,21 +110,37 @@ struct ApprovalsView: View {
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(store.recentApprovals) { item in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.toolName)
-                                            .font(.subheadline.bold())
+                                let badge = approvalStatusBadge(item.status)
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(item.toolName)
+                                                .font(.subheadline.bold())
+                                            if let title = item.conversationTitle, !title.isEmpty {
+                                                Text("· \(title)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
                                         Text(item.redactedPreview)
                                             .font(.caption.monospaced())
                                             .lineLimit(2)
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text(item.status.rawValue)
-                                        .font(.caption.bold())
+                                    Text(badge.label)
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(badge.color)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
-                                        .background(.quaternary, in: Capsule())
+                                        .background(badge.color.opacity(0.14), in: Capsule())
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if !item.conversationId.isEmpty {
+                                        onOpenConversation(item.conversationId)
+                                    }
                                 }
                             }
                         }
@@ -152,12 +188,44 @@ struct ApprovalsView: View {
                 Circle()
                     .fill(connectionColor)
                     .frame(width: 10, height: 10)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.hostName.isEmpty ? "未配对电脑" : store.hostName)
-                        .font(.headline)
-                    Text(connectionDescription)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if store.savedProfiles.count > 1 {
+                    Menu {
+                        ForEach(store.savedProfiles) { profile in
+                            Button {
+                                if store.activeProfile?.id != profile.id {
+                                    store.connect(profile: profile)
+                                }
+                            } label: {
+                                if store.activeProfile?.id == profile.id {
+                                    Label(profile.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(profile.displayName)
+                                }
+                            }
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Text(store.activeDisplayName)
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(connectionDescription)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.activeDisplayName)
+                            .font(.headline)
+                        Text(connectionDescription)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Picker("模式", selection: Binding(
@@ -224,6 +292,15 @@ struct ApprovalsView: View {
             return store.activeProfile == nil ? "前往「设置」配对电脑" : "已断开连接"
         }
     }
+    private func approvalStatusBadge(_ status: ApprovalStatus) -> (label: String, color: Color) {
+        switch status {
+        case .pending: return ("待审批", .orange)
+        case .approved: return ("已批准", .green)
+        case .denied: return ("已拒绝", .red)
+        case .deferredToMac: return ("交回电脑", .blue)
+        case .expired: return ("已超时", .secondary)
+        }
+    }
 }
 
 struct ApprovalCardView: View {
@@ -232,6 +309,7 @@ struct ApprovalCardView: View {
     let onApprove: (Bool) -> Void
     let onDenyTap: () -> Void
     let onDefer: () -> Void
+    var onOpenConversation: (() -> Void)? = nil
 
     @Environment(\.appUITheme) private var uiTheme
     @Environment(\.appVisualTheme) private var visualTheme
@@ -264,7 +342,27 @@ struct ApprovalCardView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if let title = approval.conversationTitle, !title.isEmpty {
+                if let onOpenConversation {
+                    Button(action: onOpenConversation) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "bubble.left.and.text.bubble.right")
+                                .font(.caption2)
+                            Text((approval.conversationTitle?.isEmpty == false ? approval.conversationTitle! : "查看所属会话"))
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("查看上下文")
+                                .font(.caption2.weight(.semibold))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                } else if let title = approval.conversationTitle, !title.isEmpty {
                     Text(title)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -353,11 +451,17 @@ struct ApprovalCardView: View {
                 .opacity(isBusy || remaining <= 0 ? 0.45 : 1)
                 .disabled(isBusy || remaining <= 0)
 
-                Button("放行并记住此规则") {
-                    onApprove(true)
+                if remaining <= 0 {
+                    Label("已超时，已自动交回电脑端处理", systemImage: "clock.badge.exclamationmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                } else {
+                    Button("放行并记住此规则") {
+                        onApprove(true)
+                    }
+                    .font(.caption)
+                    .disabled(isBusy)
                 }
-                .font(.caption)
-                .disabled(isBusy || remaining <= 0)
             }
             .padding(10)
             .overlay(

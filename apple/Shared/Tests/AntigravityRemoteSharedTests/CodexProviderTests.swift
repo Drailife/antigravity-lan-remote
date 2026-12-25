@@ -111,7 +111,10 @@ private let thread = "codex:thread_1234"
     store.connect(profile: testProfile)
     let refresh = Task { await store.refreshAll() }
     let cancel = Task { await store.cancelConversation(id: thread) }
-    try await eventually { await http.requests.count == 2 }
+    try await eventually {
+        let paths = await http.requests.compactMap { $0.url?.path }
+        return paths.contains("/api/v1/status") && paths.contains("/api/v1/conversations/\(thread)/cancel")
+    }
     store.disconnect()
     gate.continuation.finish()
     await refresh.value

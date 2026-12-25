@@ -2,11 +2,29 @@ import SwiftUI
 import UIKit
 import AntigravityRemoteShared
 
+@Observable
+@MainActor
+final class AppNavigationRouter {
+    var selectedTab: Int = 0
+    var requestedConversationId: String?
+
+    func openApprovals() {
+        selectedTab = 1
+    }
+
+    func openConversation(id: String) {
+        guard !id.isEmpty else { return }
+        selectedTab = 0
+        requestedConversationId = id
+    }
+}
+
 @main
 struct AntigravityRemoteiOSApp: App {
     @State private var store: ApprovalStore
     @State private var draftStore = ChatDraftStore()
     @State private var discovery = BonjourDiscovery()
+    @State private var router = AppNavigationRouter()
     @State private var notificationManager: NotificationManager
     @State private var watchBridge: PhoneWatchBridge
 
@@ -17,12 +35,23 @@ struct AntigravityRemoteiOSApp: App {
             platform: "ios"
         )
         store.setHistoryMonths(UserDefaults.standard.object(forKey: "conversationHistoryMonths") as? Int ?? 1)
+        let router = AppNavigationRouter()
         let notifications = NotificationManager(store: store)
         let watchBridge = PhoneWatchBridge(store: store)
+
+        notifications.onOpenApprovalsTab = {
+            router.openApprovals()
+        }
+        notifications.onOpenConversation = { conversationId in
+            router.openConversation(id: conversationId)
+        }
 
         store.onApprovalRequested = { [weak store] approval in
             guard store?.mode == .remote else { return }
             notifications.scheduleApprovalNotification(approval)
+        }
+        store.onApprovalResolved = { approvalId in
+            notifications.clearApprovalNotification(approvalId: approvalId)
         }
         store.onTaskStopped = { [weak store] stopped in
             guard store?.mode == .remote else { return }
@@ -34,6 +63,7 @@ struct AntigravityRemoteiOSApp: App {
         }
 
         _store = State(initialValue: store)
+        _router = State(initialValue: router)
         _notificationManager = State(initialValue: notifications)
         _watchBridge = State(initialValue: watchBridge)
     }
@@ -44,7 +74,8 @@ struct AntigravityRemoteiOSApp: App {
                 store: store,
                 draftStore: draftStore,
                 discovery: discovery,
-                watchBridge: watchBridge
+                watchBridge: watchBridge,
+                router: router
             )
             .task {
                 notificationManager.configure()
@@ -70,7 +101,7 @@ struct RootTabView: View {
     @Bindable var draftStore: ChatDraftStore
     @Bindable var discovery: BonjourDiscovery
     var watchBridge: PhoneWatchBridge
-    @State private var selectedTab = 0
+    @Bindable var router: AppNavigationRouter
     @AppStorage(ThemeStorageKeys.uiTheme) private var uiThemeRaw = AppUITheme.modularCards.rawValue
     @AppStorage(ThemeStorageKeys.visualTheme) private var visualThemeRaw = AppVisualTheme.classic.rawValue
     @AppStorage(ThemeStorageKeys.ambientEffectsEnabled) private var ambientEffectsEnabled = true
@@ -110,23 +141,34 @@ struct RootTabView: View {
 
     var body: some View {
         ZStack {
-            ConversationsView(store: store, draftStore: draftStore, selectedTab: $selectedTab)
-                .opacity(selectedTab == 0 ? 1 : 0)
-                .allowsHitTesting(selectedTab == 0)
-                .zIndex(selectedTab == 0 ? 1 : 0)
-                .accessibilityHidden(selectedTab != 0)
+            ConversationsView(
+                store: store,
+                draftStore: draftStore,
+                selectedTab: $router.selectedTab,
+                requestedConversationId: $router.requestedConversationId
+            )
+                .opacity(router.selectedTab == 0 ? 1 : 0)
+                .allowsHitTesting(router.selectedTab == 0)
+                .zIndex(router.selectedTab == 0 ? 1 : 0)
+                .accessibilityHidden(router.selectedTab != 0)
 
-            ApprovalsView(store: store, selectedTab: $selectedTab)
-                .opacity(selectedTab == 1 ? 1 : 0)
-                .allowsHitTesting(selectedTab == 1)
-                .zIndex(selectedTab == 1 ? 1 : 0)
-                .accessibilityHidden(selectedTab != 1)
+            ApprovalsView(
+                store: store,
+                selectedTab: $router.selectedTab,
+                onOpenConversation: { conversationId in
+                    router.openConversation(id: conversationId)
+                }
+            )
+                .opacity(router.selectedTab == 1 ? 1 : 0)
+                .allowsHitTesting(router.selectedTab == 1)
+                .zIndex(router.selectedTab == 1 ? 1 : 0)
+                .accessibilityHidden(router.selectedTab != 1)
 
-            SettingsView(store: store, discovery: discovery, watchBridge: watchBridge, selectedTab: $selectedTab)
-                .opacity(selectedTab == 2 ? 1 : 0)
-                .allowsHitTesting(selectedTab == 2)
-                .zIndex(selectedTab == 2 ? 1 : 0)
-                .accessibilityHidden(selectedTab != 2)
+            SettingsView(store: store, discovery: discovery, watchBridge: watchBridge, selectedTab: $router.selectedTab)
+                .opacity(router.selectedTab == 2 ? 1 : 0)
+                .allowsHitTesting(router.selectedTab == 2)
+                .zIndex(router.selectedTab == 2 ? 1 : 0)
+                .accessibilityHidden(router.selectedTab != 2)
         }
         .tint(palette.accent)
         .environment(\.appUITheme, uiTheme)

@@ -254,12 +254,16 @@ export class Bridge {
       ((type === 'transcript.delta' || type === 'task.stopped' || type === 'conversation.deleted') &&
         typeof payload?.conversationId === 'string' &&
         payload.conversationId.startsWith('claude:'));
-    const message = this.envelope(type, wire);
+    const recipients = [];
     for (const peer of this.peers) {
       if (isDeepSeekEvent && !peer.supportsDeepSeek) continue;
       if (isClaudeEvent && !peer.supportsClaude) continue;
-      if (type !== 'transcript.delta' || peer.subscriptions.has(payload.conversationId))
-        peer.send(message);
+      if (type === 'transcript.delta' && !peer.subscriptions.has(payload.conversationId)) continue;
+      recipients.push(peer);
+    }
+    if (recipients.length) {
+      const message = this.envelope(type, wire);
+      for (const peer of recipients) peer.send(message);
     }
     if (approvalEvent) {
       const id = payload.conversationId;

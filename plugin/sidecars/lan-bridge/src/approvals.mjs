@@ -191,6 +191,16 @@ export class Approvals {
     this.pending = new Map();
     this.recent = [];
     this.hostConfigCache = { mtimeMs: -1, state: { allTools: false, commands: false } };
+    this.regexCache = new Map();
+  }
+  compilePattern(pattern) {
+    let re = this.regexCache.get(pattern);
+    if (!re) {
+      re = new RegExp(pattern);
+      if (this.regexCache.size > 512) this.regexCache.clear();
+      this.regexCache.set(pattern, re);
+    }
+    return re;
   }
   hostTurboState() {
     if (!this.hostConfigPath) return { allTools: false, commands: false };
@@ -223,6 +233,7 @@ export class Approvals {
     const next = { ...this.rules, ...patch };
     saveJson(this.path, next);
     this.rules = next;
+    this.regexCache.clear();
     return next;
   }
   list(status = 'pending') {
@@ -279,7 +290,7 @@ export class Approvals {
     const override = this.rules.projectOverrides[project] ?? {};
     const patterns = (key) => [...this.rules[key], ...(override[key] ?? [])];
     const matches = (pattern) => {
-      const re = new RegExp(pattern);
+      const re = this.compilePattern(pattern);
       return matchTargets.some((value) => re.test(value));
     };
     if (patterns('denyCommandPatterns').some(matches))
@@ -327,7 +338,7 @@ export class Approvals {
       commandTool &&
       command &&
       patterns('allowCommandPatterns').some(
-        (p) => new RegExp(p).test(command) && (!defaults.allowCommandPatterns.includes(p) || defaultReadOnly(command))
+        (p) => this.compilePattern(p).test(command) && (!defaults.allowCommandPatterns.includes(p) || defaultReadOnly(command))
       );
     if (readOnly || allowed) {
       if (supportsPassthrough) return { decision: 'passthrough', reason: 'Auto-passed by LAN Remote rule' };

@@ -152,3 +152,27 @@ import Testing
     #expect(groupTranscriptItems([old,final][...]) == [.single(old), .answer(final: final, process: [])])
     #expect(groupTranscriptItems(progress[...]).count == 4)
 }
+
+@MainActor @Test func transcriptCacheEvictsInactiveAndNotifiesResolved() async throws {
+    let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+        LanBridgeClient(profile: p, platform: platform, httpTransport: MockHTTP { _ in (200, "{}") }, wsTransportFactory: { MockSocket() })
+    })
+    store.connect(profile: testProfile)
+
+    var resolvedIds: [String] = []
+    store.onApprovalResolved = { id in resolvedIds.append(id) }
+    let a = try fixture(ApprovalRequest.self, approvalJSON)
+    store.apply(event: .approvalRequested(a))
+    store.apply(event: .approvalResolved(.init(id: a.id, status: .approved, decision: .allow, resolvedBy: "ios")))
+    #expect(resolvedIds == [a.id])
+
+    await store.subscribeTranscript(conversationId: "conv-0")
+    for idx in 0..<30 {
+        let item = TranscriptItem(id: "m-\(idx)", conversationId: "conv-\(idx)", role: .assistant, kind: .text, text: "hi", timestamp: Date())
+        store.apply(event: .transcriptDelta(.init(conversationId: "conv-\(idx)", items: [item])))
+    }
+    #expect(store.transcriptsByConversation.count <= 24)
+    #expect(store.transcriptsByConversation["conv-0"] != nil)
+    #expect(store.transcriptsByConversation["conv-29"] != nil)
+    store.disconnect()
+}
