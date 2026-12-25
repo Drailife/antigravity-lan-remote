@@ -499,6 +499,56 @@ test('只终止匹配的 Antigravity 子进程，停止不会产生异常消息'
   await other;
 });
 
+test('桌面 relay 离线时，从持久化缓存与项目目录推断 Antigravity 文件夹归属', async (t) => {
+  const { path, conversations: c1 } = setup(t, { lsAddress: '', csrfToken: '' });
+  const dir = c1.brainDir;
+  const dataDir = join(dir, 'data');
+  const projectsDir = join(dir, 'projects');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(projectsDir, { recursive: true });
+  writeFileSync(
+    join(projectsDir, 'proj-1.json'),
+    JSON.stringify({
+      id: 'proj-1',
+      name: '远程控制',
+      projectResources: { resources: [{ folderUri: 'file:///Users/demo/Projects/remote-ctrl' }] },
+    })
+  );
+  writeFileSync(
+    path,
+    jsonl({
+      type: 'USER_INPUT',
+      content: '[agy-fast startup snapshot] Workspace: /Users/demo/Projects/remote-ctrl/app\nhello',
+    })
+  );
+
+  // Offline scan infers project folder and matching desktop project from transcript + projectsDir
+  const offline = new Conversations({ brainDir: dir, dataDir, projectsDir, lsAddress: '', csrfToken: '', codex: false, deepseek: false, claude: false, relay: false });
+  offline.scan();
+  const inferred = offline.list().find((row) => row.id === 'conv');
+  assert.equal(inferred.projectPath, '/Users/demo/Projects/remote-ctrl/app');
+  assert.equal(inferred.desktopProjectId, 'proj-1');
+  assert.equal(inferred.desktopProjectName, '远程控制');
+
+  // Synced desktop metadata is persisted across restarts even when relay is offline
+  offline.callDesktopRelayGet = async () => ({
+    reachable: true,
+    ok: true,
+    data: { conversations: [{ id: 'conv', title: '桌面标题', projectId: 'proj-1', projectPath: '/Users/demo/Projects/remote-ctrl' }] },
+  });
+  await offline.refresh();
+  const restarted = new Conversations({ brainDir: dir, dataDir, projectsDir: null, lsAddress: '', csrfToken: '', codex: false, deepseek: false, claude: false, relay: false });
+  restarted.scan();
+  const restored = restarted.list().find((row) => row.id === 'conv');
+  assert.equal(restored.title, '桌面标题');
+  assert.equal(restored.desktopProjectId, 'proj-1');
+  assert.equal(restored.desktopProjectName, '远程控制');
+  assert.equal(restored.projectPath, '/Users/demo/Projects/remote-ctrl');
+  offline.close();
+  restarted.close();
+  c1.close();
+});
+
 test('桌面端拒绝或已结束时不误报成功，不向空闲会话发送消息', async t => {
   const { conversations: c } = setup(t, { lsAddress: '', csrfToken: '' });
   c.observe({ conversationId: 'a' }, 'running');

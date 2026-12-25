@@ -1,6 +1,7 @@
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, watch } from 'node:fs';
 import { basename, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
@@ -273,6 +274,76 @@ function projectMetadata(row, projectsDir, names) {
   return { desktopProjectId: id, desktopProjectName: name ? redact(name) : undefined };
 }
 
+function loadProjectRoots(projectsDir) {
+  if (!projectsDir) return [];
+  let files;
+  try {
+    files = readdirSync(projectsDir);
+  } catch {
+    return [];
+  }
+  const home = homedir().replace(/[\\/]+$/, '');
+  const roots = [];
+  for (const file of files) {
+    if (!file.endsWith('.json')) continue;
+    try {
+      const project = readJson(join(projectsDir, file), null);
+      if (!project?.id || typeof project.name !== 'string' || !project.name.trim()) continue;
+      const resources = Array.isArray(project.projectResources?.resources) ? project.projectResources.resources : [];
+      for (const r of resources) {
+        const uri = r?.folderUri;
+        if (typeof uri !== 'string' || !uri) continue;
+        let folderPath = '';
+        if (uri.startsWith('file://')) {
+          try { folderPath = fileURLToPath(uri); } catch { continue; }
+        } else if (isLocalAbsPath(uri)) {
+          folderPath = uri;
+        }
+        const normalized = folderPath.replace(/[\\/]+$/, '');
+        if (!normalized || normalized === home) continue;
+        roots.push({ id: project.id, name: redact(project.name.trim()), root: normalized });
+      }
+    } catch { /* Ignore malformed or mid-write project files */ }
+  }
+  roots.sort((a, b) => b.root.length - a.root.length);
+  return roots;
+}
+
+function inferProjectFromHead(headText, projectRoots) {
+  if (!headText) return null;
+  const matchRoot = (candidate) => {
+    const clean = candidate.replace(/[\\/]+$/, '');
+    return projectRoots.find(
+      (p) => clean === p.root || clean.startsWith(p.root + '/') || clean.startsWith(p.root + '\\')
+    );
+  };
+
+  // Prefer explicit workspace snapshot path when present
+  const wsMatch = headText.match(/\[agy-fast startup snapshot\] Workspace:\s*([^\r\n\\"]+)/);
+  if (wsMatch?.[1]) {
+    const ws = wsMatch[1].trim();
+    if (isLocalAbsPath(ws)) {
+      const proj = matchRoot(ws);
+      return proj
+        ? { projectPath: ws, desktopProjectId: proj.id, desktopProjectName: proj.name }
+        : { projectPath: ws };
+    }
+  }
+
+  // Fallback: longest-prefix match against configured project roots (excluding bare $HOME)
+  for (const proj of projectRoots) {
+    let idx = headText.indexOf(proj.root);
+    while (idx !== -1) {
+      const nextCh = headText[idx + proj.root.length] ?? '';
+      if (!nextCh || /[/\\"'`\s,;)\]}]/.test(nextCh)) {
+        return { projectPath: proj.root, desktopProjectId: proj.id, desktopProjectName: proj.name };
+      }
+      idx = headText.indexOf(proj.root, idx + 1);
+    }
+  }
+  return null;
+}
+
 export class Conversations {
   constructor(options) {
     const {
@@ -286,6 +357,10 @@ export class Conversations {
     this.archivedPath = options.dataDir ? join(options.dataDir, 'archived-conversations.json') : null;
     const savedArchived = this.archivedPath ? readJson(this.archivedPath, []) : [];
     this.archivedIds = new Set(Array.isArray(savedArchived) ? savedArchived.filter((s) => typeof s === 'string') : []);
+    this.metadataCachePath = options.dataDir ? join(options.dataDir, 'agy-metadata-cache.json') : null;
+    const savedMeta = this.metadataCachePath ? readJson(this.metadataCachePath, {}) : {};
+    this.metadataCache =
+      savedMeta && typeof savedMeta === 'object' && !Array.isArray(savedMeta) ? savedMeta : {};
     this.hiddenDesktopIds = new Set();
     this.projectsDir = options.projectsDir ?? (options.brainDir === undefined
       ? join(homedir(), '.gemini/config/projects') : null);
@@ -329,6 +404,28 @@ export class Conversations {
     try {
       saveJson(this.archivedPath, [...this.archivedIds]);
     } catch { /* Ignore persistence errors in read-only test dirs */ }
+  }
+  persistMetadataCache() {
+    if (!this.metadataCachePath) return;
+    try {
+      saveJson(this.metadataCachePath, this.metadataCache);
+    } catch { /* Ignore persistence errors in read-only test dirs */ }
+  }
+  rememberMetadata(id, patch) {
+    if (!id || id.startsWith('codex:') || id.startsWith('dsh:') || id.startsWith('claude:')) return;
+    const prev = this.metadataCache[id] ?? {};
+    const next = { ...prev };
+    if (typeof patch.projectPath === 'string' && patch.projectPath) next.projectPath = patch.projectPath;
+    if (typeof patch.desktopProjectId === 'string') {
+      next.desktopProjectId = patch.desktopProjectId;
+      if (typeof patch.desktopProjectName === 'string') next.desktopProjectName = patch.desktopProjectName;
+      else if (patch.desktopProjectName === undefined && 'desktopProjectName' in patch) delete next.desktopProjectName;
+    }
+    if (typeof patch.title === 'string' && patch.title && patch.title !== id) next.title = patch.title;
+    if (JSON.stringify(next) !== JSON.stringify(prev)) {
+      this.metadataCache[id] = next;
+      this.persistMetadataCache();
+    }
   }
   findAgyBin(options) {
     if (options.agyBin === false) return null;
@@ -409,7 +506,7 @@ export class Conversations {
     if (id.startsWith('claude:')) return this.claude?.observe(hook, runState, preview);
     if (id.startsWith('codex:')) return this.codex?.observe(hook, runState, preview);
     const summary = this.summaries.get(id);
-    return this.update(id, {
+    const patch = {
       runState,
       updatedAt: new Date().toISOString(),
       title:
@@ -419,7 +516,9 @@ export class Conversations {
         id,
       projectPath: hook.workspacePaths?.[0] ?? hook.cwd ?? summary?.projectPath ?? '',
       lastMessagePreview: preview ?? hook.lastUserInput ?? summary?.lastMessagePreview ?? '',
-    });
+    };
+    this.rememberMetadata(id, patch);
+    return this.update(id, patch);
   }
   setPending(id, count) {
     if (typeof id === 'string' && id.startsWith('claude:')) return this.claude?.setPending(id, count);
@@ -516,6 +615,7 @@ export class Conversations {
     this.scanBrain();
   }
   scanBrain() {
+    const projectRoots = loadProjectRoots(this.projectsDir);
     const dirs = [
       { dir: this.brainDir, source: 'desktop' },
       { dir: this.cliBrainDir, source: 'cli' },
@@ -534,7 +634,7 @@ export class Conversations {
         try {
           if (realpathSync(path) === path) {
             this.sessionSource.set(entry.name, source);
-            this.readTail(path, entry.name);
+            this.readTail(path, entry.name, projectRoots);
           }
         } catch (err) {
           if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes(err.code)) throw err;
@@ -542,7 +642,7 @@ export class Conversations {
       }
     }
   }
-  readTail(path, id) {
+  readTail(path, id, projectRoots = []) {
     const fd = openSync(path, 'r');
     try {
       const st = fstatSync(fd);
@@ -551,7 +651,7 @@ export class Conversations {
       let resetPreview = false;
       if (!tail || tail.ino !== st.ino || st.size < tail.offset) {
         resetPreview = Boolean(tail?.lastText || tail?.lastTool);
-        tail = { ino: st.ino, offset: 0, partial: Buffer.alloc(0), items: [] };
+        tail = { ino: st.ino, offset: 0, partial: Buffer.alloc(0), items: [], headSample: '' };
         this.tails.set(id, tail);
       }
       const added = [];
@@ -559,6 +659,9 @@ export class Conversations {
         const buf = Buffer.allocUnsafe(Math.min(st.size - tail.offset, 65536));
         const n = readSync(fd, buf, 0, buf.length, tail.offset);
         if (!n) break;
+        if ((tail.headSample?.length ?? 0) < 65536) {
+          tail.headSample = (tail.headSample ?? '') + buf.subarray(0, n).toString('utf8').slice(0, 65536 - (tail.headSample?.length ?? 0));
+        }
         const base = tail.offset - tail.partial.length;
         const bytes = Buffer.concat([tail.partial, buf.subarray(0, n)]);
         tail.offset += n;
@@ -578,10 +681,28 @@ export class Conversations {
         }
         tail.partial = Buffer.from(bytes.subarray(start));
       }
-      if (added.length || resetPreview || !this.summaries.has(id)) {
+      const prev = this.summaries.get(id);
+      const metaPatch = {};
+      const cached = this.metadataCache[id];
+      if (cached) {
+        if (!prev?.projectPath && cached.projectPath) metaPatch.projectPath = cached.projectPath;
+        if (prev?.desktopProjectId === undefined && typeof cached.desktopProjectId === 'string') {
+          metaPatch.desktopProjectId = cached.desktopProjectId;
+          if (cached.desktopProjectName) metaPatch.desktopProjectName = cached.desktopProjectName;
+        }
+        if ((!prev || prev.title === id) && cached.title) metaPatch.title = cached.title;
+      }
+      const hasProject = Boolean(prev?.projectPath || metaPatch.projectPath || prev?.desktopProjectId !== undefined || metaPatch.desktopProjectId !== undefined);
+      if (!hasProject && !tail.inferredProject && tail.headSample) {
+        tail.inferredProject = true;
+        const inferred = inferProjectFromHead(tail.headSample, projectRoots);
+        if (inferred) Object.assign(metaPatch, inferred);
+      }
+      if (added.length || resetPreview || !prev || Object.keys(metaPatch).length) {
         this.update(id, {
           updatedAt: st.mtime.toISOString(),
           ...(resetPreview ? { lastMessagePreview: '' } : {}),
+          ...metaPatch,
         });
         if (added.length) this.emit('transcript.delta', { conversationId: id, items: added });
       }
@@ -655,6 +776,7 @@ export class Conversations {
           const prev = this.summaries.get(row.id);
           if (!prev || row.updateTime > prev.updatedAt) patch.updatedAt = row.updateTime;
         }
+        this.rememberMetadata(row.id, patch);
         this.update(row.id, patch);
       }
       // Hide archived or subagent/child desktop brain dirs omitted by ListConversations
@@ -689,6 +811,7 @@ export class Conversations {
         for (const field of ['title', 'updatedAt', 'projectPath', 'lastMessagePreview'])
           if (typeof row[field] === 'string') patch[field] = redact(row[field]);
         if (!patch.title && typeof row.summary === 'string') patch.title = redact(row.summary);
+        this.rememberMetadata(key, patch);
         this.update(key, patch);
       }
     } catch {
