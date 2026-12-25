@@ -138,7 +138,7 @@ public enum AgentProvider: String, Codable, Sendable, Equatable, Hashable, CaseI
 }
 
 public enum FollowupMode: String, Sendable, Hashable {
-    case steer, restart, takeover
+    case steer, restart, takeover, append
 }
 
 public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
@@ -153,12 +153,16 @@ public struct ConversationSummary: Codable, Sendable, Equatable, Hashable, Ident
         guard followupMode == .steer, let codexTurnId, !codexTurnId.isEmpty else { return nil }
         return codexTurnId
     }
+    public var agySource: String?
     public var agyStopMode: String?
     public var followupMode: FollowupMode? {
         guard runState == .running || runState == .waitingApproval else { return nil }
         switch effectiveProvider {
         case .codex: return codexDesktop == true ? .steer : .restart
-        case .antigravity: return agyStopMode == "process" ? .restart : nil
+        case .antigravity:
+            if agyStopMode == "process" { return .restart }
+            if agyStopMode == "request" { return .append }
+            return nil
         case .deepseek, .claude: return .restart
         }
     }

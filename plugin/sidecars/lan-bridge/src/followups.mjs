@@ -52,11 +52,19 @@ async function interruptAndResume(engine, id, expectedTurnId, next) {
   return engine.sendMessage(id, next.text, next.model);
 }
 
-export async function followup(c, id, text, model, mode, expectedTurnId) {
+export async function followup(c, id, text, model, mode, expectedTurnId, rawPreview) {
   if (mode === 'takeover') return stopDesktop(c, id, expectedTurnId, { text, model });
-  if (!['restart', 'steer'].includes(mode)) throw invalid('不支持此发送方式，请更新客户端');
+  if (!['restart', 'steer', 'append'].includes(mode)) throw invalid('不支持此发送方式，请更新客户端');
   const engine = id.startsWith('codex:') ? c.codex : id.startsWith('dsh:') ? c.deepseek : id.startsWith('claude:') ? c.claude : c;
   const row = engine?.summaries.get(id);
+  if (mode === 'append') {
+    if (engine !== c || c.agyRuns.has(id) || c.sessionSource.get(id) === 'cli')
+      throw busy('此会话不支持运行中追加消息');
+    if (!row) throw busy('会话不存在，请刷新后重试');
+    if (row.runState === 'idle') return c.sendMessage(id, text, { model });
+    if (!['running', 'waiting_approval'].includes(row.runState)) throw busy('当前状态暂不可追加，请稍后重试');
+    return c.appendDesktopMessage(id, text, rawPreview || text, model);
+  }
   if (!row || !['running', 'waiting_approval'].includes(row.runState)) throw busy('本轮已结束，请重新发送');
   if (mode === 'steer') {
     if (engine !== c.codex || !row.codexDesktop) throw busy('此会话不支持即时引导');

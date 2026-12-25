@@ -2,7 +2,7 @@ import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, re
 import { basename, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
@@ -13,6 +13,31 @@ import { DeepSeekHarness } from './deepseek.mjs';
 import { ClaudeCode, unavailable as claudeUnavailable } from './claude.mjs';
 
 const agentExec = promisify(execFile);
+// launchd does not export the macOS proxy settings to CLI subprocesses.
+let proxySnapshot;
+function systemProxy() {
+  if (!proxySnapshot || Date.now() >= proxySnapshot.until) {
+    let text = '';
+    try {
+      text = execFileSync('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8', timeout: 800 });
+    } catch { /* Keep the original environment when System Configuration is unavailable. */ }
+    proxySnapshot = { text, until: Date.now() + 15_000 };
+  }
+  return proxySnapshot.text;
+}
+
+export function agyEnvironment(env = process.env, platform = process.platform, readProxy = systemProxy) {
+  if (platform !== 'darwin' || env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy) return env;
+  const settings = Object.fromEntries([...readProxy().matchAll(/^\s*(HTTPS\w+)\s*:\s*(\S+)\s*$/gm)]
+    .map(([, key, value]) => [key, value]));
+  const port = Number(settings.HTTPSPort);
+  if (settings.HTTPSEnable !== '1' || !['localhost', '127.0.0.1', '::1'].includes(settings.HTTPSProxy)
+      || !Number.isInteger(port) || port < 1 || port > 65535) return env;
+  const host = settings.HTTPSProxy === '::1' ? '[::1]' : settings.HTTPSProxy;
+  const bypass = [env.NO_PROXY, env.no_proxy, 'localhost', '127.0.0.1', '::1'].filter(Boolean).join(',');
+  return { ...env, HTTPS_PROXY: `http://${host}:${port}`, NO_PROXY: bypass, no_proxy: bypass };
+}
+
 const roles = ['user', 'assistant', 'tool', 'system'];
 const kinds = ['text', 'tool_call', 'tool_result', 'error', 'status'];
 const states = ['idle', 'running', 'cancelling', 'waiting_approval'];
@@ -362,6 +387,7 @@ export class Conversations {
     this.metadataCache =
       savedMeta && typeof savedMeta === 'object' && !Array.isArray(savedMeta) ? savedMeta : {};
     this.hiddenDesktopIds = new Set();
+    this.subagentIds = new Set();
     this.projectsDir = options.projectsDir ?? (options.brainDir === undefined
       ? join(homedir(), '.gemini/config/projects') : null);
     this.lastRelaySyncAt = 0;
@@ -486,6 +512,7 @@ export class Conversations {
     if (patch.runState === 'idle') this.clearStop(id);
     const run = this.agyRuns.get(id);
     if (this.isStopping(id)) next.runState = 'cancelling';
+    next.agySource = this.sessionSource.get(id);
     next.agyStopMode = run ? 'process' : this.sessionSource.get(id) === 'cli' ? undefined : 'request';
     const tail = this.tails.get(id);
     next.title = redact(cleanUserText(next.title)) || id;
@@ -497,7 +524,7 @@ export class Conversations {
       tail?.lastText ?? tail?.lastTool ?? redact(cleanUserText(next.lastMessagePreview))
     ).slice(0, 240);
     this.summaries.set(id, next);
-    if (JSON.stringify(next) !== JSON.stringify(prev)) this.emit('conversation.updated', next);
+    if (!this.subagentIds.has(id) && JSON.stringify(next) !== JSON.stringify(prev)) this.emit('conversation.updated', next);
     return next;
   }
   observe(hook, runState, preview) {
@@ -532,7 +559,7 @@ export class Conversations {
       ...(this.deepseek?.summaries.values() ?? []),
       ...(this.claude?.summaries.values() ?? []),
     ]
-      .filter((c) => !this.archivedIds.has(c.id) && !this.hiddenDesktopIds.has(c.id))
+      .filter((c) => !this.archivedIds.has(c.id) && !this.hiddenDesktopIds.has(c.id) && !this.subagentIds.has(c.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
   }
@@ -628,8 +655,26 @@ export class Conversations {
       } catch {
         continue;
       }
+      // Read parent manifests before publishing any rows, regardless of directory order.
+      for (const parent of entries) {
+        if (!parent.isDirectory()) continue;
+        const dir = join(root, parent.name, '.system_generated', 'subagents');
+        try {
+          if (realpathSync(dir) !== dir) continue;
+          for (const file of readdirSync(dir, { withFileTypes: true })) {
+            if (!file.isFile() || !/^[a-zA-Z0-9_-]+\.json$/.test(file.name)) continue;
+            const child = file.name.slice(0, -5);
+            if (child === parent.name || this.subagentIds.has(child)) continue;
+            this.subagentIds.add(child);
+            // The manifest may arrive after a hook or an earlier filesystem scan.
+            if (this.summaries.has(child)) this.emit('conversation.deleted', { conversationId: child });
+          }
+        } catch (err) {
+          if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes(err.code)) throw err;
+        }
+      }
       for (const entry of entries) {
-        if (!entry.isDirectory() || entry.name.startsWith('codex:')) continue;
+        if (!entry.isDirectory() || entry.name.startsWith('codex:') || this.subagentIds.has(entry.name)) continue;
         const path = join(root, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
         try {
           if (realpathSync(path) === path) {
@@ -855,7 +900,7 @@ export class Conversations {
     const child = spawn(this.agyBin, args, {
       cwd: work,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      env: agyEnvironment(),
     });
     this.agyChildren.add(child);
     const run = { child, cancelled: false };
@@ -996,6 +1041,7 @@ export class Conversations {
     if (this.agyBin) {
       try {
         const { stdout } = await agentExec(this.agyBin, ['usage', '--json'], {
+          env: agyEnvironment(),
           timeout: 20_000,
           maxBuffer: 512 * 1024,
         });
@@ -1045,7 +1091,7 @@ export class Conversations {
   }
   async fetchModels(refresh = false) {
     const now = Date.now();
-    if (!refresh && this.modelsCache && now - this.modelsCache.at < 300_000) {
+    if (!refresh && this.modelsCache && now < this.modelsCache.expiresAt) {
       return this.modelsCache.value;
     }
     const catalog = modelCatalog(this.codex?.dir);
@@ -1058,6 +1104,7 @@ export class Conversations {
     if (this.agyBin) {
       try {
         const { stdout } = await agentExec(this.agyBin, ['models'], {
+          env: agyEnvironment(),
           timeout: 20_000,
           maxBuffer: 256 * 1024,
         });
@@ -1075,13 +1122,8 @@ export class Conversations {
         /* Fallback below if agy models fails */
       }
     }
-    if (!antigravity.length) {
-      antigravity = [
-        { id: 'pro', label: 'Pro (Auto)' },
-        { id: 'flash', label: 'Flash (Auto)' },
-        { id: 'flash_lite', label: 'Flash Lite' },
-      ];
-    }
+    const catalogFailed = !antigravity.length;
+    if (catalogFailed) antigravity = this.modelsCache?.value.antigravity ?? [];
     const deepseekModels = [
       { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
       { id: 'deepseek-flash', label: 'DeepSeek V4.1 Flash' },
@@ -1098,7 +1140,7 @@ export class Conversations {
       deepseek: deepseekModels,
       claude: claudeModels,
     };
-    this.modelsCache = { at: now, value };
+    this.modelsCache = { expiresAt: Date.now() + (catalogFailed ? 15_000 : 300_000), value };
     return value;
   }
   listWorkspaces() {
@@ -1129,7 +1171,7 @@ export class Conversations {
       ...(this.deepseek?.summaries.values() ?? []),
       ...(this.claude?.summaries.values() ?? []),
     ]) {
-      if (s.projectPath) record(s.projectPath, s.updatedAt, 1);
+      if (s.projectPath && !this.subagentIds.has(s.id)) record(s.projectPath, s.updatedAt, 1);
     }
     for (const root of [join(homedir(), 'Documents', 'Gemini'), join(homedir(), 'Projects'), join(homedir(), 'Code')]) {
       try {
@@ -1275,7 +1317,7 @@ export class Conversations {
       throw invalid('Invalid model');
     }
     if (options.delivery !== undefined)
-      return followup(this, id, finalText, model, options.delivery, options.expectedTurnId);
+      return followup(this, id, finalText, model, options.delivery, options.expectedTurnId, rawText || '[图片]');
     if (id.startsWith('codex:')) {
       if (!this.codex) throw unavailable();
       return this.codex.sendMessage(id, finalText, model);
@@ -1332,8 +1374,6 @@ export class Conversations {
             finalText,
             '--output-format',
             'stream-json',
-            '--mode',
-            'auto',
             ...(model ? ['--model', model] : []),
           ],
           cwd,
@@ -1344,6 +1384,36 @@ export class Conversations {
     const args = ['send-message', '--as-user', ...(model ? [`--model=${model}`] : []), id, finalText];
     await this.agent(args);
     return { ok: true, conversationId: id };
+  }
+  async appendDesktopMessage(id, finalText, rawPreview, model) {
+    if (this.isStopping(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', '正在等待任务停止');
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
+    if (this.agyRuns.has(id) || this.sessionSource.get(id) === 'cli') {
+      throw new BridgeError(409, 'CONVERSATION_BUSY', '此会话不支持运行中追加消息');
+    }
+    if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
+      const relay = await this.callDesktopRelay('/send-message', {
+        conversationId: id,
+        message: finalText,
+        asUser: true,
+        ...(model ? { model } : {}),
+      });
+      if (relay.reachable) {
+        if (relay.ok) {
+          this.observe({ conversationId: id, lastUserInput: rawPreview || '[图片]' }, 'running');
+          return { ok: true, conversationId: id, provider: 'antigravity', via: 'desktop-relay', appended: true };
+        }
+        throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error);
+      }
+      throw new BridgeError(
+        503,
+        'AGENTAPI_UNAVAILABLE',
+        '桌面端 Sidecar 中继（LAN Remote Agent Relay）未运行，请在 Antigravity 的 Automations 页面开启它。'
+      );
+    }
+    const args = ['send-message', '--as-user', ...(model ? [`--model=${model}`] : []), id, finalText];
+    await this.agent(args);
+    return { ok: true, conversationId: id, provider: 'antigravity', appended: true };
   }
   isStopping(id) {
     return this.stopRequests.has(id) || this.agyRuns.get(id)?.cancelled === true;
@@ -1439,7 +1509,7 @@ export class Conversations {
     if (source === 'cli') {
       if (!this.agyBin) throw new BridgeError(503, 'AGENTAPI_UNAVAILABLE', 'agy CLI unavailable');
       try {
-        await agentExec(this.agyBin, ['conversations', 'clean', '--yes', id], { timeout: 20_000 });
+        await agentExec(this.agyBin, ['conversations', 'clean', '--yes', id], { env: agyEnvironment(), timeout: 20_000 });
       } catch (err) {
         throw new BridgeError(502, 'AGENTAPI_ERROR', redact(err.stderr || err.message || 'Delete failed').slice(0, 300));
       }
@@ -1572,8 +1642,6 @@ export class Conversations {
             prompt,
             '--output-format',
             'stream-json',
-            '--mode',
-            'auto',
             ...(model ? ['--model', model] : []),
           ],
           options.cwd,

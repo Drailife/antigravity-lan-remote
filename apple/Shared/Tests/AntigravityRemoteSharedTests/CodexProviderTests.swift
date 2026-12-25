@@ -152,6 +152,8 @@ private let thread = "codex:thread_1234"
     #expect(item.followupMode == .restart)
     item.provider = .antigravity
     item.agyStopMode = "request"
+    #expect(item.followupMode == .append)
+    item.agyStopMode = nil
     #expect(item.followupMode == nil)
     item.agyStopMode = "process"
     #expect(item.followupMode == .restart)
@@ -161,14 +163,17 @@ private let thread = "codex:thread_1234"
     #expect(item.followupMode == nil)
     #expect(FollowupMode(rawValue: "queue") == nil)
     #expect(FollowupMode(rawValue: "clear") == nil)
+    #expect(FollowupMode(rawValue: "append") == .append)
     let mock = MockHTTP { req in
         #expect(req.url?.path == "/api/v1/conversations/c/followup")
         let body = try JSONDecoder().decode([String:String].self, from: req.httpBody!)
-        #expect(body["delivery"] == "steer")
+        #expect(body["delivery"] == "steer" || body["delivery"] == "append")
         return (200, #"{"ok":true}"#)
     }
     try await LanBridgeClient(profile: testProfile, platform: "ios", httpTransport: mock)
         .sendMessage(conversationId: "c", text: "调整", delivery: .steer)
+    try await LanBridgeClient(profile: testProfile, platform: "ios", httpTransport: mock)
+        .sendMessage(conversationId: "c", text: "追加说明", delivery: .append)
 }
 
 @MainActor @Test func capabilityHintsDoNotBlockHTTPMessageAttempts() async throws {

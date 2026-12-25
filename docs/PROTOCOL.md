@@ -166,7 +166,7 @@ stateDiagram-v2
 | `GET /api/v1/conversations/:id/transcript?afterEventId=&limit=50` | Bearer | 拉取会话增量/历史精简记录。可用 beforeEventId 替代 afterEventId，按时间正序返回指定消息之前最近的 limit 条，两者互斥且不包含游标消息 |
 | `POST /api/v1/conversations/:id/messages` | Bearer | 向已有会话追加消息，请求体包含 `text`。Claude Code 会话按 ID 恢复执行。 |
 | `POST /api/v1/conversations` | Bearer | 创建新会话并开始执行。请求体包含 `prompt`，可选 `title` 和 `provider`，默认创建 Antigravity 会话。 |
-| `GET /api/v1/models` | Bearer | 按 provider 返回模型列表。`claude` 是由 `{ id, label }` 对象组成的数组，当前模型 ID 为 `opus`、`sonnet` 和 `haiku`。无需能力标记。 |
+| `GET /api/v1/models` | Bearer | 按 provider 返回模型列表。Antigravity 读取本机 `agy models`，失败时复用最近成功的列表，无缓存时返回空数组。iOS 新建和追问均传所选 `model` ID，未选或失效时提示选择。`claude` 是由 `{ id, label }` 对象组成的数组，当前模型 ID 为 `opus`、`sonnet` 和 `haiku`。无需能力标记。 |
 
 创建 Claude Code 会话时指定 `provider: "claude"`，可选 `cwd`、`model` 和 `permissionMode`。
 
@@ -250,7 +250,9 @@ stateDiagram-v2
 
 模型列表从本机 models_cache.json 读取可见项，缺失时沿用静态列表。客户端原样回传模型 ID。组合 ID 为 `cx:<模型>:<强度>[:fast]`，Light 对应 low。Fast 仅用于支持该档位的 CLI 会话，会增加用量。桌面端仅传模型和强度，速度继承服务端设置。
 
-Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读查询本机 state_5.sqlite 和桌面旧版项目映射，优先采用明确的项目归属。未绑定项目的会话按工作目录匹配最深的项目根目录，同目录优先主根目录，再按桌面项目顺序选择。明确无项目、手机选择仅使用文件夹或没有匹配项目时显示「最近」。返回 `desktopProjectId` 和 `desktopProjectName`，空 ID 表示「最近」。缺少字段时仍按 projectPath 分组，实际执行目录不变。
+手机按引擎和完整工作目录分别归组 CLI 主会话。Antigravity 以 `agySource=cli` 为准，Codex 以 `codexDesktop=false` 为准，来源未知时保留原有归组。Claude Code 和 DeepSeek 当前仅接入 CLI。Codex 的 `source` 为 `subagent` 字符串或含该键的对象时过滤；单独的 `forked_from_id` 不代表子 Agent。
+
+Codex 桌面会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读查询本机 state_5.sqlite 和桌面旧版项目映射，优先采用明确的项目归属。未绑定项目的会话按工作目录匹配最深的项目根目录，同目录优先主根目录，再按桌面项目顺序选择。明确无项目、手机选择仅使用文件夹或没有匹配项目时显示「最近」。返回 `desktopProjectId` 和 `desktopProjectName`，空 ID 表示「最近」。缺少字段时仍按 projectPath 分组，实际执行目录不变。
 
 桌面会话列表同时读取活动日志和未归档的桌面线程索引，保留手机单独归档的设置。仅存在于索引中的会话按需从 thread_history_1.sqlite 读取用户和助手文字，不回放工具执行过程。WebSocket 快照返回全部可见会话。为兼容已安装的 iOS 和 watchOS，携带 X-Client-Platform 为 ios 或 watchos 且 limit=160 的列表请求视为全量同步。其他显式 limit 仍限制条数，先筛选客户端支持的引擎再截取。
 
@@ -279,6 +281,7 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 
 已配对设备调用 `POST /api/v1/conversations/{id}/followup`。`text`、`images` 和 `model` 与发送消息接口一致。必填字段 `delivery` 仅支持以下值。
 
+- `append` 用于 Antigravity 桌面会话（`agyStopMode == "request"`）。运行中直接通过桌面端 `agentapi send-message --as-user`（或中继 `/send-message`）将追加消息投递到当前会话队列，与 Antigravity 桌面端运行中追加一致；若送达前会话已变为空闲，自动退化为普通发送。
 - `steer` 向 Codex Desktop 当前轮次发送 `turn/steer`，使用 `expectedTurnId` 校验轮次，沿用当前模型。
 - `takeover` 用于 Codex Desktop。必须传入用户确认时的 `expectedTurnId`，取自会话摘要可选字段 `codexTurnId`。先按下文中断，再检查原线程空闲且旧客户端已退出，最后通过桌面服务在原线程发送一次。成功表示已启动续聊，不保证模型回复。中断与续聊是两次操作，不具备原子性。
 - `restart` 仅用于桥接持有的独立任务。终止旧进程，在本次请求内等待退出，确认会话空闲后直接发送一次。等待超过 5 秒或状态异常则报错，不再投递。
@@ -304,6 +307,8 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 中断和接管共用每会话互斥检查。轮次不符、重复操作、服务不支持或未确认结果时返回 409，不自动重试。中断已生效但续聊失败时请先刷新核对状态。该操作不锁定桌面，也不会回滚已经执行的命令。
 
 ### 停止 Antigravity 任务
+
+`ConversationSummary.agySource` 可选，值为 `desktop` 或 `cli`。手机按目录单独展示 CLI 主会话。两端扫描均排除父会话 `.system_generated/subagents/<id>.json` 标记的子会话。标记迟到时通过 `conversation.deleted` 从列表移除，保留磁盘记录。
 
 `ConversationSummary.agyStopMode` 为可选字段。当前桥接启动并持有的 agy CLI 子进程使用 `process`，桌面端使用 `request`。不受当前桥接管理的 CLI 和旧服务不显示停止按钮。
 

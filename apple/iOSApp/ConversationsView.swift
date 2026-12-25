@@ -1932,7 +1932,27 @@ struct ConversationDetailView: View {
     @State private var resumed = false
     @State private var confirmTakeover = false
     @State private var takeoverTurn: String?
+    @State private var isCancelling = false
+    @State private var confirmStop = false
+    @State private var stopTurn: String?
     private var delivery: FollowupMode? { liveConversation.followupMode }
+
+    private func triggerStop() {
+        let id = liveConversation.id
+        guard liveConversation.canStopTask, !isCancelling else { return }
+        let expectedTurn = liveConversation.desktopTurn
+        guard stopTurn == expectedTurn else {
+            actionError = "轮次已变更，请重新确认"
+            return
+        }
+        isCancelling = true
+        actionError = nil
+        Task {
+            let ok = await store.cancelConversation(id: id, expectedTurnId: expectedTurn)
+            isCancelling = false
+            if !ok { actionError = store.lastError ?? "未能停止任务，请刷新后重试" }
+        }
+    }
     @State private var scrollToBottomTrigger = 0
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
@@ -2142,6 +2162,10 @@ struct ConversationDetailView: View {
                     } else {
                         Text("沿用当前模型和强度")
                     }
+                } else if delivery == .append {
+                    Label("运行中可追加", systemImage: "text.badge.plus")
+                    Spacer()
+                    Text("无输入时右侧为停止")
                 } else if delivery == .restart {
                     Label("停止后继续", systemImage: "arrow.clockwise")
                     Spacer()
@@ -2576,12 +2600,16 @@ struct ConversationDetailView: View {
                         }
                     }
 
-                    let inputPlaceholder: String = switch conversation.effectiveProvider {
-                    case .codex: "向 Codex 发送追问…"
-                    case .claude: "向 Claude Code 发送追问…"
-                    case .deepseek: "向 DeepSeek 发送追问…"
-                    case .antigravity: "向 Antigravity 发送追问…"
-                    }
+                    let inputPlaceholder: String = {
+                        if delivery == .append { return "运行中，输入内容可追加消息…" }
+                        if delivery == .steer { return "运行中，输入内容可立即引导…" }
+                        switch conversation.effectiveProvider {
+                        case .codex: return "向 Codex 发送追问…"
+                        case .claude: return "向 Claude Code 发送追问…"
+                        case .deepseek: return "向 DeepSeek 发送追问…"
+                        case .antigravity: return "向 Antigravity 发送追问…"
+                        }
+                    }()
                     TextField(
                         inputPlaceholder,
                         text: draftTextBinding,
@@ -2598,28 +2626,96 @@ struct ConversationDetailView: View {
                             .stroke(palette.border, lineWidth: 0.85)
                     )
 
-                    let canSend = !openingThread && store.canAttemptSend && currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
-                    Button {
-                        if delivery == .restart { confirmRestart = true }
-                        else { sendDraft(mode: delivery) }
-                    } label: {
-                        if isSending {
-                            ProgressView()
+                    let isActiveTask = liveConversation.runState == .running
+                        || liveConversation.runState == .waitingApproval
+                        || liveConversation.runState == .cancelling
+                    let showStopButton = isActiveTask
+                        && !currentDraft.hasContent
+                        && (liveConversation.canStopTask || liveConversation.runState == .cancelling)
+                    let cooperativeStop = liveConversation.effectiveProvider == .antigravity
+                        && liveConversation.agyStopMode == "request"
+                    let canSend = !openingThread
+                        && store.canAttemptSend
+                        && currentDraft.hasContent
+                        && (liveConversation.runState == .idle || delivery != nil)
+
+                    Group {
+                        if showStopButton {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                stopTurn = liveConversation.desktopTurn
+                                if cooperativeStop || stopTurn != nil {
+                                    confirmStop = true
+                                } else {
+                                    triggerStop()
+                                }
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(palette.isDark ? Color.white.opacity(0.11) : Color.red.opacity(0.12))
+                                        .overlay(
+                                            Circle()
+                                                .stroke(Color.red.opacity(palette.isDark ? 0.35 : 0.28), lineWidth: 1)
+                                        )
+                                    if isCancelling || liveConversation.runState == .cancelling {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.red)
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                            .fill(Color(red: 0.94, green: 0.29, blue: 0.27))
+                                            .frame(width: 13, height: 13)
+                                    }
+                                }
                                 .frame(width: 34, height: 34)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isCancelling || liveConversation.runState == .cancelling)
+                            .accessibilityLabel(cooperativeStop ? "请求停止当前任务" : "停止当前任务")
+                            .confirmationDialog(
+                                cooperativeStop ? "请求 Antigravity 停止？" : "中断 Codex 桌面当前任务？",
+                                isPresented: $confirmStop,
+                                titleVisibility: .visible
+                            ) {
+                                Button("发送停止请求", role: .destructive) { triggerStop() }
+                                Button("取消", role: .cancel) {}
+                            } message: {
+                                Text(cooperativeStop
+                                     ? "将向当前会话发送停止指令并拒绝待执行的工具。已经开始的操作可能继续，最长等待确认 60 秒。"
+                                     : "已执行的操作不会撤销。")
+                            }
                         } else {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 32))
-                                .foregroundStyle(canSend ? palette.accent : Color.secondary.opacity(0.4))
+                            Button {
+                                if delivery == .restart { confirmRestart = true }
+                                else { sendDraft(mode: delivery) }
+                            } label: {
+                                if isSending {
+                                    ProgressView()
+                                        .frame(width: 34, height: 34)
+                                } else {
+                                    ZStack {
+                                        Circle()
+                                            .fill(canSend ? palette.accent : Color.secondary.opacity(0.28))
+                                        Image(systemName: delivery == .append ? "arrow.right" : "arrow.up")
+                                            .font(.system(size: 15, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .frame(width: 34, height: 34)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isSending || !canSend)
+                            .accessibilityLabel(delivery == .append ? "追加消息" : (delivery == .steer ? "立即引导发送" : "发送消息"))
+                            .confirmationDialog("停止当前任务并发送新消息？", isPresented: $confirmRestart, titleVisibility: .visible) {
+                                Button("停止后继续", role: .destructive) {
+                                    guard delivery == .restart else { return }
+                                    sendDraft(mode: .restart)
+                                }
+                                Button("取消", role: .cancel) {}
+                            }
                         }
                     }
-                    .disabled(isSending || !canSend)
-                    .confirmationDialog("停止当前任务并发送新消息？", isPresented: $confirmRestart, titleVisibility: .visible) {
-                        Button("停止后继续", role: .destructive) {
-                            guard delivery == .restart else { return }
-                            sendDraft(mode: .restart)
-                        }
-                        Button("取消", role: .cancel) {}
-                    }
+                    .animation(.snappy(duration: 0.18), value: showStopButton)
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
@@ -2780,23 +2876,6 @@ private struct ConversationRunningBanner: View {
     @Bindable var store: ApprovalStore
     let conversation: ConversationSummary
     @Binding var actionError: String?
-    @State private var isCancelling = false
-    @State private var confirmStop = false
-    @State private var stopTurn: String?
-
-    private func stop() {
-        let id = live.id
-        guard live.canStopTask, !isCancelling else { return }
-        let expectedTurn = live.desktopTurn
-        guard stopTurn == expectedTurn else { actionError = "轮次已变更，请重新确认"; return }
-        isCancelling = true
-        actionError = nil
-        Task {
-            let ok = await store.cancelConversation(id: id, expectedTurnId: expectedTurn)
-            isCancelling = false
-            if !ok { actionError = store.lastError ?? "未能停止任务，请刷新后重试" }
-        }
-    }
 
     private var live: ConversationSummary {
         store.conversations.first(where: { $0.id == conversation.id }) ?? conversation
@@ -2810,23 +2889,6 @@ private struct ConversationRunningBanner: View {
                 Text(bannerText)
                     .font(.caption.bold())
                 Spacer()
-                if live.canStopTask {
-                    let cooperative = live.effectiveProvider == .antigravity && live.agyStopMode == "request"
-                    Button(isCancelling ? "停止中…" : (cooperative ? "请求停止" : "停止"), role: .destructive) {
-                        stopTurn = live.desktopTurn
-                        if cooperative || stopTurn != nil { confirmStop = true } else { stop() }
-                    }
-                    .confirmationDialog(cooperative ? "请求 Antigravity 停止？" : "中断 Codex 桌面当前任务？", isPresented: $confirmStop, titleVisibility: .visible) {
-                        Button("发送停止请求", role: .destructive) { stop() }
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text(cooperative ? "将向当前会话发送停止指令并拒绝待执行的工具。已经开始的操作可能继续，最长等待确认 60 秒。" : "已执行的操作不会撤销。")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.small)
-                    .disabled(isCancelling || live.runState == .cancelling)
-                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)

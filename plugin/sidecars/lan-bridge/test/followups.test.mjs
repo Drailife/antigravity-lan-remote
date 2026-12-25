@@ -35,14 +35,30 @@ test('本地 Codex 引导必须匹配当前轮次，支持较长中文消息', a
   await assert.rejects(steer(path,'demo','old',text),{code:'STEER_FAILED'});
 });
 
-test('拒绝旧版队列指令和运行中的桌面追加，不转发任何消息', async t => {
+test('拒绝旧版队列指令，并支持运行中的 Antigravity 桌面会话 append 追加', async t => {
   const c = new Conversations({brainDir:'', agyBin:false});
   t.after(() => c.close());
   c.update('desktop1', {runState:'running'});
-  c.callDesktopRelay = async () => assert.fail('不可转发');
+  const forwarded = [];
+  c.callDesktopRelay = async (path, payload) => {
+    forwarded.push({ path, payload });
+    return { ok: true, reachable: true };
+  };
   for (const delivery of ['queue', 'clear', 'steer', 'restart', undefined]) {
     await assert.rejects(c.sendMessage('desktop1','调整',{delivery}));
   }
+  assert.equal(forwarded.length, 0);
+  const appended = await c.sendMessage('desktop1', '补充需求', { delivery: 'append' });
+  assert.equal(appended.ok, true);
+  assert.equal(appended.appended, true);
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].path, '/send-message');
+  assert.equal(forwarded[0].payload.conversationId, 'desktop1');
+  assert.equal(forwarded[0].payload.message, '补充需求');
+  assert.equal(forwarded[0].payload.asUser, true);
+  c.sessionSource.set('cli12345', 'cli');
+  c.update('cli12345', { runState: 'running' });
+  await assert.rejects(c.sendMessage('cli12345', '补充', { delivery: 'append' }), { code: 'CONVERSATION_BUSY' });
   c.update('desktop1',{runState:'idle'});
   await assert.rejects(c.sendMessage('desktop1','调整',{delivery:'queue'}));
 });
