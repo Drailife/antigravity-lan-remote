@@ -281,10 +281,12 @@ private let thread = "codex:thread_1234"
         #expect(req.url?.lastPathComponent == "desktop-session")
         #expect(req.httpMethod == "POST")
         let body = try JSONDecoder().decode([String:String].self, from: req.httpBody!)
-        let target = body["action"] == "fork" ? "codex:branch_5678" : thread
+        if body["turnId"] != nil { #expect(body == ["action":"forkAt", "turnId":"turn_2"]) }
+        let target = body["action"] == "forkAt" ? "codex:older_5678" : body["action"] == "fork" ? "codex:branch_5678" : thread
         return (200, #"{"id":"\#(target)","provider":"codex","codexDesktop":true,"title":"Test","runState":"idle","pendingApprovalCount":0,"updatedAt":"2026-12-08T07:10:00Z"}"#)
     }
     let client = LanBridgeClient(profile: testProfile, platform: "ios", httpTransport: http)
+    #expect(try await client.openDesktopSession(id: thread, fork: true, turnId: "turn_2").id == "codex:older_5678")
     #expect(try await client.openDesktopSession(id: thread, fork: false).id == thread)
     #expect(try await client.openDesktopSession(id: thread, fork: true).id == "codex:branch_5678")
     await #expect(throws: BridgeClientError.self) {

@@ -87,6 +87,8 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
             const reason = {
               'project/list': '无法读取 Codex 项目，请检查桌面服务版本',
               'project/create': '创建项目失败，请刷新桌面项目列表',
+              'thread/fork': '无法从这条回答创建分支，请检查桌面版本和会话状态',
+              'thread/turns/list': '分支可能已创建，请刷新列表核实最后一轮',
               'thread/start': '桌面未能在指定项目或目录新建会话',
               'turn/start': '桌面未确认发送，请刷新会话后再试',
             };

@@ -1,6 +1,12 @@
 import Foundation
 
+func historyStart(_ months: Int, now: Date = Date()) -> Date? {
+    guard months > 0 else { return nil }
+    return Calendar(identifier: .gregorian).date(byAdding: .month, value: -months, to: now)
+}
+
 public actor LanBridgeClient {
+    var historyMonths = 0
     let profile: HostProfile
     let platform: String
     private let injectedHTTP: (any HTTPTransport)?
@@ -143,6 +149,9 @@ public actor LanBridgeClient {
         req.setValue("Bearer " + profile.deviceToken, forHTTPHeaderField: "Authorization")
         req.setValue(platform, forHTTPHeaderField: "X-Client-Platform")
         req.setValue("deepseek,claude", forHTTPHeaderField: "X-Client-Capabilities")
+        if (webSocket || path == ["api", "v1", "conversations"]), let since = historyStart(historyMonths) {
+            req.setValue(String(Int(since.timeIntervalSince1970 * 1000)), forHTTPHeaderField: "X-Conversation-Since")
+        }
         if webSocket { req.setValue("agyremote.v1", forHTTPHeaderField: "Sec-WebSocket-Protocol") }
         return req
     }
@@ -238,8 +247,9 @@ public actor LanBridgeClient {
         return result.conversations
     }
 
-    public func fetchTranscript(conversationId: String, afterEventId: String? = nil, limit: Int = 50) async throws -> [TranscriptItem] {
+    public func fetchTranscript(conversationId: String, afterEventId: String? = nil, beforeEventId: String? = nil, limit: Int = 50) async throws -> [TranscriptItem] {
         var query = [URLQueryItem(name: "limit", value: String(limit))]
+        if let beforeEventId { query.append(.init(name: "beforeEventId", value: beforeEventId)) }
         if let afterEventId { query.append(.init(name: "afterEventId", value: afterEventId)) }
         let result: TranscriptDeltaPayload = try await get(["conversations", conversationId, "transcript"], query: query)
         return result.items
@@ -254,8 +264,13 @@ public actor LanBridgeClient {
         _ = try await data("POST", ["conversations", conversationId, delivery == nil ? "messages" : "followup"], body: BridgeCoding.encoder().encode(body))
     }
 
-    public func openDesktopSession(id: String, fork: Bool) async throws -> ConversationSummary {
-        let body = try BridgeCoding.encoder().encode(["action": fork ? "fork" : "resume"])
+    public func openDesktopSession(id: String, fork: Bool, turnId: String? = nil) async throws -> ConversationSummary {
+        var request = ["action": fork ? "fork" : "resume"]
+        if let turnId {
+            guard fork, !turnId.isEmpty else { throw BridgeClientError.invalidRequest("无效的分支轮次") }
+            request = ["action": "forkAt", "turnId": turnId]
+        }
+        let body = try BridgeCoding.encoder().encode(request)
         let response = try await data("POST", ["conversations", id, "desktop-session"], body: body)
         let result = try BridgeCoding.decoder().decode(ConversationSummary.self, from: response)
         guard result.codexDesktop == true, result.id.hasPrefix("codex:"), (result.id != id) == fork else {

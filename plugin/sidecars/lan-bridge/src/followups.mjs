@@ -31,6 +31,16 @@ async function interruptAndResume(engine, id, expectedTurnId, next) {
   const old = engine.activeRuns.get(id);
   const result = await interrupt(join(engine.dir, 'app-server-control', 'app-server-control.sock'),
     id.slice(6), expectedTurnId, process.platform === 'win32' ? engine.bin : undefined);
+  // The daemon confirmed this exact turn was interrupted. A rollout may lag behind it.
+  if (old) old.cancelled = true;
+  engine.scan();
+  const stopped = engine.summaries.get(id);
+  if (stopped?.codexTurnId === expectedTurnId) {
+    for (const tail of engine.tails.values()) {
+      if (tail.id === id && tail.turnId === expectedTurnId) tail.turnId = undefined;
+    }
+    engine.update(id, { runState: 'idle', codexTurnId: undefined });
+  }
   if (!next) return { ...result, conversationId: id };
   // 等待旧的远程 CLI 退出。只允许在原线程空闲时发送一次。
   for (let i = 0; old && engine.activeRuns.get(id) === old && i < 20; i++) await sleep(100);

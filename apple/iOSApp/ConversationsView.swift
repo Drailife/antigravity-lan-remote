@@ -1154,6 +1154,7 @@ private struct NewConversationSheet: View {
                         TextEditor(text: $prompt)
                             .frame(minHeight: 120)
                     }
+                    .font(.subheadline)
                 }
 
                 if let createError {
@@ -1753,6 +1754,42 @@ struct ConversationDetailView: View {
     @Bindable var store: ApprovalStore
     @Bindable var draftStore: ChatDraftStore
     let conversation: ConversationSummary
+    @FocusState private var composerFocused: Bool
+    @State private var pendingPrompt: String?
+
+    private func editPrompt(_ text: String) {
+        if !currentDraft.text.isEmpty && currentDraft.text != text {
+            pendingPrompt = text
+            return
+        }
+        draftTextBinding.wrappedValue = text
+        composerFocused = true
+    }
+
+    @ViewBuilder private var resumeActions: some View {
+        if store.stoppedByUser.contains(conversation.id), liveConversation.runState == .idle {
+            HStack {
+                Text("已停止").foregroundStyle(.secondary)
+                Spacer()
+                if let last = store.transcriptsByConversation[conversation.id]?.last(where: {
+                    $0.role == .user && $0.kind == .text && !$0.text.isEmpty
+                }) {
+                    Button("修改提示词") { editPrompt(cleanMessageForCopy(last.text)) }
+                }
+                Button("继续") {
+                    sendDraft(mode: nil, continueOnly: true)
+                }
+                .disabled(!store.canAttemptSend || openingThread)
+            }
+            .font(.subheadline)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isSending)
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+        }
+    }
+
     @State private var selectedModel = ""
     @State private var photoPickerItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
@@ -1763,6 +1800,7 @@ struct ConversationDetailView: View {
     @State private var confirmRestart = false
     @State private var branch: ConversationSummary?
     @State private var confirmBranch = false
+    @State private var branchAnswer: TranscriptItem?
     @State private var openingThread = false
     @State private var resumed = false
     @State private var confirmTakeover = false
@@ -1863,14 +1901,14 @@ struct ConversationDetailView: View {
         scrollToBottomTrigger += 1
     }
 
-    private func openDesktopSession(fork: Bool) {
+    private func openDesktopSession(fork: Bool, turnId: String? = nil) {
         guard !openingThread, !isSending else { return }
         let host = hostId
         openingThread = true
         actionError = nil
         Task {
             defer { openingThread = false }
-            let result = await store.openDesktopSession(id: conversation.id, fork: fork)
+            let result = await store.openDesktopSession(id: conversation.id, fork: fork, turnId: turnId)
             guard host == hostId else { return }
             guard let result else {
                 actionError = store.lastError ?? "未能连接桌面会话"
@@ -1881,7 +1919,7 @@ struct ConversationDetailView: View {
                 return
             }
             let draft = currentDraft
-            if !draftStore.draft(hostId: host, conversationId: result.id).hasContent {
+            if turnId == nil && !draftStore.draft(hostId: host, conversationId: result.id).hasContent {
                 draftStore.setText(draft.text, hostId: host, conversationId: result.id)
                 draftStore.appendImages(draft.images, hostId: host, conversationId: result.id)
             }
@@ -1889,11 +1927,11 @@ struct ConversationDetailView: View {
         }
     }
 
-    private func sendDraft(mode: FollowupMode?) {
+    private func sendDraft(mode: FollowupMode?, continueOnly: Bool = false) {
         let snapshotHost = hostId
         let snapshotConv = conversation.id
-        let text = currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let imagesToSend = pendingImages
+        let text = continueOnly ? "请从上次停止的地方继续。" : currentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imagesToSend = continueOnly ? [] : pendingImages
         guard !text.isEmpty || !imagesToSend.isEmpty, !isSending, store.canAttemptSend else { return }
         draftStore.setSending(true, hostId: snapshotHost, conversationId: snapshotConv)
         actionError = nil
@@ -1928,7 +1966,10 @@ struct ConversationDetailView: View {
                 model: modelToUse,
                 images: uploaded, delivery: mode, expectedTurnId: expectedTurn
             )
-            if ok {
+            if ok && continueOnly {
+                draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
+                scrollToBottomTrigger += 1
+            } else if ok {
                 draftStore.clearSentSnapshot(
                     sentText: text,
                     sentImageIds: Set(imagesToSend.map(\.id)),
@@ -2040,6 +2081,11 @@ struct ConversationDetailView: View {
                 conversationId: conversation.id,
                 isRunning: liveConversation.runState == .running,
                 provider: conversation.effectiveProvider,
+                onBranch: { answer in
+                    guard liveConversation.codexDesktop == true, !openingThread, !isSending else { return }
+                    branchAnswer = answer
+                },
+                onEdit: editPrompt,
                 scrollToBottomTrigger: scrollToBottomTrigger
             ) { quotedText in
                 let prefix = quotedText
@@ -2052,8 +2098,30 @@ struct ConversationDetailView: View {
                 draftStore.setText(updated, hostId: hostId, conversationId: conversation.id)
             }
 
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+            .confirmationDialog("替换输入框里的草稿？", isPresented: Binding(
+                get: { pendingPrompt != nil }, set: { if !$0 { pendingPrompt = nil } }
+            ), titleVisibility: .visible, presenting: pendingPrompt) { text in
+                Button("替换草稿") {
+                    draftTextBinding.wrappedValue = text
+                    composerFocused = true
+                }
+                Button("取消", role: .cancel) {}
+            }
+
             // 输入区始终显示发送状态，不让不可用按钮静默失效。
             VStack(spacing: 6) {
+                resumeActions
+                    .task(id: store.stoppedByUser.contains(conversation.id)) {
+                        let id = conversation.id
+                        while !Task.isCancelled, store.stoppedByUser.contains(id),
+                              store.transcriptsByConversation[id]?.contains(where: { $0.role == .user }) == false,
+                              let cursor = store.olderCursor[id] {
+                            await store.loadOlderTranscript(conversationId: id)
+                            if store.olderCursor[id] == cursor { break }
+                        }
+                    }
                 Label(sendStatusText, systemImage: sendUnavailableReason == nil ? "info.circle" : "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(sendUnavailableReason == nil ? Color.secondary : Color.orange)
@@ -2391,6 +2459,8 @@ struct ConversationDetailView: View {
                         text: draftTextBinding,
                         axis: .vertical
                     )
+                    .font(.subheadline)
+                    .focused($composerFocused)
                     .lineLimit(1...5)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -2462,6 +2532,16 @@ struct ConversationDetailView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text("未发送消息，未中断任务。")
+        }
+        .alert("从这轮回答新建分支？", isPresented: Binding(
+            get: { branchAnswer != nil }, set: { if !$0 { branchAnswer = nil } }
+        ), presenting: branchAnswer) { answer in
+            Button("新建分支") {
+                if let turn = answer.forkTurnId { openDesktopSession(fork: true, turnId: turn) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { answer in
+            Text("保留这轮完整回答和之前的上下文，不包含后续对话。原会话和草稿不变，工作目录中的文件不会回退。\n\n" + String(answer.text.prefix(90)))
         }
         .alert("创建分支继续聊？", isPresented: $confirmBranch) {
             Button("分支续聊") { openDesktopSession(fork: true) }
@@ -2658,54 +2738,17 @@ private struct ConversationApprovalBanner: View {
 
 // MARK: - Grouped Transcript List (Tool Call Aggregation)
 
-private enum TranscriptDisplayEntry: Identifiable, Equatable {
-    case single(TranscriptItem)
-    case toolGroup(id: String, items: [TranscriptItem])
-
-    var id: String {
-        switch self {
-        case let .single(item): item.id
-        case let .toolGroup(id, _): id
-        }
-    }
-}
-
-private func groupTranscriptItems(_ items: ArraySlice<TranscriptItem>) -> [TranscriptDisplayEntry] {
-    var result: [TranscriptDisplayEntry] = []
-    var toolBuffer: [TranscriptItem] = []
-
-    func flushTools() {
-        guard !toolBuffer.isEmpty else { return }
-        if toolBuffer.count == 1, let only = toolBuffer.first {
-            result.append(.single(only))
-        } else if let first = toolBuffer.first {
-            result.append(.toolGroup(id: "tg_\(first.id)_\(toolBuffer.count)", items: toolBuffer))
-        }
-        toolBuffer.removeAll(keepingCapacity: true)
-    }
-
-    for item in items {
-        let isInlineNotice = item.role == .system && item.toolName == "model_switch"
-        if !isInlineNotice && (item.kind == .toolCall || item.kind == .toolResult || item.kind == .status) {
-            toolBuffer.append(item)
-        } else {
-            flushTools()
-            result.append(.single(item))
-        }
-    }
-    flushTools()
-    return result
-}
-
 private struct ConversationTranscriptListView: View {
     @Bindable var store: ApprovalStore
     let conversationId: String
     let isRunning: Bool
     let provider: AgentProvider
+    let onBranch: (TranscriptItem) -> Void
+    let onEdit: (String) -> Void
     let scrollToBottomTrigger: Int
     let onQuote: (String) -> Void
 
-    @State private var visibleCount = 40
+    @State private var loadingPage = false
     @State private var isAtBottom = true
     @State private var unreadCount = 0
 
@@ -2716,13 +2759,8 @@ private struct ConversationTranscriptListView: View {
     }
 
     private var groupedEntries: [TranscriptDisplayEntry] {
-        let count = allItems.count
-        let start = max(0, count - visibleCount)
-        return groupTranscriptItems(allItems[start...])
-    }
-
-    private var hiddenOlderCount: Int {
-        max(0, allItems.count - visibleCount)
+        let desktop = store.conversations.first(where: { $0.id == conversationId })?.codexDesktop == true
+        return groupTranscriptItems(allItems[...], desktop: desktop)
     }
 
     var body: some View {
@@ -2730,13 +2768,20 @@ private struct ConversationTranscriptListView: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        if hiddenOlderCount > 0 {
+                        if store.olderCursor[conversationId] != nil {
                             HStack {
                                 Spacer()
                                 Button {
-                                    visibleCount += 40
+                                    let anchor = groupedEntries.first?.id
+                                    loadingPage = true
+                                    Task {
+                                        await store.loadOlderTranscript(conversationId: conversationId)
+                                        await Task.yield()
+                                        if let anchor { proxy.scrollTo(anchor, anchor: .top) }
+                                        loadingPage = false
+                                    }
                                 } label: {
-                                    Label("加载更早消息（还有 \(hiddenOlderCount) 条）", systemImage: "arrow.up.circle")
+                                    Label(loadingPage ? "正在加载…" : "加载更早消息", systemImage: "arrow.up.circle")
                                         .font(.caption.weight(.medium))
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
@@ -2744,6 +2789,21 @@ private struct ConversationTranscriptListView: View {
                                         .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(loadingPage)
+                                Button("回到开头") {
+                                    loadingPage = true
+                                    Task {
+                                        while !Task.isCancelled, let cursor = store.olderCursor[conversationId] {
+                                            await store.loadOlderTranscript(conversationId: conversationId)
+                                            if store.olderCursor[conversationId] == cursor { break }
+                                        }
+                                        await Task.yield()
+                                        if let first = groupedEntries.first { proxy.scrollTo(first.id, anchor: .top) }
+                                        loadingPage = false
+                                    }
+                                }
+                                .disabled(loadingPage)
+                                .font(.caption.weight(.medium))
                                 Spacer()
                             }
                             .padding(.bottom, 4)
@@ -2751,8 +2811,12 @@ private struct ConversationTranscriptListView: View {
 
                         ForEach(groupedEntries) { entry in
                             switch entry {
+                            case let .answer(final, process):
+                                CompletedAnswerView(final: final, process: process, store: store,
+                                                    onQuote: onQuote, onEdit: onEdit, onBranch: onBranch)
+                                    .id(entry.id)
                             case let .single(item):
-                                TranscriptItemRow(item: item, store: store, onQuote: onQuote)
+                                TranscriptItemRow(item: item, store: store, onQuote: onQuote, onEdit: onEdit, onBranch: onBranch)
                                     .equatable()
                                     .id(entry.id)
                             case let .toolGroup(_, items):
@@ -2803,7 +2867,10 @@ private struct ConversationTranscriptListView: View {
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                     unreadCount = 0
                 }
-                .onChange(of: allItems.count) { oldCount, newCount in
+                .onChange(of: allItems.last?.id) { oldID, newID in
+                    guard newID != nil else { return }
+                    let newCount = allItems.count
+                    let oldCount = oldID.flatMap { old in allItems.lastIndex(where: { $0.id == old }).map { $0 + 1 } } ?? 0
                     guard newCount > oldCount else { return }
                     if isAtBottom || oldCount == 0 {
                         proxy.scrollTo(bottomAnchorId, anchor: .bottom)
@@ -2837,6 +2904,101 @@ private struct ConversationTranscriptListView: View {
                 }
             }
         }
+    }
+}
+
+private struct CompletedAnswerView: View {
+    let final: TranscriptItem
+    let process: [TranscriptItem]
+    let store: ApprovalStore
+    let onQuote: (String) -> Void
+    let onEdit: (String) -> Void
+    let onBranch: (TranscriptItem) -> Void
+    @State private var expanded = false
+    @GestureState private var drag: CGSize = .zero
+    private var distance: CGFloat { max(0, drag.width) }
+    private let threshold: CGFloat = 72
+
+    private func message(_ item: TranscriptItem) -> some View {
+        TranscriptItemRow(item: item, store: store, onQuote: onQuote, onEdit: onEdit,
+                          onBranch: onBranch, branchTarget: final)
+    }
+
+    private func leftSwipeDistance(_ value: DragGesture.Value) -> CGFloat {
+        let delta = value.translation
+        guard -delta.width > abs(delta.height) * 1.8 else { return 0 }
+        return min(-delta.width, 92)
+    }
+
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 18, coordinateSpace: .local)
+            .updating($drag) { value, state, _ in
+                guard state.width >= 0 else { return }
+                let dx = leftSwipeDistance(value)
+                if state == .zero && dx == 0 { state.width = -1; return }
+                state = CGSize(width: dx, height: value.startLocation.y)
+            }
+            .onEnded { value in
+                if drag.width >= 0 && leftSwipeDistance(value) >= threshold { onBranch(final) }
+            }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !process.isEmpty {
+                let tools = process.filter { $0.role == .tool }.count
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right").rotationEffect(.degrees(expanded ? 90 : 0))
+                        Text("执行过程")
+                        if tools > 0 { Text("· \(tools) 次工具调用") }
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 32)
+                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("从这里新建分支", systemImage: "arrow.triangle.branch") { onBranch(final) }
+                }
+                if expanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(process) { item in
+                            if item.role == .tool {
+                                Label(item.text, systemImage: "wrench.and.screwdriver")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            } else { message(item) }
+                        }
+                    }
+                    .padding(.leading, 12)
+                    .overlay(alignment: .leading) { Rectangle().fill(.indigo.opacity(0.25)).frame(width: 2) }
+                }
+            }
+            message(final)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .offset(x: -distance)
+        .background(alignment: .topTrailing) {
+            if distance > 0 {
+                VStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch").font(.title3)
+                    Text("新建分支").font(.caption2.bold())
+                }
+                .foregroundStyle(distance >= threshold ? Color.indigo : Color.secondary)
+                .frame(width: threshold)
+                .opacity(min(1, distance / threshold))
+                .offset(y: max(0, drag.height - 22))
+            }
+        }
+        .simultaneousGesture(swipe)
+        .sensoryFeedback(.impact(weight: .light), trigger: distance >= threshold) { _, reached in reached }
+        .accessibilityAction(named: "从这里新建分支") { onBranch(final) }
     }
 }
 
@@ -3003,16 +3165,23 @@ struct TranscriptItemRow: View, @MainActor Equatable {
     let item: TranscriptItem
     let store: ApprovalStore
     let onQuote: (String) -> Void
+    let onEdit: (String) -> Void
+    let onBranch: (TranscriptItem) -> Void
+    var branchTarget: TranscriptItem? = nil
     @State private var isExpanded = false
 
     static func == (lhs: TranscriptItemRow, rhs: TranscriptItemRow) -> Bool {
-        lhs.item == rhs.item
+        lhs.item == rhs.item && lhs.branchTarget == rhs.branchTarget
     }
 
+    @State private var exporting = false
     @State private var selectionTarget: MessageSelection?
 
     var body: some View {
         rowContent
+            .sheet(isPresented: $exporting) {
+                MessageImageExport(item: item, store: store)
+            }
             .sheet(item: $selectionTarget) { target in
                 MessageSelectionSheet(text: target.text, onQuote: onQuote)
             }
@@ -3104,6 +3273,7 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                     VStack(alignment: .trailing, spacing: 6) {
                         if let images = item.images, !images.isEmpty {
                             AuthenticatedImageGrid(images: images, store: store, alignment: .trailing)
+                                .contextMenu { messageContextMenu }
                         }
                         if hasVisibleText {
                             VStack(alignment: .trailing, spacing: 5) {
@@ -3147,6 +3317,7 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                     VStack(alignment: .leading, spacing: 6) {
                         if let images = item.images, !images.isEmpty {
                             AuthenticatedImageGrid(images: images, store: store, alignment: .leading)
+                                .contextMenu { messageContextMenu }
                         }
                         if hasVisibleText {
                             VStack(alignment: .leading, spacing: 5) {
@@ -3197,8 +3368,22 @@ struct TranscriptItemRow: View, @MainActor Equatable {
 
     @ViewBuilder
     private var messageContextMenu: some View {
+        if item.role == .assistant, let target = branchTarget, target.forkTurnId != nil,
+           store.conversations.first(where: { $0.id == item.conversationId })?.codexDesktop == true {
+            Button { onBranch(target) } label: {
+                Label("从这里新建分支", systemImage: "arrow.triangle.branch")
+            }
+        }
+        Button { exporting = true } label: {
+            Label("导出为图片", systemImage: "photo.on.rectangle")
+        }
         let cleanFull = cleanMessageForCopy(item.text)
         if !cleanFull.isEmpty {
+            if item.role == .user {
+                Button { onEdit(cleanFull) } label: {
+                    Label("编辑后重发", systemImage: "pencil")
+                }
+            }
             selectTextButton(cleanFull)
             Button {
                 UIPasteboard.general.string = cleanFull

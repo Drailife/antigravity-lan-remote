@@ -123,6 +123,9 @@ test('merged providers, indexed titles, safe typed transcripts, pagination and p
     ['assistant', 'text', null, null, 'A\nB\n[REDACTED]'],
   ]);
   assert.deepEqual(c.transcript(id, 'u', 2), items.slice(1, 3));
+  assert.deepEqual(c.transcript(id, null, 2, items[3].id), items.slice(1, 3));
+  assert.deepEqual(c.transcript(id, null, 2, items[0].id), []);
+  assert.throws(() => c.transcript(id, null, 2, 'missing'), { status: 400 });
   assert.doesNotMatch(JSON.stringify(events), /hidden|sk-abc|task.stopped/);
   events.length = 0;
   const bytes = Buffer.from(jsonl(item('UserMessage', { content: [{ type: 'text', text: '汉' + secret }] })));
@@ -662,4 +665,108 @@ test('桌面项目接口需要配对，新建后立刻使用真实项目，不�
   assert.equal(c.codex.summaries.get(id).desktopProjectId,'root');
   assert.equal(c.codex.summaries.get(id).codexTurnId,'turn_1');
   assert.equal(calls().length,0);
+});
+
+test('Codex indexes migrated history, respects archives and groups by primary root unless assigned', async t => {
+  const { dir, options, path } = fixture(t);
+  const { execFileSync } = await import('node:child_process');
+  const db = (name, sql) => execFileSync('sqlite3', [join(dir, name + '.sqlite'), sql]);
+  db('state_5', `
+    CREATE TABLE threads(id,cwd,source,archived,project_id,title,updated_at,name);
+    CREATE TABLE projects(id,name,position);
+    CREATE TABLE project_roots(project_id,path,position);
+    INSERT INTO projects VALUES ('extra','Extra',0),('main','Main',1),('parent','Parent',2);
+    INSERT INTO project_roots VALUES ('extra','/work/app',1),('main','/work/app',0),('parent','/work',0);
+    INSERT INTO threads VALUES
+      ('thread_1234','/work/app','vscode',0,NULL,'live',100,NULL),
+      ('migrated01','/work/app/src','vscode',0,NULL,'preview',100,'old title'),
+      ('assigned01','/work/app','vscode',0,'extra','manual',101,NULL),
+      ('archived01','/work/app','vscode',1,NULL,'hidden',102,NULL),
+      ('internal01','/work/app','subagent',0,NULL,'child',103,NULL),
+      ('no_project','/work/app','vscode',0,NULL,'recent',104,NULL);
+  `);
+  db('thread_history_1', `
+    CREATE TABLE thread_items(thread_id,rollout_ordinal,created_at_ms,item_json,item_type);
+    INSERT INTO thread_items VALUES
+      ('migrated01',1,1000,'{"type":"userMessage","content":[{"text":"hello"}]}','userMessage'),
+      ('migrated01',2,2000,'{"type":"agentMessage","text":"answer"}','agentMessage');
+  `);
+  writeFileSync(join(dir,'.codex-global-state.json'), JSON.stringify({'projectless-thread-ids':['no_project']}));
+  writeFileSync(path, jsonl(meta(raw, {source:'vscode',cwd:'/work/app'}),user,reply));
+  const c = new Conversations(options);
+  t.after(() => c.close());
+  c.scan();
+  await c.refresh('codex:migrated01');
+  const rows = c.list().filter(x => x.provider === 'codex');
+  assert.equal(rows.length,4);
+  const byId = raw => rows.find(x => x.id === 'codex:' + raw);
+  assert.equal(byId(raw).desktopProjectId,'main');
+  assert.equal(byId('migrated01').desktopProjectId,'main');
+  assert.equal(byId('migrated01').title,'old title');
+  assert.equal(byId('assigned01').desktopProjectId,'extra');
+  assert.equal(byId('no_project').desktopProjectId,'');
+  assert.deepEqual(c.transcript('codex:migrated01').map(x=>x.text), ['hello','answer']);
+  db('state_5', "UPDATE threads SET archived=1 WHERE id='migrated01'");
+  c.codex.nextProjectCheck = 0;
+  await c.codex.refreshProjects();
+  assert.equal(c.codex.summaries.has('codex:migrated01'), false);
+});
+
+test('Apple full refresh and snapshot retain projects beyond the first 160 summaries', async () => {
+  const rows = Array.from({length:185}, (_,n) => ({id:'codex:' + n,provider:'codex'}));
+  const bridge = Object.create(Bridge.prototype);
+  Object.assign(bridge, {
+    conversations: { list: limit => rows.slice(0,limit), refresh: async () => {} },
+    approvals:{list:()=>[]},questions:{list:()=>[]},auth:{list:()=>[]},online:()=>[],
+  });
+  const get = async limit => (await bridge.api('GET conversations',new URL('https://localhost/?limit='+limit),
+    {},{appleClient:true})).conversations;
+  assert.equal(bridge.snapshot().conversations.length,185);
+  assert.equal((await get(160)).length,185);
+  assert.equal((await get(10)).length,10);
+});
+
+test('History cutoff applies equally to snapshots and refreshes while retaining active tasks', async () => {
+  const rows = ['old','boundary','running','pending'].map((id,i) => ({
+    id, provider:'codex', updatedAt:new Date(i === 1 ? 2000 : 1000).toISOString(),
+    runState:i === 2 ? 'running' : 'idle', pendingApprovalCount:i === 3 ? 1 : 0,
+  }));
+  const bridge = Object.create(Bridge.prototype);
+  Object.assign(bridge, {
+    conversations: { list: () => rows, refresh: async () => {} },
+    approvals:{list:()=>[]},questions:{list:()=>[]},auth:{list:()=>[]},online:()=>[],
+  });
+  assert.deepEqual(bridge.snapshot({since:2000}).conversations,rows.slice(1));
+  const result = await bridge.api('GET conversations',new URL('https://localhost/?limit=160'),
+    {},{appleClient:true,historySince:2000});
+  assert.deepEqual(result.conversations,rows.slice(1));
+  assert.deepEqual(bridge.snapshot().conversations,rows);
+});
+
+test('按回答分支只接受本会话已完成的轮次，并校验新分支末轮', async t => {
+  const { options, path } = fixture(t);
+  const c = new Conversations(options);
+  t.after(() => c.close());
+  const answer = (id,phase) => item('AgentMessage',{id,phase,content:[{type:'Text',text:id}]});
+  writeFileSync(path,jsonl(meta(raw,{source:'vscode'}),event('task_started',{turn_id:'first'}),
+    answer('progress','commentary'),answer('final','final_answer')));
+  c.scan();
+  assert.equal(c.transcript(id)[1].forkTurnId,undefined);
+  appendFileSync(path,jsonl(event('task_complete',{turn_id:'first'}),event('task_started',{turn_id:'next'}),
+    answer('unfinished','final_answer'),event('turn_aborted',{turn_id:'next'})));
+  c.scan();
+  assert.deepEqual(c.transcript(id).map(x=>x.codexTurnId),['first','first','next']);
+  assert.deepEqual(c.transcript(id).map(x=>x.forkTurnId),[undefined,'first',undefined]);
+  c.codex.hasDaemonSocket = () => true;
+  let last = 'next';
+  c.codex.runProjectSession = steps => {
+    assert.deepEqual(steps.next().value,{method:'thread/fork',params:{threadId:raw,lastTurnId:'first',excludeTurns:true}});
+    const check = steps.next({thread:{id:'branch_1234'}}).value;
+    assert.equal(check.params.threadId,'branch_1234');
+    return steps.next({data:[{id:last}]}).value;
+  };
+  await assert.rejects(c.codex.openDesktopSession(id,'forkAt','next'));
+  await assert.rejects(c.codex.openDesktopSession(id,'forkAt','first'));
+  last = 'first';
+  assert.equal((await c.codex.openDesktopSession(id,'forkAt','first')).id,'codex:branch_1234');
 });

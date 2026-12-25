@@ -163,7 +163,7 @@ stateDiagram-v2
 | 方法与路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/conversations?limit=20` | Bearer | 列出最近会话（按 `updatedAt` 倒序） |
-| `GET /api/v1/conversations/:id/transcript?afterEventId=&limit=50` | Bearer | 拉取会话增量/历史精简记录 |
+| `GET /api/v1/conversations/:id/transcript?afterEventId=&limit=50` | Bearer | 拉取会话增量/历史精简记录。可用 beforeEventId 替代 afterEventId，按时间正序返回指定消息之前最近的 limit 条，两者互斥且不包含游标消息 |
 | `POST /api/v1/conversations/:id/messages` | Bearer | 向已有会话追加消息，请求体包含 `text`。Claude Code 会话按 ID 恢复执行。 |
 | `POST /api/v1/conversations` | Bearer | 创建新会话并开始执行。请求体包含 `prompt`，可选 `title` 和 `provider`，默认创建 Antigravity 会话。 |
 | `GET /api/v1/models` | Bearer | 按 provider 返回模型列表。`claude` 是由 `{ id, label }` 对象组成的数组，当前模型 ID 为 `opus`、`sonnet` 和 `haiku`。无需能力标记。 |
@@ -250,7 +250,9 @@ stateDiagram-v2
 
 模型列表从本机 models_cache.json 读取可见项，缺失时沿用静态列表。客户端原样回传模型 ID。组合 ID 为 `cx:<模型>:<强度>[:fast]`，Light 对应 low。Fast 仅用于支持该档位的 CLI 会话，会增加用量。桌面端仅传模型和强度，速度继承服务端设置。
 
-Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读查询本机 state_5.sqlite，以已保存的线程项目归属为准，明确为空时显示「最近」，尚无记录时才按项目根目录匹配。返回 `desktopProjectId` 和 `desktopProjectName`，空 ID 表示「最近」。缺少字段时仍按 projectPath 分组，实际执行目录不变。
+Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读查询本机 state_5.sqlite 和桌面旧版项目映射，优先采用明确的项目归属。未绑定项目的会话按工作目录匹配最深的项目根目录，同目录优先主根目录，再按桌面项目顺序选择。明确无项目、手机选择仅使用文件夹或没有匹配项目时显示「最近」。返回 `desktopProjectId` 和 `desktopProjectName`，空 ID 表示「最近」。缺少字段时仍按 projectPath 分组，实际执行目录不变。
+
+桌面会话列表同时读取活动日志和未归档的桌面线程索引，保留手机单独归档的设置。仅存在于索引中的会话按需从 thread_history_1.sqlite 读取用户和助手文字，不回放工具执行过程。WebSocket 快照返回全部可见会话。为兼容已安装的 iOS 和 watchOS，携带 X-Client-Platform 为 ios 或 watchos 且 limit=160 的列表请求视为全量同步。其他显式 limit 仍限制条数，先筛选客户端支持的引擎再截取。
 
 ### 在 Codex 桌面项目中新建
 
@@ -288,6 +290,7 @@ Codex 会话可选字段 `codexDesktop` 标识桌面线程。桥接服务只读�
 已配对客户端调用 `POST /api/v1/conversations/{id}/desktop-session`，仅接受已知 Codex 桌面会话。请求体必须显式指定 `action`，成功返回目标 `ConversationSummary`。
 
 - `{"action":"resume"}` 通过本机 `thread/resume` 连接原线程，返回的 ID 必须和请求一致。不发送消息、不发出停止请求。
+- Codex 的助手消息和工具记录可带 `codexTurnId`。已完成轮次的最终回答可带 `forkTurnId`。手机将同轮进度和工具折叠为执行过程，左滑或长按后确认发送 `{"action":"forkAt","turnId":"<forkTurnId>"}`。服务端核对回答属于当前线程，通过 `thread/fork` 的 `lastTurnId` 包含选中轮次，再确认分支末轮。未确认时不切换、不自动重试。原草稿留在原会话，文件不会回退。
 - `{"action":"fork"}` 在用户确认后通过 `thread/fork` 创建继承上下文的新线程。返回不同的 ID，原线程继续保留。手机只复制草稿，用户手动发送。超时请刷新列表核对，重复请求可能创建多个分支。
 
 连接原线程和创建分支在 Windows CLI 代理上最多等待 30 秒，直连本机套接字时最多等待 10 秒。超时返回 409 `THREAD_OPEN_FAILED`，不会自动重试。
@@ -339,3 +342,7 @@ Windows 的 Codex 控制端点通过目录枚举发现，避免 Node 对 AF_UNIX
 本机管理面板支持 `GET /api/v1/local/usage`，与已配对设备的 `GET /api/v1/usage` 返回相同结构，支持 `refresh=1`。仅限现有本机管理权限。Codex 显示最近会话上报的额度，Antigravity 使用 CLI 查询，DeepSeek 和 Claude Code 暂无独立额度来源。
 
 会话默认按项目分组，可切换到时间排序。浏览器按 bridgeId 记录视图与折叠状态。新建任务沿用当前引擎筛选，可显式指定桌面或 CLI 及模型。模型未选择时省略 model，由电脑端决定。追问可单独选择模型。Codex 仅独立 CLI 提供 Fast。
+
+### 会话同步范围
+
+iOS 默认同步最近一个月，支持最近三个月、半年、一年或全部。客户端按公历月份计算起点，在 WebSocket 握手和 GET /api/v1/conversations 请求中使用可选请求头 `X-Conversation-Since`（Unix 毫秒，含边界），全部模式省略此头。服务端先按 updatedAt 筛选再应用条数限制，非空闲或有待审批项的会话始终保留。手机对增量更新和旧版主机的返回值同样筛选。设置仅保存在当前手机，切换范围会重新获取快照，不改变归档或删除任何会话。

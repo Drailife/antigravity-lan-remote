@@ -101,3 +101,54 @@ import Testing
                                         txt: ["id":"bridge","host":"My Mac","ver":"2"])
     #expect(bridge == DiscoveredBridge(id: "bridge", name: "My Mac", host: "10.1.2.3", port: 5555, bridgeId: "bridge", protocolVersion: 2))
 }
+
+@MainActor @Test func transcriptPagesReachBeginning() async {
+    for legacy in [false, true] {
+        let http = MockHTTP { request in
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let limit = Int(query.first { $0.name == "limit" }?.value ?? "") ?? 50
+            let before = Int(query.first { $0.name == "beforeEventId" }?.value ?? "")
+            let end = legacy ? 213 : before ?? 213
+            let items = (max(0, end - limit)..<end).map { n in
+                itemJSON.replacingOccurrences(of: #""i""#, with: "\"\(n)\"")
+            }.joined(separator: ",")
+            return (200, #"{"conversationId":"c","items":[\#(items)]}"#)
+        }
+        let store = ApprovalStore(credentialStore: InMemoryCredentialStore(), clientFactory: { p, platform in
+            LanBridgeClient(profile: p, platform: platform, httpTransport: http, wsTransportFactory: { MockSocket() })
+        })
+        store.connect(profile: testProfile)
+        await store.loadTranscript(conversationId: "c")
+        #expect(store.olderCursor["c"] == "133")
+        await store.loadOlderTranscript(conversationId: "c")
+        #expect(store.olderCursor["c"] == "53")
+        await store.loadOlderTranscript(conversationId: "c")
+        await store.loadTranscript(conversationId: "c")
+        #expect(store.olderCursor["c"] == nil)
+        #expect(store.transcriptsByConversation["c"]?.map(\.id) == (0..<213).map(String.init))
+        store.apply(event: .taskStopped(.init(conversationId: "c", title: "stop", terminationReason: "aborted")))
+        #expect(store.stoppedByUser.contains("c"))
+        store.disconnect()
+        #expect(store.stoppedByUser.isEmpty)
+    }
+}
+
+@Test func completedAnswerCollapsesOnlyItsOwnProgress() {
+    func piece(_ id: String, _ turn: String, role: TranscriptRole = .assistant, final: Bool = false) -> TranscriptItem {
+        var item = TranscriptItem(id: id, conversationId: "c", role: role,
+                                  kind: role == .tool ? .toolCall : .text, text: id, timestamp: Date())
+        item.codexTurnId = turn
+        if final { item.forkTurnId = turn }
+        return item
+    }
+    let old = piece("interrupted", "previous")
+    let user = piece("question", "a", role: .user)
+    let progress = [piece("p1","a"),piece("t1","a",role:.tool),piece("p2","a"),piece("t2","a",role:.tool)]
+    let final = piece("final","a",final:true)
+    let next = piece("running","b")
+    let rows = [old,user] + progress + [final,next]
+    #expect(groupTranscriptItems(rows[...]) == [.single(old), .single(user), .answer(final: final, process: progress), .single(next)])
+    #expect(groupTranscriptItems(rows[4...6]) == [.answer(final: final, process: Array(progress.suffix(2)))])
+    #expect(groupTranscriptItems([old,final][...]) == [.single(old), .answer(final: final, process: [])])
+    #expect(groupTranscriptItems(progress[...]).count == 4)
+}

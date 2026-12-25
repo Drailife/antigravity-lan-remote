@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { BridgeError, invalid } from './auth.mjs';
+import { BridgeError, invalid, readJson, saveJson } from './auth.mjs';
 import { openDesktopThread, projectSession } from './steer.mjs';
 import { projectPathKey, listProjects, startInProject } from './codex-projects.mjs';
 import { redact } from './approvals.mjs';
@@ -238,11 +238,18 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
     }
     switch (p.type) {
       case 'task_started':
+        tail.finalAnswer = undefined;
         tail.turnId = p.turn_id;
         tail.state = 'running';
         break;
       case 'task_complete':
       case 'turn_aborted': {
+        const completedId = p.turn_id || tail.turnId;
+        if (p.type === 'task_complete' && completedId && tail.finalAnswer?.turn === completedId) {
+          tail.finalAnswer.item.forkTurnId = completedId;
+          tail.completedAnswer = tail.finalAnswer.item;
+        }
+        tail.finalAnswer = undefined;
         tail.turnId = undefined;
         tail.state = 'idle';
         const aborted = p.type === 'turn_aborted';
@@ -278,6 +285,11 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
         const timestamp = Number.isFinite(date.getTime()) ? date.toISOString() : mtime.toISOString();
         const item = transcriptItem(p.item, tail.id, offset, timestamp);
         if (!item) return;
+        const turn = p.turn_id || tail.turnId;
+        if (turn && item.role !== 'user') item.codexTurnId = turn;
+        if (item.role === 'assistant' && p.item.phase !== 'commentary') {
+          tail.finalAnswer = { item, turn };
+        }
         tail.items.push(item);
         if (item.role === 'user') {
           if (!tail.overrideCwd) {
@@ -291,6 +303,23 @@ function ingest(tail, row, offset, mtime, stops, onRateLimits) {
       }
     }
   }
+}
+
+function parseSafeState(dir) {
+  try { return readJson(join(dir, '.codex-global-state.json'), {}) ?? {}; }
+  catch { return {}; }
+}
+
+export function* forkAtAnswer(threadId, lastTurnId) {
+  const { thread } = yield { method: 'thread/fork', params: { threadId, lastTurnId, excludeTurns: true } };
+  if (!thread?.id || thread.id === threadId || !/^[a-zA-Z0-9_-]{8,80}$/.test(thread.id))
+    throw invalid('未确认新分支，请刷新列表');
+  const { data } = yield { method: 'thread/turns/list', params: {
+    threadId: thread.id, limit: 1, itemsView: 'notLoaded',
+  } };
+  if (data?.[0]?.id !== lastTurnId)
+    throw invalid('分支已创建，但无法确认最后一轮，请在桌面检查后再发送');
+  return thread.id;
 }
 
 export class Codex {
@@ -311,6 +340,10 @@ export class Codex {
     this.summaries = new Map();
     this.transcripts = new Map();
     this.desktopIds = new Set();
+    this.localArchives = options.archivedIds;
+    this.indexOnly = new Set();
+    this.folderFile = options.dataDir && join(options.dataDir, 'codex-folder-threads.json');
+    this.folderIds = new Set(this.folderFile ? readJson(this.folderFile, []) : []);
     this.opening = new Set();
     this.rateLimits = new Map();
     this.collabLogDir =
@@ -525,29 +558,110 @@ export class Codex {
     return merged;
   }
 
-  async refreshProjects() {
+  refreshProjects() {
+    if (this.refreshing) return this.refreshing;
     if (Date.now() < (this.nextProjectCheck ?? 0)) return;
     this.nextProjectCheck = Date.now() + 30000;
+    this.refreshing = this.loadProjects().finally(() => { this.refreshing = null; });
+    return this.refreshing;
+  }
+
+  async loadProjects() {
+    const db = join(this.dir, 'state_5.sqlite');
     try {
-      const db = join(this.dir, 'state_5.sqlite');
       accessSync(db);
-      const sql = `SELECT p.id,p.name,t.id AS thread,NULL AS path FROM threads t
-        LEFT JOIN projects p ON t.project_id=p.id WHERE t.archived=0
-        UNION ALL SELECT p.id,p.name,NULL,r.path FROM projects p JOIN project_roots r ON p.id=r.project_id
-        ORDER BY 4`;
-      const stdout = await readProjectRows(db, sql);
+      const roots = JSON.parse(await readProjectRows(db, `
+        SELECT p.id,p.name,r.path FROM projects p JOIN project_roots r ON p.id=r.project_id
+        ORDER BY length(r.path) DESC,r.position,p.position,p.id`) || '[]');
+      const sql = `SELECT t.id AS thread,t.cwd,t.source,t.archived,p.id,p.name,
+        substr(t.name,1,240) AS label,substr(t.title,1,240) AS title,t.updated_at AS updated
+        FROM threads t LEFT JOIN projects p ON t.project_id=p.id
+        WHERE t.source IN ('vscode','cli','exec')`;
+      const rows = JSON.parse(await readProjectRows(db, sql).catch(error => {
+        if (!error.message.includes('no such column: t.name')) throw error;
+        return readProjectRows(db, sql.replace('substr(t.name,1,240)', 'NULL'));
+      }) || '[]');
       if (this.closed) return;
-      const rows = JSON.parse(stdout || '[]');
-      this.threadProjects = new Map(rows.filter(r => r.thread).map(r => [r.thread, {
-        desktopProjectId: r.id ?? '', desktopProjectName: r.name ?? '最近',
-      }]));
-      this.projectRows = rows.filter(r => r.path).sort((a,b) => (b.path?.length || 0) - (a.path?.length || 0));
+      const state = parseSafeState(this.dir);
+      const ungrouped = new Set([...this.folderIds, ...(state['projectless-thread-ids'] ?? [])]);
+      const legacy = state['app-server-project-id-by-legacy-project-id-by-host']?.['local:' + this.dir];
+      this.projectRows = roots;
+      this.threadProjects = new Map();
+      this.archivedThreads = new Set();
+      const previous = this.indexOnly;
+      this.indexOnly = new Set();
+      const live = new Set([...this.tails.values()].filter(t => !t.filtered).map(t => t.id));
+      for (const row of rows) {
+        const raw = row.thread;
+        const id = 'codex:' + raw;
+        if (row.archived || this.localArchives?.has(id)) {
+          this.archivedThreads.add(raw);
+          if (!this.activeRuns.has(id) && this.summaries.delete(id)) {
+            this.transcripts.delete(id);
+            this.emit('conversation.deleted', { conversationId: id, archived: true });
+          }
+          continue;
+        }
+        const old = state['thread-project-assignments']?.[raw]?.projectId;
+        const assigned = row.id ? row : roots.find(r => r.id === (legacy?.[old] ?? old));
+        const group = assigned ? { desktopProjectId: assigned.id, desktopProjectName: assigned.name }
+          : desktopGroup(roots, raw, ungrouped.has(raw) ? '' : row.cwd || '');
+        this.threadProjects.set(raw, group);
+        // Migrated desktop threads can exist without a rollout file.
+        if (row.source !== 'vscode' || live.has(id) || this.activeRuns.has(id) ||
+            this.collabIds.has(raw) || (this.titles.get(raw) || row.label) === 'Guardian review' ||
+            internalCollabPromptRe.test(row.title || '')) continue;
+        this.indexOnly.add(id);
+        this.desktopIds.add(id);
+        const preview = redact(row.title || '');
+        this.update(id, {
+          title: this.titles.get(raw) || redact(row.label || '') || firstLine(preview).slice(0, 80) || raw,
+          projectPath: row.cwd || '', lastMessagePreview: preview,
+          updatedAt: new Date(row.updated * 1000).toISOString(),
+        });
+      }
+      for (const id of previous) {
+        if (!this.indexOnly.has(id) && !live.has(id) && !this.activeRuns.has(id) && this.summaries.delete(id)) {
+          this.transcripts.delete(id);
+          this.emit('conversation.deleted', { conversationId: id });
+        }
+      }
       for (const id of this.summaries.keys()) this.update(id, {});
     } catch { /* 旧版数据库或无 sqlite3 时保留目录分组 */ }
   }
 
+  async loadHistory(id) {
+    const raw = id.slice(6);
+    if (!this.indexOnly.has(id) || !/^[a-zA-Z0-9_-]{8,80}$/.test(raw)) return;
+    const db = join(this.dir, 'thread_history_1.sqlite');
+    try {
+      accessSync(db);
+      const sql = (extra = '') => `SELECT rollout_ordinal AS n,created_at_ms AS ms,item_json AS item${extra}
+        FROM thread_items WHERE thread_id='${raw}' AND item_type IN ('userMessage','agentMessage')
+        ORDER BY rollout_ordinal`;
+      const qualified = sql(`, thread_items.turn_id AS turnId,
+        (SELECT t.turn_id FROM thread_turns t WHERE t.thread_id=thread_items.thread_id
+          AND t.turn_id=thread_items.turn_id AND t.status='completed'
+          AND t.final_agent_item_id=thread_items.item_id) AS forkTurnId`);
+      const rows = JSON.parse(await readProjectRows(db, qualified).catch(() => readProjectRows(db, sql())) || '[]');
+      if (!this.indexOnly.has(id) || !this.summaries.has(id)) return;
+      const items = [];
+      for (const row of rows) {
+        const item = parse(row.item);
+        if (!item) continue;
+        const user = item.type === 'userMessage';
+        const text = redact(user ? (item.content ?? []).map(c => string(c.text)).join('\n') : string(item.text)).trim();
+        if (!text) continue;
+        items.push({ id: 'cdx_history_' + row.n, conversationId: id, role: user ? 'user' : 'assistant',
+          ...(!user && row.turnId ? { codexTurnId: row.turnId } : {}),
+          ...(!user && row.forkTurnId ? { forkTurnId: row.forkTurnId } : {}),
+          kind: 'text', text, timestamp: new Date(row.ms).toISOString() });
+      }
+      this.transcripts.set(id, items);
+    } catch { /* 保留已有正文，兼容没有历史库的旧版桌面 */ }
+  }
+
   scan() {
-    void this.refreshProjects();
     this.readIndex();
     this.readCollabIds();
     const files = discover(this.sessions).sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
@@ -566,6 +680,7 @@ export class Codex {
       }
     }
     this.initialScan = false;
+    void this.refreshProjects();
   }
 
   readRollout(path, st) {
@@ -602,7 +717,7 @@ export class Codex {
       (originator === 'codex_exec' &&
         !this.activeRuns.has(id) &&
         internalCollabPromptRe.test(effectiveFirstUser));
-    if (source === 'subagent' || title === 'Guardian review' || isInternalCollab ||
+    if (this.localArchives?.has(id) || this.archivedThreads?.has(raw) || source === 'subagent' || title === 'Guardian review' || isInternalCollab ||
         (sessionId && raw !== sessionId && firstUser === undefined) ||
         (lastText === undefined && !prev && !tail.forkedFrom)) {
       tail.filtered = true;
@@ -610,6 +725,7 @@ export class Codex {
       this.forget(id, path);
       return;
     }
+    if (this.indexOnly.delete(id)) this.transcripts.delete(id);
     tail.filtered = false;
     const isDesktop = originator === 'Codex Desktop' || source === 'vscode';
     if (isDesktop) this.desktopIds.add(id);
@@ -620,6 +736,9 @@ export class Codex {
     tail.state = undefined;
     const hadTranscript = this.transcripts.has(id);
     const added = tail.items.slice(hadTranscript ? before : 0);
+    // Answer and completion can arrive in separate filesystem notifications.
+    if (tail.completedAnswer && !added.includes(tail.completedAnswer)) added.unshift(tail.completedAnswer);
+    tail.completedAnswer = undefined;
     const merged = this.mergedItemsForId(id);
     if (merged.length || !hadTranscript) this.transcripts.set(id, merged);
     const mtimeIso = st.mtime.toISOString();
@@ -685,6 +804,12 @@ export class Codex {
       startInProject({ cwd, choice, prompt, model: slug, effort }));
     const id = 'codex:' + thread.id;
     this.desktopIds.add(id);
+    if (choice === 'folder') {
+      this.folderIds.add(thread.id);
+      if (this.folderFile) {
+        try { saveJson(this.folderFile, [...this.folderIds]); } catch { /* 会话已创建 */ }
+      }
+    }
     const running = turn.status === 'inProgress';
     this.update(id, {
       title: redact(title || firstLine(prompt)), projectPath: cwd,
@@ -717,8 +842,11 @@ export class Codex {
     return this.launch(args, work, prompt, { title: redact(title || firstLine(prompt)) });
   }
 
-  async openDesktopSession(id, action) {
-    if (!['resume', 'fork'].includes(action) || !/^codex:[a-zA-Z0-9_][a-zA-Z0-9_-]{7,79}$/.test(id))
+  async openDesktopSession(id, action, turnId) {
+    const targeted = action === 'forkAt';
+    if (targeted ? typeof turnId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(turnId) : turnId !== undefined)
+      throw invalid('无效的分支轮次');
+    if (!['resume', 'fork', 'forkAt'].includes(action) || !/^codex:[a-zA-Z0-9_][a-zA-Z0-9_-]{7,79}$/.test(id))
       throw invalid('无效的桌面会话请求');
     const source = this.summaries.get(id);
     if (!source || !this.desktopIds.has(id)) throw invalid('仅支持现有 Codex 桌面会话');
@@ -726,7 +854,13 @@ export class Codex {
     if (this.opening.has(id)) throw new BridgeError(409, 'CONVERSATION_BUSY', '正在打开会话');
     this.opening.add(id);
     try {
-      const raw = await openDesktopThread(join(this.dir, 'app-server-control', 'app-server-control.sock'),
+      if (targeted) {
+        if (!this.transcripts.has(id)) await this.loadHistory(id);
+        if (!this.transcripts.get(id)?.some(item => item.role === 'assistant' && item.forkTurnId === turnId))
+          throw invalid('未找到这条已完成的回答，请刷新会话');
+      }
+      const raw = targeted ? await this.runProjectSession(forkAtAnswer(id.slice(6), turnId))
+        : await openDesktopThread(join(this.dir, 'app-server-control', 'app-server-control.sock'),
         id.slice(6), action === 'fork', process.platform === 'win32' ? this.bin : undefined);
       if (action === 'resume') return this.summaries.get(id) ?? source;
       const key = 'codex:' + raw;
@@ -1022,10 +1156,10 @@ export async function readProjectRows(db, sql, windows = process.platform === 'w
 
 export function desktopGroup(rows, raw, cwd) {
   const folder = projectPathKey(cwd);
-  const match = rows.find(r => r.thread === raw) ?? rows.find(r => {
-    if (!r.path) return false;
+  const match = rows.find(r => r.thread === raw && r.id) ?? rows.find(r => {
+    if (!cwd || !r.path) return false;
     const root = projectPathKey(r.path);
-    return folder === root || folder.startsWith(root + '/');
+    return folder === root || folder.startsWith(root === '/' ? '/' : root + '/');
   });
   return { desktopProjectId: match?.id ?? '', desktopProjectName: match?.name ?? '最近' };
 }

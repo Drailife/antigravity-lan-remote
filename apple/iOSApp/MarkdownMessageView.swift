@@ -1591,3 +1591,154 @@ struct QuotaDetailSheet: View {
         return .red
     }
 }
+
+// MARK: - Single-message image export
+
+struct MessageImageExport: View {
+    let item: TranscriptItem
+    let store: ApprovalStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var pictures: [Data] = []
+    @State private var failure: String?
+    @State private var sharing = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let failure {
+                    ContentUnavailableView("导出失败", systemImage: "exclamationmark.triangle", description: Text(failure))
+                } else if pictures.isEmpty {
+                    ProgressView("正在生成图片…")
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 14) {
+                            ForEach(pictures.indices, id: \.self) { index in
+                                if let image = UIImage(data: pictures[index]) {
+                                    Image(uiImage: image)
+                                        .resizable().scaledToFit()
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                }
+                            }
+                        }
+                        .padding()
+                    }
+                    .background(Color(.systemGroupedBackground))
+                    .safeAreaInset(edge: .bottom) {
+                        Button { sharing = true } label: {
+                            Label(pictures.count == 1 ? "保存或分享" : "保存或分享全部（\(pictures.count) 张）",
+                                  systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .padding().background(.regularMaterial)
+                    }
+                }
+            }
+            .navigationTitle("导出为图片")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+            .task { await generate() }
+            .sheet(isPresented: $sharing) { ImageShareSheet(items: pictures.compactMap { UIImage(data: $0) }) }
+        }
+    }
+
+    private func generate() async {
+        let host = store.activeProfile?.id
+        var photos: [UIImage] = []
+        for attachment in item.images ?? [] {
+            guard !Task.isCancelled else { return }
+            guard host == store.activeProfile?.id else {
+                failure = "已切换电脑，请返回原会话重试。"
+                return
+            }
+            guard let data = await store.loadMedia(path: attachment.path),
+                  let image = UIImage(data: data),
+                  let scaled = await image.byPreparingThumbnail(ofSize: CGSize(width: 1120, height: 1600)) else {
+                failure = "未能读取附件，请检查电脑连接和原图后重试。"
+                return
+            }
+            photos.append(scaled)
+        }
+        let pages = MessageImagePage.pages(text: item.text, imageCount: photos.count)
+        var rendered: [Data] = []
+        for (index, page) in pages.enumerated() {
+            guard !Task.isCancelled else { return }
+            let content = VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(item.role == .user ? "我" : "AI 回复")
+                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(.indigo)
+                    Spacer()
+                    Text(item.timestamp.formatted(date: .abbreviated, time: .shortened))
+                    if pages.count > 1 { Text("\(index + 1) / \(pages.count)") }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                Divider()
+                ForEach(page.images, id: \.self) { n in
+                    Image(uiImage: photos[n]).resizable().scaledToFit().frame(maxHeight: 520)
+                }
+                ForEach(page.blocks.indices, id: \.self) { n in
+                    exportBlock(page.blocks[n])
+                }
+            }
+            .font(.system(size: 15)).foregroundStyle(.primary)
+            .padding(24).frame(width: 408, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+            .environment(\.dynamicTypeSize, .large)
+            let renderer = ImageRenderer(content: content)
+            renderer.scale = 2.5
+            renderer.isOpaque = true
+            guard let image = autoreleasepool(invoking: { renderer.uiImage?.pngData() }) else {
+                failure = "无法生成图片，请稍后重试。"
+                return
+            }
+            rendered.append(image)
+            await Task.yield()
+        }
+        pictures = rendered
+    }
+
+    @ViewBuilder private func exportBlock(_ block: MarkdownBlock) -> some View {
+        switch block {
+        case let .heading(_, level, text):
+            Text(MarkdownParseCache.shared.inline(for: text)).font(.system(size: level == 1 ? 21 : 17, weight: .bold))
+        case let .paragraph(_, text):
+            Text(MarkdownParseCache.shared.inline(for: text)).lineSpacing(4)
+        case let .listItem(_, marker, text):
+            HStack(alignment: .top) {
+                Text(marker).foregroundStyle(.indigo).bold()
+                Text(MarkdownParseCache.shared.inline(for: text)).lineSpacing(3)
+            }
+        case let .quote(_, text):
+            Text(MarkdownParseCache.shared.inline(for: text)).foregroundStyle(.secondary)
+                .padding(.leading, 12).overlay(alignment: .leading) { Rectangle().fill(.indigo).frame(width: 3) }
+        case let .code(_, language, content):
+            VStack(alignment: .leading, spacing: 5) {
+                if let language, !language.isEmpty { Text(language).foregroundStyle(.secondary) }
+                Text(verbatim: content).font(.system(size: 12, design: .monospaced))
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.indigo.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        case let .table(_, table):
+            VStack(spacing: 1) {
+                let rows = [table.header] + table.rows
+                ForEach(rows.indices, id: \.self) { row in
+                    HStack(alignment: .top, spacing: 6) {
+                        ForEach(table.header.indices, id: \.self) { col in
+                            let text = col < rows[row].count ? rows[row][col] : ""
+                            Text(MarkdownParseCache.shared.inline(for: text))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .font(.system(size: 12, weight: row == 0 ? .bold : .regular))
+                    .padding(6).background(.indigo.opacity(row == 0 ? 0.12 : 0.04))
+                }
+            }
+        case .divider:
+            Divider()
+        }
+    }
+}

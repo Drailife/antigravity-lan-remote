@@ -95,6 +95,15 @@ async function readObject(req, maxBytes = 1048576) {
   if (!obj || Array.isArray(obj) || typeof obj !== 'object') throw invalid('Expected a JSON object');
   return obj;
 }
+function historySince(req) {
+  const value = Number(req.headers['x-conversation-since']);
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function inHistory(c, since) {
+  return !since || c.runState !== 'idle' || c.pendingApprovalCount > 0 || Date.parse(c.updatedAt) >= since;
+}
+
 function limit(url, fallback) {
   const n = Number(url.searchParams.get('limit') ?? fallback);
   if (!Number.isSafeInteger(n) || n <= 0) throw invalid('Invalid limit');
@@ -201,8 +210,9 @@ export class Bridge {
     const raw = String(req?.headers?.['x-client-capabilities'] || '').toLowerCase();
     return raw.split(',').map((s) => s.trim()).includes('claude');
   }
-  snapshot({ includeDeepSeek = true, includeClaude = true } = {}) {
-    const convs = this.conversations.list(160).filter((c) => {
+  snapshot({ includeDeepSeek = true, includeClaude = true, since = 0 } = {}) {
+    const convs = this.conversations.list(Infinity).filter((c) => {
+      if (!inHistory(c, since)) return false;
       if (!includeDeepSeek && c.provider === 'deepseek') return false;
       if (!includeClaude && c.provider === 'claude') return false;
       return true;
@@ -398,6 +408,8 @@ export class Bridge {
       // A device can be revoked while its request body is arriving.
       const actor = auth();
       actor.supportsDeepSeek = this.supportsDeepSeek(req, actor.isLocalAdmin);
+      actor.historySince = historySince(req);
+      actor.appleClient = ['ios', 'watchos'].includes(req.headers['x-client-platform']?.toLowerCase());
       actor.supportsClaude = this.supportsClaude(req, actor.isLocalAdmin);
       if (!local && route === 'GET media') {
         return await this.serveMedia(res, url.searchParams.get('path'), url.searchParams.get('variant'));
@@ -668,7 +680,7 @@ export class Bridge {
         return this.conversations.archiveConversation(id);
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'desktop-session') {
         if (!this.conversations.codex) throw invalid('Codex 桌面服务不可用');
-        return this.conversations.codex.openDesktopSession(id, body.action);
+        return this.conversations.codex.openDesktopSession(id, body.action, body.turnId);
       }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'followup') {
         if (!body.delivery) throw invalid('Missing delivery mode');
@@ -683,7 +695,8 @@ export class Bridge {
           items: this.conversations.transcript(
             id,
             url.searchParams.get('afterEventId'),
-            limit(url, 50)
+            limit(url, 50),
+            url.searchParams.get('beforeEventId')
           ),
         };
       }
@@ -714,12 +727,16 @@ export class Bridge {
         return this.approvals.rules;
       case 'GET conversations': {
         await this.conversations.refresh();
-        const list = this.conversations.list(limit(url, 160)).filter((c) => {
+        const requested = limit(url, 160);
+        // Installed Apple clients use 160 for a full refresh and replace the entire snapshot.
+        const count = actor.appleClient && requested === 160 ? Infinity : requested;
+        const list = this.conversations.list(Infinity).filter((c) => {
+          if (!inHistory(c, actor.historySince)) return false;
           if (!actor.supportsDeepSeek && c.provider === 'deepseek') return false;
           if (!actor.supportsClaude && c.provider === 'claude') return false;
           return true;
         });
-        return { conversations: list };
+        return { conversations: list.slice(0, count) };
       }
       case 'GET usage':
         return this.conversations.fetchUsage(url.searchParams.get('refresh') === '1');
@@ -803,6 +820,7 @@ export class Bridge {
         this.envelope(
           'snapshot',
           this.snapshot({
+            since: historySince(req),
             includeDeepSeek: peer.supportsDeepSeek,
             includeClaude: peer.supportsClaude,
           })

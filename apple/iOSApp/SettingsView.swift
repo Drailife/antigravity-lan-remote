@@ -102,6 +102,26 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    Picker("拉取会话范围", selection: Binding(
+                        get: { store.historyMonths },
+                        set: { months in
+                            UserDefaults.standard.set(months, forKey: "conversationHistoryMonths")
+                            store.setHistoryMonths(months)
+                        }
+                    )) {
+                        Text("最近一个月").tag(1)
+                        Text("最近三个月").tag(3)
+                        Text("最近半年").tag(6)
+                        Text("最近一年").tag(12)
+                        Text("全部").tag(0)
+                    }
+                } header: {
+                    Text("会话同步")
+                } footer: {
+                    Text("按最后更新时间筛选，适用于所有电脑。进行中和待审批的会话始终显示。更改范围不会删除历史记录。")
+                }
+
                 Section("审批过滤与推送") {
                     NavigationLink {
                         RulesEditorView(store: store)

@@ -42,7 +42,25 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public private(set) var pendingApprovals: [ApprovalRequest] = []
     public private(set) var recentApprovals: [ApprovalRequest] = []
     public private(set) var pendingQuestions: [RemoteQuestion] = []
+    public private(set) var historyMonths = 0
+
+    public func setHistoryMonths(_ months: Int) {
+        guard [0, 1, 3, 6, 12].contains(months), months != historyMonths else { return }
+        historyMonths = months
+        revision += 1
+        conversations = visibleHistory(conversations)
+        if let bridge = client { startEvents(bridge) }
+    }
+
+    private func visibleHistory(_ rows: [ConversationSummary]) -> [ConversationSummary] {
+        guard let since = historyStart(historyMonths) else { return rows }
+        return rows.filter { $0.updatedAt >= since || $0.runState != .idle || $0.pendingApprovalCount > 0 }
+    }
+
     public private(set) var conversations: [ConversationSummary] = []
+    public private(set) var stoppedByUser: Set<String> = []
+    public private(set) var olderCursor: [String: String] = [:]
+    public private(set) var loadingOlder: Set<String> = []
     public private(set) var transcriptsByConversation: [String: [TranscriptItem]] = [:]
     public private(set) var devices: [DeviceInfo] = []
     public private(set) var rules: ApprovalRules?
@@ -158,9 +176,15 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         client = bridge
         connectionState = .connecting
         saveSnapshot()
+        startEvents(bridge)
+    }
+
+    private func startEvents(_ bridge: LanBridgeClient) {
+        streamTask?.cancel()
+        let months = historyMonths
         streamTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            let events = await bridge.connectEvents()
+            let events = await bridge.connectEvents(historyMonths: months)
             for await notification in events {
                 guard let self, self.client === bridge, !Task.isCancelled else { break }
                 switch notification {
@@ -209,6 +233,9 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         pendingQuestions = []
         conversations = []
         transcriptsByConversation = [:]
+        olderCursor = [:]
+        loadingOlder = []
+        stoppedByUser = []
         devices = []
         rules = nil
         notificationSettings = nil
@@ -249,7 +276,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             if pendingApprovals != nextApprovals { pendingApprovals = nextApprovals }
             let nextQuestions = unique((snapshot.pendingQuestions ?? []).filter { $0.status == "pending" && !answered.contains($0.id) })
             if pendingQuestions != nextQuestions { pendingQuestions = nextQuestions }
-            let nextConversations = unique(snapshot.conversations)
+            let nextConversations = unique(visibleHistory(snapshot.conversations))
             if conversations != nextConversations { conversations = nextConversations }
             let nextDevices = unique(snapshot.connectedDevices ?? [])
             if devices != nextDevices { devices = nextDevices }
@@ -269,16 +296,25 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 record(approval)
             }
         case let .conversationUpdated(conversation):
+            guard !visibleHistory([conversation]).isEmpty else {
+                conversations.removeAll { $0.id == conversation.id }
+                return
+            }
             if let idx = conversations.firstIndex(where: { $0.id == conversation.id }), conversations[idx] == conversation {
                 return
             }
             conversations = unique([conversation] + conversations).sorted { $0.updatedAt > $1.updatedAt }
-            if conversation.runState == .running { stops[conversation.id] = nil }
+            if conversation.runState == .running {
+                stops[conversation.id] = nil
+                stoppedByUser.remove(conversation.id)
+            }
         case let .conversationDeleted(conversationId):
             conversations.removeAll { $0.id == conversationId }
             transcriptsByConversation[conversationId] = nil
             activeTranscriptIds.remove(conversationId)
             stops[conversationId] = nil
+            olderCursor[conversationId] = nil
+            stoppedByUser.remove(conversationId)
         case let .transcriptDelta(delta):
             transcriptsByConversation[delta.conversationId] = mergeTranscript(
                 existing: transcriptsByConversation[delta.conversationId] ?? [],
@@ -288,6 +324,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         case let .taskStopped(payload):
             guard stops[payload.conversationId] != payload else { return }
             stops[payload.conversationId] = payload
+            if payload.terminationReason == "aborted" { stoppedByUser.insert(payload.conversationId) }
             onTaskStopped?(payload)
             return
         case let .modeChanged(newMode): mode = newMode
@@ -386,7 +423,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         before = revision
         _ = await perform(bridge, { try await bridge.fetchConversations(limit: 160) }) { values in
             if before == revision {
-                let nextConversations = unique(values)
+                let nextConversations = unique(visibleHistory(values))
                 if conversations != nextConversations { conversations = nextConversations }
             }
         }
@@ -510,11 +547,37 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func loadTranscript(conversationId: String) async {
         guard let bridge = client else { return }
-        _ = await perform(bridge, { try await bridge.fetchTranscript(conversationId: conversationId, limit: 80) }) { items in
+        _ = await perform(bridge, { try await bridge.fetchTranscript(conversationId: conversationId, limit: 81) }) { page in
+            let items = Array(page.suffix(80))
+            let existing = transcriptsByConversation[conversationId] ?? []
+            if page.count <= 80 || !existing.contains(where: { $0.id == items.first?.id }) {
+                olderCursor[conversationId] = page.count > 80 ? items.first?.id : nil
+            }
             transcriptsByConversation[conversationId] = mergeTranscript(
                 existing: transcriptsByConversation[conversationId] ?? [],
                 incoming: items
             )
+        }
+    }
+
+    public func loadOlderTranscript(conversationId id: String) async {
+        guard let bridge = client, let cursor = olderCursor[id], loadingOlder.insert(id).inserted else { return }
+        defer { if client === bridge { loadingOlder.remove(id) } }
+        let loaded = transcriptsByConversation[id]?.count ?? 0
+        _ = await perform(bridge, {
+            let page = try await bridge.fetchTranscript(conversationId: id, beforeEventId: cursor, limit: 81)
+            // Older bridges ignore beforeEventId and return the newest page.
+            if page.contains(where: { $0.id == cursor }) || page.last?.id == self.transcriptsByConversation[id]?.last?.id && !page.isEmpty {
+                let recent = try await bridge.fetchTranscript(conversationId: id, limit: loaded + 81)
+                return Array(recent.prefix { $0.id != cursor }.suffix(81))
+            }
+            return page
+        }) { page in
+            guard olderCursor[id] == cursor else { return }
+            let existing = transcriptsByConversation[id] ?? []
+            let items = Array(page.suffix(80))
+            transcriptsByConversation[id] = unique(items + existing)
+            olderCursor[id] = page.count > 80 ? items.first?.id : nil
         }
     }
 
@@ -557,6 +620,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 images: imagePaths.isEmpty ? nil : imagePaths, delivery: delivery, expectedTurnId: expectedTurnId
             )
         }) { _ in
+            stoppedByUser.remove(conversationId)
             let optimistic = TranscriptItem(
                 id: optimisticPrefix + UUID().uuidString,
                 conversationId: conversationId,
@@ -699,10 +763,10 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return result
     }
 
-    public func openDesktopSession(id: String, fork: Bool) async -> ConversationSummary? {
+    public func openDesktopSession(id: String, fork: Bool, turnId: String? = nil) async -> ConversationSummary? {
         guard let bridge = client else { return nil }
         var target: ConversationSummary?
-        _ = await perform(bridge, { try await bridge.openDesktopSession(id: id, fork: fork) }) { row in
+        _ = await perform(bridge, { try await bridge.openDesktopSession(id: id, fork: fork, turnId: turnId) }) { row in
             target = row
             if fork && !conversations.contains(where: { $0.id == row.id }) {
                 conversations.insert(row, at: 0)
@@ -713,7 +777,9 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
 
     public func cancelConversation(id: String, expectedTurnId: String? = nil) async -> Bool {
         guard let bridge = client else { return false }
-        return await perform(bridge, { try await bridge.cancelConversation(id: id, expectedTurnId: expectedTurnId) }) { _ in }
+        return await perform(bridge, { try await bridge.cancelConversation(id: id, expectedTurnId: expectedTurnId) }) { _ in
+            stoppedByUser.insert(id)
+        }
     }
 
     public func deleteConversation(id: String) async -> Bool {

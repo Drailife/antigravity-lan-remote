@@ -294,7 +294,7 @@ export class Conversations {
     // must opt in with codexDir/codex: true or dshDir/deepseek: true to avoid reading host sessions.
     if (options.codex !== false &&
         (options.brainDir === undefined || options.codexDir != null || options.codex === true))
-      this.codex = new Codex({ ...options, emit });
+      this.codex = new Codex({ ...options, emit, archivedIds: this.archivedIds });
     if (options.deepseek !== false &&
         (options.brainDir === undefined || options.dshDir != null || options.deepseek === true))
       this.deepseek = new DeepSeekHarness({ ...options, emit, archivedIds: this.archivedIds });
@@ -437,7 +437,7 @@ export class Conversations {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
   }
-  transcript(id, after, limit = 50) {
+  transcript(id, after, limit = 50, before) {
     const codex = id.startsWith('codex:');
     const dsh = id.startsWith('dsh:');
     const claude = id.startsWith('claude:');
@@ -457,6 +457,12 @@ export class Conversations {
         : claude
           ? this.claude.transcripts.get(id)
           : this.tails.get(id)?.items) ?? [];
+    if (before) {
+      if (after) throw invalid('Choose one transcript cursor');
+      const end = items.findIndex(item => item.id === before);
+      if (end < 0) throw invalid('历史消息已变化，请重新打开会话');
+      return items.slice(Math.max(0, end - limit), end);
+    }
     const start = after
       ? items.findIndex((i) => i.id === after) + 1
       : Math.max(0, items.length - limit);
@@ -615,7 +621,9 @@ export class Conversations {
     finally { this.desktopSyncPending = false; }
   }
   async refresh(id) {
-    if (id?.startsWith('codex:') || id?.startsWith('dsh:') || id?.startsWith('claude:')) return;
+    if (!id || id.startsWith('codex:')) await this.codex?.refreshProjects();
+    if (id?.startsWith('codex:')) return this.codex?.loadHistory(id);
+    if (id?.startsWith('dsh:') || id?.startsWith('claude:')) return;
     const projectNames = new Map();
     if (!this.lsAddress || !this.csrfToken) {
       // Sync official Desktop titles, workspace folders, run states, and hide subagents via Sidecar relay

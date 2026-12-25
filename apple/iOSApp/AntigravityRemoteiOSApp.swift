@@ -15,6 +15,7 @@ struct AntigravityRemoteiOSApp: App {
             snapshotStore: AppGroupSnapshotStore(),
             platform: "ios"
         )
+        store.setHistoryMonths(UserDefaults.standard.object(forKey: "conversationHistoryMonths") as? Int ?? 1)
         let notifications = NotificationManager(store: store)
         let watchBridge = PhoneWatchBridge(store: store)
 

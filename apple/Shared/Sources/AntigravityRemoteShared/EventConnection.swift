@@ -1,7 +1,8 @@
 import Foundation
 
 extension LanBridgeClient {
-    public func connectEvents() -> AsyncStream<BridgeEventNotification> {
+    public func connectEvents(historyMonths: Int = 0) -> AsyncStream<BridgeEventNotification> {
+        self.historyMonths = historyMonths
         let old = endStream()
         if let old { Task { await old.close() } }
         let (stream, output) = AsyncStream<BridgeEventNotification>.makeStream()

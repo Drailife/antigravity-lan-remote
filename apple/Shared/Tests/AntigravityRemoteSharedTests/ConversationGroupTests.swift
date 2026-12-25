@@ -72,3 +72,21 @@ private func row(_ id: String, _ time: TimeInterval, provider: AgentProvider = .
     let old = try JSONDecoder().decode(QuotaUsage.self, from: Data(#"{"available":false,"groups":[],"error":"旧版错误"}"#.utf8))
     #expect(old.antigravityError == "旧版错误")
 }
+
+@Test @MainActor func historyWindowKeepsActiveRows() {
+    let store = ApprovalStore()
+    store.setHistoryMonths(1)
+    let old = row("old", 1)
+    var active = row("running", 2)
+    active.runState = .running
+    store.apply(event: .conversationUpdated(old))
+    store.apply(event: .conversationUpdated(active))
+    #expect(store.conversations.map(\.id) == ["running"])
+    store.setHistoryMonths(0)
+    store.apply(event: .conversationUpdated(old))
+    #expect(store.conversations.count == 2)
+    for months in [1, 3, 6, 12] {
+        store.setHistoryMonths(months)
+        #expect(store.conversations.map(\.id) == ["running"])
+    }
+}

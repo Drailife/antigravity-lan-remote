@@ -218,6 +218,8 @@ public struct TranscriptItem: Codable, Sendable, Equatable, Identifiable {
     public var toolStatus: String?
     public var images: [TranscriptImage]?
     public var timestamp: Date
+    public var codexTurnId: String?
+    public var forkTurnId: String?
 
     public init(
         id: String,
