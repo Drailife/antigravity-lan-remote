@@ -685,10 +685,20 @@ export class Bridge {
       }
       if (!admin && parts[0] === 'POST conversations' && parts[2] === 'followup') {
         if (!body.delivery) throw invalid('Missing delivery mode');
-        return this.conversations.sendMessage(id, body.text, { model: body.model, images: body.images, delivery: body.delivery, expectedTurnId: body.expectedTurnId });
+        return this.conversations.sendMessage(id, body.text, {
+          model: body.model,
+          images: body.images,
+          delivery: body.delivery,
+          expectedTurnId: body.expectedTurnId,
+          permissionMode: body.permissionMode,
+        });
       }
       if (parts[0] === 'POST conversations' && parts[2] === 'messages')
-        return this.conversations.sendMessage(id, body.text, { model: body.model, images: body.images });
+        return this.conversations.sendMessage(id, body.text, {
+          model: body.model,
+          images: body.images,
+          permissionMode: body.permissionMode,
+        });
       if (parts[0] === 'GET conversations' && parts[2] === 'transcript') {
         await this.conversations.refresh(id);
         return {

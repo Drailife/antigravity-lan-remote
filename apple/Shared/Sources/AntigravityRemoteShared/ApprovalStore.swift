@@ -39,6 +39,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public var codexDesktopAvailable: Bool?
     public var deepseekAvailable: Bool = false
     public var claudeAvailable: Bool = false
+    public var hostTurboMode: Bool = false
     public private(set) var pendingApprovals: [ApprovalRequest] = []
     public private(set) var recentApprovals: [ApprovalRequest] = []
     public private(set) var pendingQuestions: [RemoteQuestion] = []
@@ -228,6 +229,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         deepseekAvailable = false
         codexDesktopAvailable = nil
         claudeAvailable = false
+        hostTurboMode = false
         pendingApprovals = []
         recentApprovals = []
         pendingQuestions = []
@@ -408,6 +410,8 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
             if deepseekAvailable != nextDeepSeek { deepseekAvailable = nextDeepSeek }
             let nextClaude = status.claudeAvailable ?? false
             if claudeAvailable != nextClaude { claudeAvailable = nextClaude }
+            let nextTurbo = status.hostTurboMode ?? false
+            if hostTurboMode != nextTurbo { hostTurboMode = nextTurbo }
             if before == revision {
                 if mode != status.mode { mode = status.mode }
                 if hostName != status.hostName { hostName = status.hostName }
@@ -487,6 +491,12 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
     public func setAutoApproveSafe(_ enabled: Bool) async -> Bool {
         guard var current = rules else { return false }
         current.autoApproveSafe = enabled
+        return await saveRules(current)
+    }
+
+    public func setRespectHostTurboMode(_ enabled: Bool) async -> Bool {
+        guard var current = rules else { return false }
+        current.respectHostTurboMode = enabled
         return await saveRules(current)
     }
 
@@ -607,7 +617,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         )
     }
 
-    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = [], delivery: FollowupMode? = nil, expectedTurnId: String? = nil) async -> Bool {
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [TranscriptImage] = [], delivery: FollowupMode? = nil, expectedTurnId: String? = nil, permissionMode: String? = nil) async -> Bool {
         guard let bridge = client else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !images.isEmpty else { return false }
@@ -617,7 +627,7 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
                 conversationId: conversationId,
                 text: trimmed,
                 model: model,
-                images: imagePaths.isEmpty ? nil : imagePaths, delivery: delivery, expectedTurnId: expectedTurnId
+                images: imagePaths.isEmpty ? nil : imagePaths, delivery: delivery, expectedTurnId: expectedTurnId, permissionMode: permissionMode
             )
         }) { _ in
             stoppedByUser.remove(conversationId)

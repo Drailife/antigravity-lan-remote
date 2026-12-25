@@ -374,6 +374,33 @@ public struct BridgeHealth: Codable, Sendable, Equatable {
     }
 }
 
+public enum ClaudePermissionMode: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case acceptEdits
+    case `default`
+    case plan
+    case dontAsk
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .acceptEdits: "自动编辑"
+        case .default: "逐条确认"
+        case .plan: "规划模式"
+        case .dontAsk: "静默放行"
+        }
+    }
+
+    public var detailLabel: String {
+        switch self {
+        case .acceptEdits: "自动允许文件编辑（推荐）"
+        case .default: "每次敏感操作均询问"
+        case .plan: "仅分析规划，不直接修改"
+        case .dontAsk: "不询问直接放行"
+        }
+    }
+}
+
 public struct BridgeStatus: Codable, Sendable, Equatable {
     public var mode: RemoteMode
     public var hostName: String
@@ -385,6 +412,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
     public var codexDesktopAvailable: Bool?
     public var deepseekAvailable: Bool?
     public var claudeAvailable: Bool?
+    public var hostTurboMode: Bool?
 
     public init(
         mode: RemoteMode,
@@ -395,7 +423,8 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         activeConversationCount: Int,
         codexAvailable: Bool? = nil,
         deepseekAvailable: Bool? = nil,
-        claudeAvailable: Bool? = nil
+        claudeAvailable: Bool? = nil,
+        hostTurboMode: Bool? = nil
     ) {
         self.mode = mode
         self.hostName = hostName
@@ -406,6 +435,7 @@ public struct BridgeStatus: Codable, Sendable, Equatable {
         self.codexAvailable = codexAvailable
         self.deepseekAvailable = deepseekAvailable
         self.claudeAvailable = claudeAvailable
+        self.hostTurboMode = hostTurboMode
     }
 }
 

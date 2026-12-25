@@ -255,12 +255,13 @@ public actor LanBridgeClient {
         return result.items
     }
 
-    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [String]? = nil, delivery: FollowupMode? = nil, expectedTurnId: String? = nil) async throws {
+    public func sendMessage(conversationId: String, text: String, model: String? = nil, images: [String]? = nil, delivery: FollowupMode? = nil, expectedTurnId: String? = nil, permissionMode: String? = nil) async throws {
         var body: [String: JSONValue] = ["text": .string(text)]
         if let model, !model.isEmpty { body["model"] = .string(model) }
         if let images, !images.isEmpty { body["images"] = .array(images.map(JSONValue.string)) }
         if let expectedTurnId { body["expectedTurnId"] = .string(expectedTurnId) }
         if let delivery { body["delivery"] = .string(delivery.rawValue) }
+        if let permissionMode, !permissionMode.isEmpty { body["permissionMode"] = .string(permissionMode) }
         _ = try await data("POST", ["conversations", conversationId, delivery == nil ? "messages" : "followup"], body: BridgeCoding.encoder().encode(body))
     }
 

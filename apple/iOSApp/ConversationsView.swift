@@ -1935,7 +1935,152 @@ struct ConversationDetailView: View {
     @State private var isCancelling = false
     @State private var confirmStop = false
     @State private var stopTurn: String?
+    @State private var claudePermissionMode: ClaudePermissionMode = .acceptEdits
+    @State private var updatingPermission = false
     private var delivery: FollowupMode? { liveConversation.followupMode }
+
+    private var permissionPillTitle: String {
+        if conversation.effectiveProvider == .claude {
+            return claudePermissionMode.shortLabel
+        }
+        if store.mode == .desk { return "桌面" }
+        if conversation.effectiveProvider == .antigravity,
+           store.hostTurboMode,
+           (store.rules?.respectHostTurboMode ?? true) {
+            return "Turbo"
+        }
+        if store.rules?.autoApproveSafe == true { return "Auto" }
+        return "审批"
+    }
+
+    private var permissionPillTint: Color {
+        if conversation.effectiveProvider == .claude {
+            switch claudePermissionMode {
+            case .acceptEdits: return .green
+            case .default: return .indigo
+            case .plan: return .purple
+            case .dontAsk: return .orange
+            }
+        }
+        if store.mode == .desk { return .secondary }
+        if conversation.effectiveProvider == .antigravity,
+           store.hostTurboMode,
+           (store.rules?.respectHostTurboMode ?? true) {
+            return .orange
+        }
+        if store.rules?.autoApproveSafe == true { return .green }
+        return .indigo
+    }
+
+    private func applyBridgeApprovalPreset(mode: RemoteMode, autoApproveSafe: Bool? = nil) {
+        guard !updatingPermission else { return }
+        updatingPermission = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        Task {
+            if store.mode != mode {
+                await store.switchMode(mode)
+            }
+            if let autoApproveSafe, store.rules?.autoApproveSafe != autoApproveSafe {
+                _ = await store.setAutoApproveSafe(autoApproveSafe)
+            }
+            updatingPermission = false
+        }
+    }
+
+    @ViewBuilder
+    private var permissionCapsule: some View {
+        Menu {
+            if conversation.effectiveProvider == .claude {
+                Section("Claude Code 权限模式") {
+                    ForEach(ClaudePermissionMode.allCases) { mode in
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            claudePermissionMode = mode
+                        } label: {
+                            HStack {
+                                Text("\(mode.shortLabel) · \(mode.detailLabel)")
+                                if claudePermissionMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Menu("远程审批桥接") {
+                    bridgeApprovalMenuItems
+                }
+            } else {
+                Section(
+                    conversation.effectiveProvider == .antigravity
+                        ? (store.hostTurboMode ? "桌面端 Antigravity：Turbo 模式" : "桌面端 Antigravity：标准模式")
+                        : "远程审批与放行策略"
+                ) {
+                    bridgeApprovalMenuItems
+                }
+                if conversation.effectiveProvider == .antigravity, let rules = store.rules {
+                    Divider()
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task { _ = await store.setRespectHostTurboMode(!rules.respectHostTurboMode) }
+                    } label: {
+                        HStack {
+                            Text("跟随桌面 Turbo（不弹窗）")
+                            if rules.respectHostTurboMode {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: store.mode == .desk ? "shield.slash" : "shield.lefthalf.filled")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(permissionPillTitle)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(permissionPillTint.opacity(0.13), in: Capsule())
+            .overlay(Capsule().stroke(permissionPillTint.opacity(0.28), lineWidth: 0.6))
+            .foregroundStyle(permissionPillTint)
+        }
+        .disabled(updatingPermission || !store.canAttemptSend)
+        .accessibilityLabel("权限与审批模式：\(permissionPillTitle)")
+    }
+
+    @ViewBuilder
+    private var bridgeApprovalMenuItems: some View {
+        let isAuto = store.mode == .remote && store.rules?.autoApproveSafe == true
+        let isStrict = store.mode == .remote && store.rules?.autoApproveSafe != true
+        let isDesk = store.mode == .desk
+
+        Button {
+            applyBridgeApprovalPreset(mode: .remote, autoApproveSafe: true)
+        } label: {
+            HStack {
+                Text("Auto · 仅拦截高危与跨目录")
+                if isAuto { Image(systemName: "checkmark") }
+            }
+        }
+        Button {
+            applyBridgeApprovalPreset(mode: .remote, autoApproveSafe: false)
+        } label: {
+            HStack {
+                Text("严格审批 · 非白名单均弹窗")
+                if isStrict { Image(systemName: "checkmark") }
+            }
+        }
+        Button {
+            applyBridgeApprovalPreset(mode: .desk)
+        } label: {
+            HStack {
+                Text("桌面模式 · 交回 Mac 处理")
+                if isDesk { Image(systemName: "checkmark") }
+            }
+        }
+    }
 
     private func triggerStop() {
         let id = liveConversation.id
@@ -2115,7 +2260,10 @@ struct ConversationDetailView: View {
                 conversationId: snapshotConv,
                 text: text,
                 model: modelToUse,
-                images: uploaded, delivery: mode, expectedTurnId: expectedTurn
+                images: uploaded,
+                delivery: mode,
+                expectedTurnId: expectedTurn,
+                permissionMode: conversation.effectiveProvider == .claude ? claudePermissionMode.rawValue : nil
             )
             if ok && continueOnly {
                 draftStore.setSending(false, hostId: snapshotHost, conversationId: snapshotConv)
@@ -2495,7 +2643,9 @@ struct ConversationDetailView: View {
                         .buttonStyle(.plain)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
+
+                    permissionCapsule
 
                     Text(store.connectionChannelLabel)
                         .font(.system(size: 10, weight: .medium))

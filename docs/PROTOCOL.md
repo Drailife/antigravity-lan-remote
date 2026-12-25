@@ -279,7 +279,7 @@ Codex 桌面会话可选字段 `codexDesktop` 标识桌面线程。桥接服务�
 
 ### 运行中追加消息
 
-已配对设备调用 `POST /api/v1/conversations/{id}/followup`。`text`、`images` 和 `model` 与发送消息接口一致。必填字段 `delivery` 仅支持以下值。
+已配对设备调用 `POST /api/v1/conversations/{id}/followup`。`text`、`images`、`model` 与发送消息接口一致；Claude Code 会话还支持可选字段 `permissionMode`（`default` / `acceptEdits` / `plan` / `dontAsk`）。必填字段 `delivery` 仅支持以下值。
 
 - `append` 用于 Antigravity 桌面会话（`agyStopMode == "request"`）。运行中直接通过桌面端 `agentapi send-message --as-user`（或中继 `/send-message`）将追加消息投递到当前会话队列，与 Antigravity 桌面端运行中追加一致；若送达前会话已变为空闲，自动退化为普通发送。
 - `steer` 向 Codex Desktop 当前轮次发送 `turn/steer`，使用 `expectedTurnId` 校验轮次，沿用当前模型。
