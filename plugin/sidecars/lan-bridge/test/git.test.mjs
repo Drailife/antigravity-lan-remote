@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { getGitCommitDetail, getGitLog } from '../src/git.mjs';
@@ -74,6 +74,39 @@ test('getGitCommitDetail returns numstat, body, and redacts sensitive diff conte
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('getGitCommitDetail redacts sensitive paths with Unicode and Git quoting', async (t) => {
+  const { dir, git } = makeTempRepo();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const folder = '配置 "本地"';
+  mkdirSync(join(dir, folder));
+  git(['config', 'diff.renames', 'true']);
+  git(['mv', 'hello.txt', join(folder, 'private.key')]);
+  writeFileSync(join(dir, folder, '.env'), 'sensitive-env-fixture\n');
+  writeFileSync(join(dir, folder, '普通.txt'), 'public-content-fixture\n');
+  git(['add', '--', folder]);
+  git(['commit', '-m', 'Add files in quoted paths']);
+  const hash = git(['rev-parse', 'HEAD']);
+
+  for (const quotePath of ['true', 'false']) {
+    git(['config', 'core.quotePath', quotePath]);
+    const detail = await getGitCommitDetail(dir, hash, { extraRoots: [dir] });
+    assert.equal(detail.diff.match(/\[已隐藏敏感文件差异内容\]/g)?.length, 2);
+    assert.doesNotMatch(detail.diff, /sensitive-env-fixture|rename (from|to)/);
+    assert.match(detail.diff, /\+public-content-fixture/);
+  }
+});
+
+test('getGitCommitDetail hides diff blocks whose paths cannot be parsed', async (t) => {
+  const { dir, git } = makeTempRepo();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  git(['config', 'diff.noprefix', 'true']);
+  const hash = git(['rev-parse', 'HEAD']);
+  const detail = await getGitCommitDetail(dir, hash, { extraRoots: [dir] });
+
+  assert.equal(detail.diff, '[已隐藏敏感文件差异内容]\n'.repeat(2));
+  assert.equal(detail.diffTruncated, false);
 });
 
 test('getGitLog gracefully reports non-git directory and rejects invalid paths/hashes', async () => {

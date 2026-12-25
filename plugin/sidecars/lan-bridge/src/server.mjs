@@ -5,7 +5,7 @@ import { gzipSync } from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
-import { join, relative, isAbsolute } from 'node:path';
+import { basename, extname, join, relative, isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
 import {
   Auth,
@@ -19,7 +19,13 @@ import {
 } from './auth.mjs';
 import { Approvals, redact } from './approvals.mjs';
 import { Conversations } from './conversations.mjs';
-import { MAX_IMAGE_FILE_BYTES, listProjectDirectory, readProjectTextFile } from './files.mjs';
+import {
+  MAX_IMAGE_FILE_BYTES,
+  isImageExtension,
+  isSensitiveFileName,
+  listProjectDirectory,
+  readProjectTextFile,
+} from './files.mjs';
 import { getGitCommitDetail, getGitLog } from './git.mjs';
 import { Notifications } from './notifications.mjs';
 import { Questions } from './questions.mjs';
@@ -465,11 +471,10 @@ export class Bridge {
     if (!isLocalAbs) {
       throw invalid('Invalid media path');
     }
-    const extMatch = rawPath.toLowerCase().match(/\.(png|jpe?g|webp|gif|heic)$/);
-    if (!extMatch) throw invalid('Unsupported media type');
-    let real;
+    if (!isImageExtension(rawPath)) throw invalid('Unsupported media type');
+    let resolved;
     try {
-      real = realpathSync(rawPath);
+      resolved = realpathSync(rawPath);
     } catch {
       throw notFound();
     }
@@ -493,16 +498,21 @@ export class Bridge {
     const inAllowedRoot = allowedRoots.some((root) => {
       try {
         const realRoot = realpathSync(root);
-        const rel = relative(realRoot, real);
+        const rel = relative(realRoot, resolved);
         return rel && !rel.startsWith('..') && !isAbsolute(rel);
       } catch {
         return false;
       }
     });
     if (!inAllowedRoot) throw forbidden();
+    if (isSensitiveFileName(basename(resolved))) {
+      throw new BridgeError(403, 'FORBIDDEN_PATH', 'Sensitive credential files cannot be viewed remotely');
+    }
+    if (!isImageExtension(resolved)) throw invalid('Unsupported media type');
+    const ext = extname(resolved).slice(1).toLowerCase();
     let st;
     try {
-      st = statSync(real);
+      st = statSync(resolved);
     } catch {
       throw notFound();
     }
@@ -510,11 +520,11 @@ export class Bridge {
     if (st.size > MAX_IMAGE_FILE_BYTES) {
       throw new BridgeError(413, 'FILE_TOO_LARGE', '图片大小超过 10 MB 硬性限制，为节省流量不允许查看');
     }
-    if (variant === 'thumb' && extMatch[1] !== 'gif' && st.size > 150 * 1024 && process.platform === 'darwin') {
+    if (variant === 'thumb' && ext !== 'gif' && st.size > 150 * 1024 && process.platform === 'darwin') {
       try {
         mkdirSync(thumbCacheDir, { recursive: true, mode: 0o700 });
         const key = createHash('sha256')
-          .update(`${real}:${st.size}:${st.mtimeMs}`)
+          .update(`${resolved}:${st.size}:${st.mtimeMs}`)
           .digest('hex')
           .slice(0, 24);
         const thumbPath = join(thumbCacheDir, `${key}.jpg`);
@@ -525,7 +535,7 @@ export class Bridge {
         if (!thumbExists) {
           await execFileAsync(
             '/usr/bin/sips',
-            ['-Z', '960', '-s', 'format', 'jpeg', '-s', 'formatOptions', '76', real, '--out', thumbPath],
+            ['-Z', '960', '-s', 'format', 'jpeg', '-s', 'formatOptions', '76', resolved, '--out', thumbPath],
             { timeout: 10000 }
           );
         }
@@ -549,9 +559,9 @@ export class Bridge {
       gif: 'image/gif',
       heic: 'image/heic',
     };
-    const bytes = readFileSync(real);
+    const bytes = readFileSync(resolved);
     res.writeHead(200, {
-      'content-type': mimeMap[extMatch[1]] || 'application/octet-stream',
+      'content-type': mimeMap[ext] || 'application/octet-stream',
       'content-length': bytes.length,
       'cache-control': 'private, max-age=3600',
       'x-content-type-options': 'nosniff',

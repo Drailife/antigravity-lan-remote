@@ -10,6 +10,14 @@ const GIT_TIMEOUT_MS = 8000;
 const MAX_LOG_LIMIT = 100;
 const MAX_DIFF_CHARS = 120 * 1024;
 const HASH_RE = /^[0-9a-fA-F]{4,40}$/;
+const QUOTED_PATH = String.raw`"(?:[^"\\\x00-\x1f\x7f]|\\(?:[0-3][0-7]{2}|[abfnrtv"\\]))*"`;
+const DIFF_HEADER = new RegExp(
+  String.raw`^diff --git (${QUOTED_PATH}|a/[^"\\\x00-\x1f\x7f]+?) (${QUOTED_PATH}|b/[^"\\\x00-\x1f\x7f]+)$`
+);
+const GIT_PATH_ESCAPES = {
+  a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '"': '"', '\\': '\\',
+};
+const HIDDEN_DIFF = '[已隐藏敏感文件差异内容]\n';
 
 async function runGit(cwd, args, { maxBuffer = 2 * 1024 * 1024 } = {}) {
   try {
@@ -35,23 +43,48 @@ function parseRefs(rawRefs) {
     .filter(Boolean);
 }
 
+function decodeGitPath(token) {
+  if (!token.startsWith('"')) return token;
+  // Git escapes bytes, so decode octal escapes before interpreting them as UTF-8.
+  const bytes = Buffer.from(token.slice(1, -1)).toString('latin1').replace(
+    /\\([0-3][0-7]{2}|.)/g,
+    (_, escape) => GIT_PATH_ESCAPES[escape] ?? String.fromCharCode(Number.parseInt(escape, 8))
+  );
+  return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(bytes, 'latin1'));
+}
+
+function parseDiffPaths(header) {
+  const match = DIFF_HEADER.exec(header);
+  if (!match) return null;
+  const [, from, to] = match;
+  // Unquoted paths may contain spaces, including another possible " b/" separator.
+  if (from.startsWith('a/') && to.startsWith('b/') && to.includes(' b/')) return null;
+  try {
+    const paths = [decodeGitPath(from), decodeGitPath(to)];
+    if (!/^a\/.+/s.test(paths[0]) || !/^b\/.+/s.test(paths[1]) || paths.some((path) => path.includes('\0'))) {
+      return null;
+    }
+    return paths;
+  } catch {
+    return null;
+  }
+}
+
 function sanitizeDiff(rawDiff) {
   if (!rawDiff) return { diff: '', truncated: false };
-  const chunks = rawDiff.split(/(?=^diff --git )/m);
+  const chunks = rawDiff.split(/(?<=\n)(?=diff --git )/);
   const kept = [];
   for (const chunk of chunks) {
     if (!chunk) continue;
-    const firstLine = chunk.split(/\r?\n/, 1)[0] || '';
-    const match = firstLine.match(/^diff --git a\/(.+?) b\/(.+)$/);
-    if (match) {
-      const fileA = basename(match[1]);
-      const fileB = basename(match[2]);
-      if (isSensitiveFileName(fileA) || isSensitiveFileName(fileB)) {
-        kept.push(`diff --git a/${match[1]} b/${match[2]}\n[已隐藏敏感文件差异内容]\n`);
-        continue;
-      }
+    const header = chunk.split('\n', 1)[0];
+    const paths = parseDiffPaths(header);
+    if (!paths) {
+      kept.push(HIDDEN_DIFF);
+    } else if (paths.some((path) => isSensitiveFileName(basename(path)))) {
+      kept.push(header + '\n' + HIDDEN_DIFF);
+    } else {
+      kept.push(chunk);
     }
-    kept.push(chunk);
   }
   const joined = kept.join('');
   if (joined.length > MAX_DIFF_CHARS) {

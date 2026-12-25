@@ -118,10 +118,10 @@ export async function openRemotePanel({
   }
   const url = panelUrlFor(runtime);
   const overview = await localApi(runtime, 'GET', '/api/v1/local/overview');
-  let pairing = overview.pairingSession ?? null;
-  if (startPairing) {
-    pairing = await localApi(runtime, 'POST', '/api/v1/local/pairing/start', {});
-  }
+  const pairingRequested = startPairing === true;
+  const pairing = pairingRequested
+    ? await localApi(runtime, 'POST', '/api/v1/local/pairing/start', {})
+    : overview.pairingSession;
   const browser = openBrowser && url ? openLocalUrl(url) : { opened: false };
   const counts = {};
   for (const c of overview.conversations ?? []) {
@@ -146,7 +146,11 @@ export async function openRemotePanel({
       deepseek: Boolean(overview.deepseekAvailable),
     },
     conversationsByProvider: counts,
-    ...(pairing ? { pairing: { code: pairing.code, expiresAt: pairing.expiresAt, qrPayload: pairing.qrPayload } } : {}),
+    pairingActive: Boolean(pairing),
+    expiresAt: pairing?.expiresAt ?? null,
+    ...(pairingRequested && pairing
+      ? { pairing: { code: pairing.code, expiresAt: pairing.expiresAt, qrPayload: pairing.qrPayload } }
+      : {}),
   };
 }
 

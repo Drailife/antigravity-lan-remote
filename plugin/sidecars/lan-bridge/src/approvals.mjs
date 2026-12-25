@@ -411,6 +411,9 @@ export class Approvals {
       throw new BridgeError(409, 'APPROVAL_ALREADY_RESOLVED', 'Approval expired');
     }
     if (rememberRule === true && decision === 'allow') {
+      if (entry.command && redact(entry.command) !== entry.command) {
+        throw invalid('包含敏感信息的命令不支持保存为自动规则，请使用单次批准');
+      }
       const key = entry.command ? 'allowCommandPatterns' : 'readOnlyTools';
       const value = entry.command
         ? '^' +

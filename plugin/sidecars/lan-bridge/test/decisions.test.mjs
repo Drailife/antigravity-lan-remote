@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Approvals } from '../src/approvals.mjs';
@@ -409,6 +409,26 @@ test('remember exact escaped command and tool across restart; history bounded to
     await result;
   }
   assert.equal(queue.list('recent').length, 50);
+});
+test('remembering a command with a credential leaves rules unchanged and allows single approval', async (t) => {
+  const { queue } = fixture(t);
+  const rulesPath = queue.path;
+  queue.updateRules({ allowCommandPatterns: ['^build$'] });
+  const before = readFileSync(rulesPath, 'utf8');
+  const result = queue.request(cmd('API_KEY=test-value npm test'));
+  const [{ id }] = queue.list('pending');
+
+  assert.throws(() => queue.decide(id, { decision: 'allow', rememberRule: true }, 'phone'), {
+    status: 400,
+    message: /敏感信息.*单次批准/,
+  });
+  assert.equal(queue.list('pending')[0]?.id, id);
+  assert.deepEqual(queue.rules.allowCommandPatterns, ['^build$']);
+  assert.equal(readFileSync(rulesPath, 'utf8'), before);
+
+  queue.decide(id, { decision: 'allow', rememberRule: false }, 'phone');
+  assert.equal((await result).decision, 'allow');
+  assert.equal(readFileSync(rulesPath, 'utf8'), before);
 });
 test('questions defer offline or at desk, validate answers, resolve once, and time out', async () => {
   const q = new Questions({ emit: () => {} });

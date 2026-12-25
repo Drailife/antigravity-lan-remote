@@ -1,4 +1,6 @@
 import { createInterface } from 'node:readline';
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { postIpc } from '../hooks/pre-tool-use.mjs';
 import { openRemotePanel, setRemoteMode } from '../hooks/panel.mjs';
 import { validateQuestion } from '../sidecars/lan-bridge/src/questions.mjs';
@@ -46,7 +48,7 @@ const tools = [
 function rpcError(code, message) {
   return Object.assign(Error(message), { code });
 }
-async function dispatch({ method, params }) {
+export async function dispatch({ method, params }) {
   switch (method) {
     case 'initialize': {
       const requested = params?.protocolVersion;
@@ -88,7 +90,7 @@ async function dispatch({ method, params }) {
           throw rpcError(-32602, 'Expected arguments object');
         }
         const openBrowser = input.openBrowser === undefined ? true : Boolean(input.openBrowser);
-        const startPairing = Boolean(input.startPairing);
+        const startPairing = input.startPairing === true;
         let result;
         try {
           result = await openRemotePanel({ openBrowser, startPairing });
@@ -137,7 +139,12 @@ async function handle(line) {
   }
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\n');
 }
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-lines.on('line', (line) => {
-  if (line.trim()) void handle(line);
-});
+const isMain =
+  import.meta.main ??
+  (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href);
+if (isMain) {
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  lines.on('line', (line) => {
+    if (line.trim()) void handle(line);
+  });
+}

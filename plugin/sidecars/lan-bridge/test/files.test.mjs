@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import {
   listProjectDirectory,
   readProjectTextFile,
 } from '../src/files.mjs';
+import { Bridge } from '../src/server.mjs';
 
 function makeTempProject() {
   return mkdtempSync(join(tmpdir(), 'agy-files-test-'));
@@ -90,5 +91,32 @@ test('readProjectTextFile reads <=5MB text files and strictly rejects >5MB, bina
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('serveMedia uses the resolved file name and format for original and thumbnail requests', async (t) => {
+  const root = makeTempProject();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bridge = { conversations: { listWorkspaces: () => ({ workspaces: [{ path: root }] }) } };
+  const image = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  writeFileSync(join(root, '.env.png'), 'sensitive fixture');
+  writeFileSync(join(root, 'notes.txt'), 'text fixture');
+  writeFileSync(join(root, 'photo.PNG'), image);
+  symlinkSync('.env.png', join(root, 'secret-alias.png'));
+  symlinkSync('notes.txt', join(root, 'text-alias.png'));
+  symlinkSync('photo.PNG', join(root, 'photo-alias.jpg'));
+
+  for (const variant of ['original', 'thumb']) {
+    const res = {
+      writeHead: (status, headers) => {
+        assert.equal(status, 200);
+        assert.equal(headers['content-type'], 'image/png');
+      },
+      end: (bytes) => assert.deepEqual(bytes, image),
+    };
+    const serve = (name) => Bridge.prototype.serveMedia.call(bridge, res, join(root, name), variant);
+    await assert.rejects(() => serve('secret-alias.png'), { status: 403, code: 'FORBIDDEN_PATH' });
+    await assert.rejects(() => serve('text-alias.png'), { status: 400, code: 'INVALID_REQUEST' });
+    await serve('photo-alias.jpg');
   }
 });
