@@ -164,6 +164,14 @@ struct ConversationDraft {
         save(d, forKey: k, immediate: true)
     }
 
+    func flushPendingWrites() {
+        for (key, task) in persistTasks {
+            task.cancel()
+            UserDefaults.standard.set(drafts[key]?.text, forKey: textStoragePrefix + key)
+        }
+        persistTasks.removeAll()
+    }
+
     private func save(_ draft: ConversationDraft, forKey k: String, immediate: Bool = false) {
         if !draft.hasContent && !draft.isSending {
             persistTasks[k]?.cancel()

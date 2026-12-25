@@ -2,20 +2,70 @@ import SwiftUI
 import UIKit
 import AntigravityRemoteShared
 
+extension Notification.Name {
+    static let dismissAppModals = Self("agy.dismissModals")
+}
+
+struct ConversationNavigationRequest: Equatable {
+    let conversationId: String
+    let hostId: String?
+    private let nonce = UUID()
+
+    enum Resolution: Equatable {
+        case waiting, open(ConversationSummary), missing, hostChanged
+    }
+
+    func resolve(
+        activeHostId: String?,
+        connectionState: ConnectionState,
+        conversations: [ConversationSummary],
+        didRefresh: Bool
+    ) -> Resolution {
+        guard hostId == activeHostId else { return .hostChanged }
+        if let match = conversations.first(where: { $0.id == conversationId }) {
+            return .open(match)
+        }
+        if didRefresh { return .missing }
+        if case .connected = connectionState, !conversations.isEmpty { return .missing }
+        return .waiting
+    }
+}
+
 @Observable
 @MainActor
 final class AppNavigationRouter {
     var selectedTab: Int = 0
-    var requestedConversationId: String?
+    var requestedConversation: ConversationNavigationRequest?
+    var notice: String?
+    private let store: ApprovalStore
 
-    func openApprovals() {
+    init(store: ApprovalStore) {
+        self.store = store
+    }
+
+    func openApprovals(hostId: String? = nil) {
+        guard prepareNavigation(hostId: hostId) else { return }
         selectedTab = 1
     }
 
-    func openConversation(id: String) {
-        guard !id.isEmpty else { return }
+    func openConversation(id: String, hostId: String? = nil) {
+        guard !id.isEmpty, prepareNavigation(hostId: hostId) else { return }
+        requestedConversation = ConversationNavigationRequest(conversationId: id, hostId: store.activeProfile?.id)
         selectedTab = 0
-        requestedConversationId = id
+    }
+
+    private func prepareNavigation(hostId: String?) -> Bool {
+        requestedConversation = nil
+        notice = nil
+        NotificationCenter.default.post(name: .dismissAppModals, object: nil)
+        if let hostId, hostId != store.activeProfile?.id {
+            guard let profile = store.savedProfiles.first(where: { $0.id == hostId }) else {
+                notice = "此通知来自未配对或已移除的电脑，无法打开。"
+                return false
+            }
+            store.connect(profile: profile)
+        }
+        return true
     }
 }
 
@@ -24,7 +74,7 @@ struct AntigravityRemoteiOSApp: App {
     @State private var store: ApprovalStore
     @State private var draftStore = ChatDraftStore()
     @State private var discovery = BonjourDiscovery()
-    @State private var router = AppNavigationRouter()
+    @State private var router: AppNavigationRouter
     @State private var notificationManager: NotificationManager
     @State private var watchBridge: PhoneWatchBridge
 
@@ -35,15 +85,15 @@ struct AntigravityRemoteiOSApp: App {
             platform: "ios"
         )
         store.setHistoryMonths(UserDefaults.standard.object(forKey: "conversationHistoryMonths") as? Int ?? 1)
-        let router = AppNavigationRouter()
+        let router = AppNavigationRouter(store: store)
         let notifications = NotificationManager(store: store)
         let watchBridge = PhoneWatchBridge(store: store)
 
-        notifications.onOpenApprovalsTab = {
-            router.openApprovals()
+        notifications.onOpenApprovalsTab = { hostId in
+            router.openApprovals(hostId: hostId)
         }
-        notifications.onOpenConversation = { conversationId in
-            router.openConversation(id: conversationId)
+        notifications.onOpenConversation = { conversationId, hostId in
+            router.openConversation(id: conversationId, hostId: hostId)
         }
 
         store.onApprovalRequested = { [weak store] approval in
@@ -66,6 +116,8 @@ struct AntigravityRemoteiOSApp: App {
         _router = State(initialValue: router)
         _notificationManager = State(initialValue: notifications)
         _watchBridge = State(initialValue: watchBridge)
+        store.loadSavedProfiles()
+        notifications.configure()
     }
 
     var body: some Scene {
@@ -78,9 +130,7 @@ struct AntigravityRemoteiOSApp: App {
                 router: router
             )
             .task {
-                notificationManager.configure()
                 watchBridge.activate()
-                store.loadSavedProfiles()
                 if let active = store.activeProfile {
                     watchBridge.syncProfile(active)
                 }
@@ -145,7 +195,8 @@ struct RootTabView: View {
                 store: store,
                 draftStore: draftStore,
                 selectedTab: $router.selectedTab,
-                requestedConversationId: $router.requestedConversationId
+                requestedConversation: $router.requestedConversation,
+                notice: $router.notice
             )
                 .opacity(router.selectedTab == 0 ? 1 : 0)
                 .allowsHitTesting(router.selectedTab == 0)
@@ -181,9 +232,26 @@ struct RootTabView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(GlobalKeyboardDismissInstaller())
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
+            switch newPhase {
+            case .active:
                 store.handleAppDidBecomeActive()
+            case .inactive, .background:
+                draftStore.flushPendingWrites()
+            @unknown default:
+                break
             }
+        }
+        .alert(
+            "提示",
+            isPresented: Binding(
+                get: { router.notice != nil },
+                set: { if !$0 { router.notice = nil } }
+            ),
+            presenting: router.notice
+        ) { _ in
+            Button("好", role: .cancel) {}
+        } message: { notice in
+            Text(notice)
         }
     }
 }

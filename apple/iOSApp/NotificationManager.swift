@@ -10,8 +10,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     static let deferActionId = "DEFER_ACTION"
 
     private let store: ApprovalStore
-    var onOpenApprovalsTab: (@MainActor () -> Void)?
-    var onOpenConversation: (@MainActor (String) -> Void)?
+    var onOpenApprovalsTab: (@MainActor (String?) -> Void)?
+    var onOpenConversation: (@MainActor (String, String?) -> Void)?
 
     init(store: ApprovalStore) {
         self.store = store
@@ -62,7 +62,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         content.body = approval.redactedPreview
         content.sound = .default
         content.categoryIdentifier = Self.approvalCategoryId
-        content.userInfo = ["approvalId": approval.id]
+        content.userInfo = notificationUserInfo(idKey: "approvalId", id: approval.id)
 
         let request = UNNotificationRequest(
             identifier: "approval-\(approval.id)",
@@ -77,7 +77,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         content.title = "Agent 需要你的确认"
         content.body = question.question
         content.sound = .default
-        content.userInfo = ["questionId": question.id]
+        content.userInfo = notificationUserInfo(idKey: "questionId", id: question.id)
 
         let request = UNNotificationRequest(
             identifier: "question-\(question.id)",
@@ -93,9 +93,10 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         content.subtitle = payload.title ?? payload.conversationId
         content.body = payload.error ?? payload.summary ?? payload.terminationReason ?? "请查看会话详情"
         content.sound = .default
-        if !payload.conversationId.isEmpty {
-            content.userInfo = ["conversationId": payload.conversationId]
-        }
+        content.userInfo = notificationUserInfo(
+            idKey: "conversationId",
+            id: payload.conversationId.isEmpty ? nil : payload.conversationId
+        )
 
         let request = UNNotificationRequest(
             identifier: "stop-\(payload.conversationId)-\(UUID().uuidString)",
@@ -103,6 +104,13 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request)
+    }
+
+    func notificationUserInfo(idKey: String, id: String?) -> [String: String] {
+        var info: [String: String] = [:]
+        info[idKey] = id
+        info["hostId"] = store.activeProfile?.id
+        return info
     }
 
     nonisolated func userNotificationCenter(
@@ -117,9 +125,25 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse
     ) async {
         let userInfo = response.notification.request.content.userInfo
-        if let approvalId = userInfo["approvalId"] as? String {
+        await handleResponse(
+            actionIdentifier: response.actionIdentifier,
+            approvalId: userInfo["approvalId"] as? String,
+            questionId: userInfo["questionId"] as? String,
+            conversationId: userInfo["conversationId"] as? String,
+            hostId: userInfo["hostId"] as? String
+        )
+    }
+
+    func handleResponse(
+        actionIdentifier: String,
+        approvalId: String?,
+        questionId: String?,
+        conversationId: String?,
+        hostId: String?
+    ) async {
+        if let approvalId {
             let decision: ApprovalDecision?
-            switch response.actionIdentifier {
+            switch actionIdentifier {
             case Self.approveActionId:
                 decision = .allow
             case Self.denyActionId:
@@ -131,31 +155,28 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             }
 
             if let decision {
-                _ = await self.store.decide(
+                guard hostId == nil || hostId == store.activeProfile?.id else {
+                    onOpenApprovalsTab?(hostId)
+                    return
+                }
+                _ = await store.decide(
                     approvalId: approvalId,
                     decision: decision,
                     reason: "Decided from notification action"
                 )
                 return
             }
-            if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-                await MainActor.run {
-                    self.onOpenApprovalsTab?()
-                }
+            if actionIdentifier == UNNotificationDefaultActionIdentifier {
+                onOpenApprovalsTab?(hostId)
             }
             return
         }
 
-        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-            if userInfo["questionId"] as? String != nil {
-                await MainActor.run {
-                    self.onOpenApprovalsTab?()
-                }
-            } else if let conversationId = userInfo["conversationId"] as? String, !conversationId.isEmpty {
-                await MainActor.run {
-                    self.onOpenConversation?(conversationId)
-                }
-            }
+        guard actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        if questionId != nil {
+            onOpenApprovalsTab?(hostId)
+        } else if let conversationId, !conversationId.isEmpty {
+            onOpenConversation?(conversationId, hostId)
         }
     }
 }

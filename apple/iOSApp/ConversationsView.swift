@@ -5,7 +5,8 @@ struct ConversationsView: View {
     @Bindable var store: ApprovalStore
     @Bindable var draftStore: ChatDraftStore
     @Binding var selectedTab: Int
-    @Binding var requestedConversationId: String?
+    @Binding var requestedConversation: ConversationNavigationRequest?
+    @Binding var notice: String?
 
     @Environment(\.appUITheme) private var uiTheme
     @Environment(\.appVisualTheme) private var visualTheme
@@ -23,6 +24,7 @@ struct ConversationsView: View {
     @State private var projectFilesInitialTab: ProjectBrowserTab = .files
     @State private var quotaSheetTab: QuotaProviderTab?
     @State private var navigatedConversation: ConversationSummary?
+    @State private var navigatedHostId: String?
     @State private var pendingDeleteConversation: ConversationSummary?
     @State private var pendingDeleteFolder: ConversationGroup?
     @State private var pendingRenameConversation: ConversationSummary?
@@ -68,6 +70,7 @@ struct ConversationsView: View {
     private var filteredConversations: [ConversationSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let enabled = store.agents.enabled
+        let filter = self.filter
         return store.conversations.filter { conv in
             guard enabled.contains(conv.effectiveProvider) else { return false }
             let matchesProvider: Bool = switch filter {
@@ -93,30 +96,6 @@ struct ConversationsView: View {
         }
     }
 
-    private var pinnedConversations: [ConversationSummary] {
-        filteredConversations.filter { pinnedIds.contains($0.id) }
-    }
-
-    private var unpinnedConversations: [ConversationSummary] {
-        filteredConversations.filter { !pinnedIds.contains($0.id) }
-    }
-
-    private var folderGroups: [ConversationGroup] {
-        ConversationGroup.grouped(unpinnedConversations)
-    }
-
-    private var activeBentoGroup: ConversationGroup? {
-        guard let selectedBentoFolderId else { return nil }
-        return folderGroups.first(where: { $0.id == selectedBentoFolderId })
-    }
-
-    private var bentoStreamConversations: [ConversationSummary] {
-        if let group = activeBentoGroup {
-            return group.conversations
-        }
-        return unpinnedConversations
-    }
-
     private func openNewConversation(initialCwd: String? = nil) {
         newConversationInitialCwd = initialCwd
         showNewConversationSheet = true
@@ -129,6 +108,15 @@ struct ConversationsView: View {
     }
 
     var body: some View {
+        let pinned = pinnedIds
+        let filtered = filteredConversations
+        let pinnedConversations = filtered.filter { pinned.contains($0.id) }
+        let unpinnedConversations = filtered.filter { !pinned.contains($0.id) }
+        let groups = groupByFolder || selectedBentoFolderId != nil ? ConversationGroup.grouped(unpinnedConversations) : []
+        let activeGroup = groups.first { $0.id == selectedBentoFolderId }
+        let showFolder = activeGroup == nil
+        let bentoStreamConversations = activeGroup?.conversations ?? unpinnedConversations
+
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: uiTheme == .ideTree ? 12 : 14) {
@@ -155,18 +143,18 @@ struct ConversationsView: View {
                         )
                     }
 
-                    if filteredConversations.isEmpty {
+                    if filtered.isEmpty {
                         emptyStateCard
                     } else {
                         if !pinnedConversations.isEmpty {
-                            pinnedSectionCard
+                            pinnedSectionCard(pinnedConversations)
                         }
 
                         switch uiTheme {
                         case .modularCards:
                             if groupByFolder {
                                 let collapsed = collapsedFolders
-                                ForEach(folderGroups) { group in
+                                ForEach(groups) { group in
                                     ModularFolderCardView(
                                         group: group,
                                         isCollapsed: collapsed.contains(group.id),
@@ -187,9 +175,9 @@ struct ConversationsView: View {
                             }
 
                         case .workspaceBento:
-                            if groupByFolder && !folderGroups.isEmpty {
+                            if groupByFolder && !groups.isEmpty {
                                 WorkspaceBentoFolderGrid(
-                                    groups: folderGroups,
+                                    groups: groups,
                                     selectedGroupId: $selectedBentoFolderId,
                                     showAllFolders: $showAllBentoFolders,
                                     palette: palette,
@@ -202,7 +190,7 @@ struct ConversationsView: View {
 
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack(spacing: 8) {
-                                    Text(activeBentoGroup?.name ?? "会话列表")
+                                    Text(activeGroup?.name ?? "会话列表")
                                         .font(.system(size: 15, weight: .bold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
@@ -224,7 +212,7 @@ struct ConversationsView: View {
                                 ForEach(bentoStreamConversations) { conv in
                                     conversationActionRow(
                                         conv,
-                                        showFolder: activeBentoGroup == nil,
+                                        showFolder: showFolder,
                                         isPinned: false,
                                         showEngineChip: true,
                                         horizontalPadding: 14,
@@ -245,7 +233,7 @@ struct ConversationsView: View {
                         case .ideTree:
                             if groupByFolder {
                                 let collapsed = collapsedFolders
-                                ForEach(folderGroups) { group in
+                                ForEach(groups) { group in
                                     IDETreeFolderGroupView(
                                         group: group,
                                         isCollapsed: collapsed.contains(group.id),
@@ -291,12 +279,6 @@ struct ConversationsView: View {
             .navigationDestination(item: $navigatedConversation) { conv in
                 ConversationDetailView(store: store, draftStore: draftStore, conversation: conv)
             }
-            .onChange(of: requestedConversationId) { _, targetId in
-                openRequestedConversationIfReady(targetId)
-            }
-            .onChange(of: store.conversations) { _, _ in
-                openRequestedConversationIfReady(requestedConversationId)
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -317,7 +299,7 @@ struct ConversationsView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        openProjectFiles(initialPath: activeBentoGroup?.primaryProjectPath)
+                        openProjectFiles(initialPath: activeGroup?.primaryProjectPath)
                     } label: {
                         Image(systemName: "doc.text.magnifyingglass")
                             .symbolRenderingMode(.hierarchical)
@@ -326,7 +308,7 @@ struct ConversationsView: View {
                     .disabled(store.activeProfile == nil)
 
                     Button {
-                        openNewConversation(initialCwd: activeBentoGroup?.primaryProjectPath)
+                        openNewConversation(initialCwd: activeGroup?.primaryProjectPath)
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
@@ -340,10 +322,6 @@ struct ConversationsView: View {
                 if let agent = AgentProvider(rawValue: filter.rawValue), !enabled.contains(agent) {
                     filter = .all
                 }
-            }
-            .onChange(of: store.activeProfile?.id) { _, _ in
-                selectedBentoFolderId = nil
-                openSwipedRowId = nil
             }
             .onChange(of: selectedProviderFilterRaw) { _, _ in
                 openSwipedRowId = nil
@@ -379,7 +357,7 @@ struct ConversationsView: View {
                     defaultProvider: AgentProvider(rawValue: filter.rawValue) ?? store.agents.defaultProvider,
                     initialCwd: newConversationInitialCwd
                 ) { created in
-                    navigatedConversation = created
+                    showConversation(created)
                 }
             }
             .sheet(isPresented: $showProjectFilesSheet) {
@@ -423,7 +401,7 @@ struct ConversationsView: View {
                     selectedModel: nil
                 ) { created in
                     pendingExcerptBranchConversation = nil
-                    navigatedConversation = created
+                    showConversation(created)
                 }
             }
             .alert(
@@ -475,6 +453,39 @@ struct ConversationsView: View {
                 Text("将同步更新电脑桌面端的会话名称。")
             }
         }
+        .task(id: requestedConversation) { [request = requestedConversation] in
+            guard let request, !Task.isCancelled else { return }
+            resolveRequestedConversation(request)
+            guard requestedConversation == request else { return }
+            if store.activeProfile != nil { await store.refreshAll() }
+            guard !Task.isCancelled else { return }
+            resolveRequestedConversation(request, didRefresh: true)
+        }
+        .onChange(of: store.conversations) { _, _ in
+            resolveRequestedConversation(requestedConversation)
+        }
+        .onChange(of: store.connectionState) { _, _ in
+            resolveRequestedConversation(requestedConversation)
+        }
+        .onChange(of: store.activeProfile?.id) { _, hostId in
+            selectedBentoFolderId = nil
+            openSwipedRowId = nil
+            if navigatedHostId != hostId { navigatedConversation = nil }
+            resolveRequestedConversation(requestedConversation)
+        }
+        .onChange(of: selectedTab) { _, tab in
+            if tab != 0 { requestedConversation = nil }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .dismissAppModals)) { _ in
+            showNewConversationSheet = false
+            showProjectFilesSheet = false
+            quotaSheetTab = nil
+            pendingDeleteConversation = nil
+            pendingDeleteFolder = nil
+            pendingExcerptBranchConversation = nil
+            pendingRenameConversation = nil
+            pendingCodexBranchConversation = nil
+        }
     }
 
     private var emptyStateCard: some View {
@@ -504,7 +515,7 @@ struct ConversationsView: View {
         )
     }
 
-    private var pinnedSectionCard: some View {
+    private func pinnedSectionCard(_ pinnedConversations: [ConversationSummary]) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "pin.fill")
@@ -620,6 +631,7 @@ struct ConversationsView: View {
         rowBackground: Color? = nil,
         cornerRadius: CGFloat = 0
     ) -> some View {
+        let hostId = store.activeProfile?.id
         SwipeableConversationRow(
             rowId: conv.id,
             openRowId: $openSwipedRowId,
@@ -627,7 +639,7 @@ struct ConversationsView: View {
             rowBackground: rowBackground ?? palette.card,
             cornerRadius: cornerRadius,
             onTap: {
-                navigatedConversation = conv
+                showConversation(conv)
             },
             onTogglePin: {
                 withAnimation(.snappy(duration: 0.24)) {
@@ -638,10 +650,10 @@ struct ConversationsView: View {
                 triggerBranch(for: conv)
             },
             onArchive: {
-                archiveConversation(conv)
+                archiveConversation(conv, hostId: hostId)
             },
             onDelete: {
-                pendingDeleteConversation = conv
+                pendingDeleteConversation = removableConversation(id: conv.id, hostId: hostId)
             }
         ) {
             ConversationRowView(
@@ -689,22 +701,35 @@ struct ConversationsView: View {
                 }
             }
             Button {
-                archiveConversation(conv)
+                archiveConversation(conv, hostId: hostId)
             } label: {
                 Label("归档会话", systemImage: "archivebox")
             }
+            .disabled(conv.isBusyForListRemoval)
             Divider()
             Button(role: .destructive) {
-                pendingDeleteConversation = conv
+                pendingDeleteConversation = removableConversation(id: conv.id, hostId: hostId)
             } label: {
                 Label("删除会话…", systemImage: "trash")
             }
+            .disabled(conv.isBusyForListRemoval)
         }
     }
 
-    private func archiveConversation(_ conv: ConversationSummary) {
+    private func removableConversation(id: String, hostId: String?) -> ConversationSummary? {
+        guard hostId == store.activeProfile?.id,
+              let current = store.conversations.first(where: { $0.id == id }) else { return nil }
+        guard !current.isBusyForListRemoval else {
+            notice = "会话正在运行、取消或等待审批，请在任务结束后再归档或删除。"
+            return nil
+        }
+        return current
+    }
+
+    private func archiveConversation(_ conv: ConversationSummary, hostId: String?) {
         Task {
-            if await store.archiveConversation(id: conv.id) {
+            guard removableConversation(id: conv.id, hostId: hostId) != nil else { return }
+            if await store.archiveConversation(id: conv.id), store.activeProfile?.id == hostId {
                 cleanupLocalConversationState(conv.id)
             }
         }
@@ -720,23 +745,48 @@ struct ConversationsView: View {
 
     private func forkCodexDesktopConversation(_ conv: ConversationSummary) {
         guard !isForkingDesktopSession else { return }
+        let hostId = store.activeProfile?.id
         isForkingDesktopSession = true
         Task {
+            defer { isForkingDesktopSession = false }
+            guard store.activeProfile?.id == hostId else { return }
             let result = await store.openDesktopSession(id: conv.id, fork: true)
-            isForkingDesktopSession = false
+            guard store.activeProfile?.id == hostId else { return }
             if let created = result {
-                navigatedConversation = created
+                showConversation(created)
             } else {
                 branchErrorMessage = store.lastError ?? "创建分支会话失败，请检查电脑端连接状态。"
             }
         }
     }
 
-    private func openRequestedConversationIfReady(_ targetId: String?) {
-        guard let targetId, !targetId.isEmpty else { return }
-        guard let match = store.conversations.first(where: { $0.id == targetId }) else { return }
-        navigatedConversation = match
-        requestedConversationId = nil
+    private func showConversation(_ conversation: ConversationSummary) {
+        navigatedHostId = store.activeProfile?.id
+        navigatedConversation = conversation
+    }
+
+    private func resolveRequestedConversation(_ request: ConversationNavigationRequest?, didRefresh: Bool = false) {
+        guard let request, requestedConversation == request else { return }
+        switch request.resolve(
+            activeHostId: store.activeProfile?.id,
+            connectionState: store.connectionState,
+            conversations: store.conversations,
+            didRefresh: didRefresh
+        ) {
+        case .waiting:
+            return
+        case let .open(conversation):
+            showConversation(conversation)
+        case .missing:
+            if store.isEffectivelyConnected || !store.conversations.isEmpty {
+                notice = "当前电脑的会话列表中找不到此会话。"
+            } else {
+                notice = "无法打开通知中的会话，请检查电脑连接后重试。"
+            }
+        case .hostChanged:
+            break
+        }
+        requestedConversation = nil
     }
 
     private func togglePin(_ id: String) {
@@ -751,6 +801,12 @@ struct ConversationsView: View {
             if set.contains(id) { set.remove(id) } else { set.insert(id) }
             collapsedFoldersRaw = encodeIdSet(set)
         }
+    }
+}
+
+extension ConversationSummary {
+    var isBusyForListRemoval: Bool {
+        runState == .running || runState == .cancelling || runState == .waitingApproval || pendingApprovalCount > 0
     }
 }
 
