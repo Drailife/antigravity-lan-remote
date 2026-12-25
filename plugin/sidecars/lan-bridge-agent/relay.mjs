@@ -111,11 +111,29 @@ async function runAgentApi(args, timeoutMs = 30000) {
       code: typeof err.code === 'number' ? err.code : 1,
       stdout: String(err.stdout || '').trim(),
       stderr: String(err.stderr || err.message || '').trim(),
+      ...(args[0] === 'new-conversation' && err.syscall?.startsWith('spawn ') ? { delivery: 'not_sent' } : {}),
     };
   }
 }
 
 const VALID_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const preconnectErrors = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function desktopCreationUnknown(res) {
+  return sendJson(res, 502, {
+    ok: false, delivery: 'unknown',
+    error: 'Desktop conversation creation could not be confirmed. Check the desktop conversation list before retrying.',
+  });
+}
+
+function agentApiConversationId(output) {
+  try {
+    const result = JSON.parse(output);
+    const id = result?.conversationId ?? result?.conversation_id ?? result?.id;
+    if (typeof id === 'string' && id.trim()) return id.trim();
+  } catch { /* agentapi may print plain text. */ }
+  return output.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
+}
 
 function normalizeProjectPath(p) {
   if (typeof p !== 'string') return '';
@@ -301,21 +319,25 @@ const server = http.createServer(async (req, res) => {
             signal: AbortSignal.timeout(30000),
           });
           if (resp.ok) {
-            const created = await resp.json().catch(() => ({}));
+            const created = await resp.json();
             const conv = created?.conversation || created;
-            const conversationId = String(conv?.id || '').trim();
-            if (conversationId) {
-              return sendJson(res, 200, {
-                ok: true,
-                code: 0,
-                conversationId,
-                projectId,
-                stdout: JSON.stringify({ conversationId }),
-                via: 'create-conversation',
-              });
-            }
+            const conversationId = typeof conv?.id === 'string' ? conv.id.trim() : '';
+            if (!conversationId) return desktopCreationUnknown(res);
+            return sendJson(res, 200, {
+              ok: true,
+              code: 0,
+              conversationId,
+              projectId,
+              stdout: JSON.stringify({ conversationId }),
+              via: 'create-conversation',
+            });
           }
-        } catch {}
+          // An explicit unsupported method is a rejection before creation.
+          if (resp.status !== 405 && resp.status !== 501) return desktopCreationUnknown(res);
+        } catch (err) {
+          // A timeout or dropped connection after sending the POST may conceal a creation.
+          if (!preconnectErrors.has(err?.cause?.code ?? err?.code)) return desktopCreationUnknown(res);
+        }
       }
 
       const fallbackPrompt = requestedCwd && !prompt.startsWith('[工作目录:')
@@ -326,7 +348,10 @@ const server = http.createServer(async (req, res) => {
       if (body.model) args.push(`--model=${String(body.model)}`);
       args.push('--', fallbackPrompt);
       const result = await runAgentApi(args, 60000);
-      return sendJson(res, result.ok ? 200 : 502, result);
+      if (result.delivery === 'not_sent') return sendJson(res, 503, result);
+      const conversationId = result.ok && agentApiConversationId(result.stdout);
+      if (!conversationId) return desktopCreationUnknown(res);
+      return sendJson(res, 200, { ...result, conversationId });
     }
 
     if (req.method === 'POST' && url.pathname === '/delete-conversation') {

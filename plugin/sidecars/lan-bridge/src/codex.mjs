@@ -987,7 +987,8 @@ export class Codex {
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
     const session = this.summaries.get(id);
     if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
-    if (this.activeRuns.has(id) || session.runState === 'running' || session.runState === 'cancelling') {
+    if (this.activeRuns.has(id) || ['running', 'cancelling', 'waiting_approval'].includes(session.runState) ||
+        (session.pendingApprovalCount ?? 0) > 0) {
       throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再删除');
     }
     if (!this.bin || this.closed) throw unavailable();
@@ -1068,7 +1069,8 @@ export class Codex {
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(raw) || raw.startsWith('-')) throw invalid('Invalid session ID');
     const session = this.summaries.get(id);
     if (!session) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
-    if (this.activeRuns.has(id) || session.runState === 'running' || session.runState === 'cancelling') {
+    if (this.activeRuns.has(id) || ['running', 'cancelling', 'waiting_approval'].includes(session.runState) ||
+        (session.pendingApprovalCount ?? 0) > 0) {
       throw new BridgeError(409, 'CONVERSATION_BUSY', '请先停止正在运行的任务再归档');
     }
     let archivedViaCli = false;

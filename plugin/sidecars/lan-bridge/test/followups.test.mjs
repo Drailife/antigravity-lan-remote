@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once, EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
@@ -33,6 +33,56 @@ test('本地 Codex 引导必须匹配当前轮次，支持较长中文消息', a
   await once(server,'listening');
   assert.equal((await steer(path,'demo','current',text)).steered,true);
   await assert.rejects(steer(path,'demo','old',text),{code:'STEER_FAILED'});
+});
+
+test('Codex steer 在连接桌面之前拒绝过期或类型不匹配的轮次', async t => {
+  const c = new Conversations({ brainDir: '', agyBin: false });
+  t.after(() => c.close());
+  const id = 'codex:desktop';
+  const row = { runState: 'running', codexDesktop: true, codexTurnId: 'current' };
+  c.codex = {
+    summaries: new Map([[id, row]]), tails: new Map([['rollout', { id, turnId: 'current' }]]), close() {},
+  };
+  for (const rollOutOnly of [false, true]) {
+    if (rollOutOnly) delete row.codexTurnId;
+    for (const expectedTurnId of ['old', ['current']]) {
+      await assert.rejects(c.sendMessage(id, '调整', { delivery: 'steer', expectedTurnId }), {
+        status: 409, code: 'CONVERSATION_BUSY', message: /轮次已变更/,
+      });
+    }
+  }
+});
+
+test('Codex steer 将已核实的轮次发给桌面，兼容未传轮次的客户端', { skip: process.platform === 'win32' }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'steer-'));
+  mkdirSync(join(dir, 'app-server-control'));
+  const path = join(dir, 'app-server-control', 'app-server-control.sock');
+  const server = createServer();
+  const c = new Conversations({ brainDir: '', agyBin: false });
+  t.after(() => { c.close(); server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const id = 'codex:desktop';
+  const row = { runState: 'running', codexDesktop: true, codexTurnId: 'current' };
+  c.codex = { dir, summaries: new Map([[id, row]]), tails: new Map(), close() {} };
+  const sent = [];
+  server.on('upgrade', (req, socket) => {
+    upgrade(req, socket);
+    const peer = new Peer(socket, line => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialized') return;
+      if (msg.method === 'turn/steer') sent.push(msg.params.expectedTurnId);
+      peer.send(JSON.stringify({ id: msg.id, result: { turnId: 'current' } }));
+    }, () => {});
+  });
+  server.listen(path);
+  await once(server, 'listening');
+
+  const steerTurn = expectedTurnId => c.sendMessage(id, '调整', { delivery: 'steer', expectedTurnId });
+  for (const expected of ['current', undefined, '']) assert.equal((await steerTurn(expected)).steered, true);
+
+  delete row.codexTurnId;
+  c.codex.tails.set('rollout', { id, turnId: 'current' });
+  assert.equal((await steerTurn('current')).steered, true);
+  assert.deepEqual(sent, ['current', 'current', 'current', 'current']);
 });
 
 test('拒绝旧版队列指令，并支持运行中的 Antigravity 桌面会话 append 追加', async t => {

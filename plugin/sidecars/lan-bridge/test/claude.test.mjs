@@ -394,10 +394,25 @@ test('Claude 停止后继续使用原会话，拒绝排队与即时引导', asyn
   const dir = makeTempDir();
   const c = new Conversations({ brainDir: dir, claudeDir: dir, claudeBin: createFakeClaude(dir), emit() {} });
   t.after(() => { c.close(); rmSync(dir, { recursive: true, force: true }); });
-  const { conversationId: id } = await c.createConversation('__HANG__', '', { provider: 'claude', cwd: dir });
+  const { conversationId: id } = await c.createConversation('__HANG__', '', {
+    provider: 'claude', cwd: dir, permissionMode: 'plan',
+  });
   for (const delivery of ['queue', 'steer']) await assert.rejects(c.sendMessage(id, 'blocked', { delivery }));
-  const next = await c.sendMessage(id, 'resume-test', { delivery: 'restart' });
+  const old = c.claude.activeRuns.get(id);
+  await assert.rejects(c.sendMessage(id, 'blocked', { delivery: 'restart', permissionMode: 'bypassPermissions' }), {
+    status: 400, code: 'INVALID_REQUEST', message: /Claude permission mode/,
+  });
+  assert.equal(c.claude.activeRuns.get(id), old);
+  assert.equal(old.child.signalCode, null);
+  assert.equal(c.claude.summaries.get(id).runState, 'running');
+
+  const launch = t.mock.method(c.claude, 'launch');
+  const next = await c.sendMessage(id, 'resume-test', { delivery: 'restart', model: 'sonnet', permissionMode: 'plan' });
   assert.equal(next.conversationId, id);
+  assert.equal(launch.mock.callCount(), 1);
+  const [args] = launch.mock.calls[0].arguments;
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'plan');
+  assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
   const run = c.claude.activeRuns.get(id);
   if (run) await new Promise(resolve => run.child.once('close', resolve));
   assert.equal(c.claude.summaries.get(id).runState, 'idle');

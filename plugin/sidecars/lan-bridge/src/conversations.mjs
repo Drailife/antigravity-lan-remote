@@ -13,6 +13,28 @@ import { DeepSeekHarness } from './deepseek.mjs';
 import { ClaudeCode, unavailable as claudeUnavailable } from './claude.mjs';
 
 const agentExec = promisify(execFile);
+const preconnectErrors = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function desktopCreationUnknown() {
+  return new BridgeError(502, 'AGENTAPI_ERROR', '桌面会话创建结果未知，请刷新桌面会话列表核实后再重试。');
+}
+
+function createdConversationId(output, responseId) {
+  if (typeof responseId === 'string' && responseId.trim()) return responseId.trim();
+  try {
+    const result = JSON.parse(output);
+    const id = result?.conversationId ?? result?.conversation_id ?? result?.id;
+    if (typeof id === 'string' && id.trim()) return id.trim();
+  } catch { /* agentapi may print plain text. */ }
+  return output.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
+}
+
+function requireNoPendingApproval(row, action) {
+  if (row?.runState === 'waiting_approval' || (row?.pendingApprovalCount ?? 0) > 0) {
+    throw new BridgeError(409, 'CONVERSATION_BUSY', `请先处理待审批请求再${action}`);
+  }
+}
+
 // launchd does not export the macOS proxy settings to CLI subprocesses.
 let proxySnapshot;
 function systemProxy() {
@@ -569,6 +591,7 @@ export class Conversations {
   setPending(id, count) {
     if (typeof id === 'string' && id.startsWith('claude:')) return this.claude?.setPending(id, count);
     if (typeof id === 'string' && id.startsWith('codex:')) return this.codex?.setPending(id, count);
+    if (count === 0 && !this.summaries.has(id)) return;
     this.update(id, { pendingApprovalCount: count });
   }
   list(limit = 20) {
@@ -903,9 +926,15 @@ export class Conversations {
         throw Object.assign(Error('agentapi failed'), { stderr: result.stderr });
       return String(result.stdout ?? '').trim();
     } catch (err) {
-      const hint = args[0] === 'new-conversation' ? ' Configure the Sidecar projectId on the Mac.' : '';
+      const creating = args[0] === 'new-conversation';
+      const stderr = redact(String(err.stderr || err.message));
+      const rejectedAtStartup = err.syscall?.startsWith('spawn ') || /^missing project(?:id)?\b/i.test(stderr);
+      if (creating && (err.killed || !rejectedAtStartup)) {
+        throw desktopCreationUnknown();
+      }
+      const hint = creating ? ' Configure the Sidecar projectId on the Mac.' : '';
       throw new BridgeError(503, 'AGENTAPI_UNAVAILABLE', 'agentapi unavailable.' + hint, {
-        stderr: redact(String(err.stderr || err.message)),
+        stderr,
       });
     }
   }
@@ -1029,6 +1058,7 @@ export class Conversations {
       return { reachable: false };
     }
     if (!token) return { reachable: false };
+    const creating = route === '/new-conversation';
     try {
       const res = await this.fetchImpl(`${this.relayUrl}${route}`, {
         method: 'POST',
@@ -1038,12 +1068,20 @@ export class Conversations {
         },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(60000),
+        ...(creating ? { redirect: 'error' } : {}),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) return { reachable: true, ok: true, data };
       const msg = redact(data?.stderr || data?.error || `Relay error (${res.status})`).slice(0, 400);
-      return { reachable: true, ok: false, status: res.status, error: msg };
-    } catch {
+      return {
+        reachable: true, ok: false, status: res.status, error: msg,
+        ...(creating && (res.status === 401 || data?.delivery === 'not_sent') ? { delivery: 'not_sent' } : {}),
+      };
+    } catch (err) {
+      // Only connection establishment failures prove the POST never reached the relay.
+      if (creating && !preconnectErrors.has(err?.cause?.code ?? err?.code)) {
+        return { reachable: false, delivery: 'unknown' };
+      }
       return { reachable: false };
     }
   }
@@ -1336,7 +1374,7 @@ export class Conversations {
       throw invalid('Invalid model');
     }
     if (options.delivery !== undefined)
-      return followup(this, id, finalText, model, options.delivery, options.expectedTurnId, rawText || '[图片]');
+      return followup(this, id, finalText, model, options.delivery, options.expectedTurnId, rawText || '[图片]', options.permissionMode);
     if (id.startsWith('codex:')) {
       if (!this.codex) throw unavailable();
       return this.codex.sendMessage(id, finalText, model);
@@ -1512,15 +1550,18 @@ export class Conversations {
     }
     if (id.startsWith('dsh:')) {
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      requireNoPendingApproval(this.deepseek.summaries.get(id), '删除');
       return this.deepseek.deleteConversation(id);
     }
     if (id.startsWith('claude:')) {
       if (!this.claude) throw claudeUnavailable();
+      requireNoPendingApproval(this.claude.summaries.get(id), '删除');
       return this.claude.deleteConversation(id);
     }
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
     const summary = this.summaries.get(id);
     if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    requireNoPendingApproval(summary, '删除');
     if (summary.runState === 'running' || summary.runState === 'cancelling') {
       throw new BridgeError(409, 'CONVERSATION_BUSY', '请先等待或停止正在运行的任务再删除');
     }
@@ -1582,6 +1623,7 @@ export class Conversations {
     }
     if (id.startsWith('dsh:')) {
       if (!this.deepseek) throw new BridgeError(503, 'DEEPSEEK_UNAVAILABLE', 'DeepSeek Harness is unavailable');
+      requireNoPendingApproval(this.deepseek.summaries.get(id), '归档');
       const result = this.deepseek.archiveConversation(id);
       this.archivedIds.add(id);
       this.persistArchived();
@@ -1589,6 +1631,7 @@ export class Conversations {
     }
     if (id.startsWith('claude:')) {
       if (!this.claude) throw claudeUnavailable();
+      requireNoPendingApproval(this.claude.summaries.get(id), '归档');
       const result = this.claude.archiveConversation(id);
       this.archivedIds.add(id);
       this.persistArchived();
@@ -1597,6 +1640,7 @@ export class Conversations {
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id) || id.startsWith('-')) throw invalid('Invalid conversation ID');
     const summary = this.summaries.get(id);
     if (!summary) throw new BridgeError(404, 'CONVERSATION_NOT_FOUND', 'Unknown conversation');
+    requireNoPendingApproval(summary, '归档');
     if (summary.runState === 'running' || summary.runState === 'cancelling') {
       throw new BridgeError(409, 'CONVERSATION_BUSY', '请先等待或停止正在运行的任务再归档');
     }
@@ -1692,7 +1736,7 @@ export class Conversations {
       if (!this.claude) throw claudeUnavailable();
       return this.claude.createConversation(finalPrompt, effectiveTitle, options);
     }
-    if (this.exec === agentExec && !process.env.ANTIGRAVITY_LS_ADDRESS) {
+    if (this.exec === agentExec && !this.lsAddress) {
       if (target === 'desktop') {
         const relay = await this.callDesktopRelay('/new-conversation', {
           prompt: finalPrompt,
@@ -1700,33 +1744,23 @@ export class Conversations {
           ...(effectiveTitle ? { title: effectiveTitle } : {}),
           ...(model ? { model } : {}),
         });
-        if (relay.reachable) {
-          if (!relay.ok) throw new BridgeError(502, 'AGENTAPI_ERROR', relay.error);
-          const output = String(relay.data?.stdout || '');
-          let id = typeof relay.data?.conversationId === 'string' ? relay.data.conversationId.trim() : undefined;
-          if (!id) {
-            try {
-              const parsed = JSON.parse(output);
-              id = parsed.conversationId ?? parsed.conversation_id ?? parsed.id;
-            } catch {}
-          }
-          if (!id) id = output.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
-          if (id) {
-            this.sessionSource.set(id, 'desktop');
-            this.observe(
-              { conversationId: id, conversationTitle: effectiveTitle, lastUserInput: previewInput, cwd: options.cwd },
-              'running'
-            );
-          }
-          return { ok: true, ...(id ? { conversationId: id } : {}), provider: 'antigravity', via: 'desktop-relay' };
-        }
-        if (!this.agyBin) {
+        if (relay.delivery === 'unknown') throw desktopCreationUnknown();
+        if (!relay.reachable || relay.delivery === 'not_sent') {
           throw new BridgeError(
             503,
             'AGENTAPI_UNAVAILABLE',
-            '桌面端 Sidecar 中继（LAN Remote Agent Relay）未运行，请在 Antigravity 的 Automations 页面开启它。'
+            '桌面会话创建请求未发送。请检查 Antigravity 桌面端与 LAN Remote Agent Relay 后重试。'
           );
         }
+        if (!relay.ok) throw desktopCreationUnknown();
+        const id = createdConversationId(String(relay.data?.stdout || ''), relay.data?.conversationId);
+        if (!id) throw desktopCreationUnknown();
+        this.sessionSource.set(id, 'desktop');
+        this.observe(
+          { conversationId: id, conversationTitle: effectiveTitle, lastUserInput: previewInput, cwd: options.cwd },
+          'running'
+        );
+        return { ok: true, conversationId: id, provider: 'antigravity', via: 'desktop-relay' };
       }
       if (this.agyBin) {
         return this.launchAgy(
@@ -1747,16 +1781,9 @@ export class Conversations {
       ...(model ? [`--model=${model}`] : []),
       finalPrompt,
     ]);
-    let id;
-    try {
-      const parsed = JSON.parse(output);
-      id = parsed.conversationId ?? parsed.id;
-    } catch {
-      /* CLI may print plain text. */
-    }
-    if (!id) id = output.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
-    if (id)
-      this.observe({ conversationId: id, conversationTitle: effectiveTitle, lastUserInput: previewInput }, 'running');
-    return { ok: true, ...(id ? { conversationId: id } : {}), output };
+    const id = createdConversationId(output);
+    if (!id) throw desktopCreationUnknown();
+    this.observe({ conversationId: id, conversationTitle: effectiveTitle, lastUserInput: previewInput }, 'running');
+    return { ok: true, conversationId: id, output };
   }
 }

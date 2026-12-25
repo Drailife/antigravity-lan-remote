@@ -821,6 +821,23 @@ test('重启后恢复超过五分钟无日志的桌面轮次，防止重复启�
   assert.ok(!events.some(e => e.type === 'task.stopped'));
 });
 
+test('Codex 删除与归档拒绝等待审批或有待审批记录的会话', async t => {
+  const { options, events } = fixture(t);
+  const c = new Codex(options);
+  t.after(() => c.close());
+  for (const fields of [
+    { runState: 'waiting_approval' },
+    { runState: 'idle', pendingApprovalCount: 1 },
+  ]) {
+    const row = { id, ...fields };
+    c.summaries.set(id, row);
+    await assert.rejects(c.deleteConversation(id), { status: 409, code: 'CONVERSATION_BUSY' });
+    await assert.rejects(c.archiveConversation(id), { status: 409, code: 'CONVERSATION_BUSY' });
+    assert.equal(c.summaries.get(id), row);
+  }
+  assert.deepEqual(events, []);
+});
+
 test('桌面轮次查询失败或延迟时不会覆盖已收到的结束事件', async t => {
   const { options, path } = fixture(t);
   const c = new Codex(options);

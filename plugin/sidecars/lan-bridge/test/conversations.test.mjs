@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -12,9 +14,11 @@ import {
   renameSync,
   statSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { Conversations, agyEnvironment } from '../src/conversations.mjs';
 
 function setup(t, opts = {}, id = 'conv') {
@@ -646,6 +650,201 @@ test('agy create and resume pass the explicit model without forcing auto permiss
     assert.deepEqual(args.slice(-2), ['--model', options.model]);
     assert.ok(!args.includes('--mode'));
   }
+});
+
+test('桌面新建失败时区分未送达与结果未知，且禁止转发给本地 CLI', async t => {
+  const results = [
+    [() => { throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }); }, 503],
+    [() => Response.json({ ok: false, delivery: 'not_sent', error: 'Desktop unavailable' }, { status: 503 }), 503],
+    [() => { throw new DOMException('Timeout', 'TimeoutError'); }, 502],
+    [() => { throw new TypeError('fetch failed', { cause: { code: 'UND_ERR_SOCKET' } }); }, 502],
+    [() => Response.json({ ok: false, delivery: 'unknown' }, { status: 502 }), 502],
+    [() => new Response('not JSON'), 502],
+    [() => Response.json({ ok: true, conversationId: ' ', stdout: '{"id":42}' }), 502],
+    [() => Response.json({ ok: true, stdout: '{"conversation_id":"desktop123"}' }), 200],
+  ];
+  const calls = [];
+  let respond;
+  const { conversations: c } = setup(t, {
+    agyBin: process.execPath, lsAddress: '', relayUrl: 'http://127.0.0.1:18767',
+    fetchImpl: async (url, request) => { calls.push({ url, request }); return respond(); },
+  });
+  c.relayTokenPath = join(c.brainDir, 'relay-token');
+  t.mock.method(c, 'launchAgy', () => assert.fail('禁止降级到 agy CLI'));
+  t.mock.method(c, 'agent', () => assert.fail('禁止在 bridge 二次投递'));
+  const create = () => c.createConversation('hello', 'Desktop', { target: 'desktop', model: 'gemini-pro' });
+  await assert.rejects(create(), { status: 503, code: 'AGENTAPI_UNAVAILABLE', message: /未发送/ });
+  assert.deepEqual(calls, []);
+  writeFileSync(c.relayTokenPath, 'token');
+  for (const [response, status] of results) {
+    respond = response;
+    if (status === 200) {
+      assert.deepEqual(await create(), {
+        ok: true, conversationId: 'desktop123', provider: 'antigravity', via: 'desktop-relay',
+      });
+      continue;
+    }
+    await assert.rejects(create(), {
+      status,
+      code: status === 503 ? 'AGENTAPI_UNAVAILABLE' : 'AGENTAPI_ERROR',
+      message: status === 503 ? /未发送/ : /请.*核实/,
+    });
+    assert.equal(c.summaries.size, 0);
+  }
+  assert.equal(calls.length, results.length);
+  for (const { url, request } of calls) {
+    assert.equal(new URL(url).pathname, '/new-conversation');
+    assert.equal(request.redirect, 'error');
+    assert.deepEqual(JSON.parse(request.body), { prompt: 'hello', title: 'Desktop', model: 'gemini-pro' });
+  }
+  assert.equal(c.summaries.get('desktop123').agySource, 'desktop');
+});
+
+test('直接使用桌面 agentapi 新建时，未取得会话 ID 或进程超时均须核实', async t => {
+  let ambiguousFailure = false;
+  const { conversations: c } = setup(t, {
+    exec: async () => {
+      if (ambiguousFailure) throw Object.assign(new Error('timed out'), { killed: true, signal: 'SIGTERM' });
+      return { stdout: 'request accepted' };
+    },
+  });
+  for (const timedOut of [false, true]) {
+    ambiguousFailure = timedOut;
+    await assert.rejects(c.createConversation('hello', '', { target: 'desktop' }), {
+      status: 502, code: 'AGENTAPI_ERROR', message: /请.*核实/,
+    });
+  }
+});
+
+test('桌面 relay 仅在创建请求未送达时尝试 agentapi', {
+  timeout: 10000, skip: process.platform === 'win32',
+}, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-relay-'));
+  const agentapi = join(home, 'agentapi');
+  const launches = join(home, 'launches');
+  writeFileSync(agentapi, String.raw`#!/bin/sh
+printf '%s\n' "$1" >> "$TEST_LAUNCH_LOG"
+case "$*" in
+  *no-id*) printf 'request accepted\n';;
+  *) printf '{"conversationId":"agentapi123"}\n';;
+esac
+`, { mode: 0o700 });
+  let reply;
+  let desktopCalls = 0;
+  const service = createServer(async (req, res) => {
+    for await (const _ of req) { /* Ensure the service received the request body. */ }
+    assert.equal(req.url, '/product.v1.ConversationService/CreateConversation');
+    desktopCalls++;
+    res.setHeader('Connection', 'close');
+    reply(res);
+  });
+  const reserve = createServer();
+  let child;
+  let stopped;
+  t.after(async () => {
+    reserve.close();
+    service.close();
+    service.closeAllConnections();
+    if (child) {
+      child.kill();
+      await stopped;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+  for (const server of [service, reserve]) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+  }
+  const port = reserve.address().port;
+  const lsPort = service.address().port;
+  await new Promise(resolve => reserve.close(resolve));
+  const preload = 'const timeout = AbortSignal.timeout; AbortSignal.timeout = ms => timeout(ms === 30000 ? 500 : ms)';
+  const relay = fileURLToPath(new URL('../../lan-bridge-agent/relay.mjs', import.meta.url));
+  child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), relay], {
+    env: { ...process.env, HOME: home, LAN_RELAY_PORT: String(port), AGENTAPI_BIN: agentapi,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:' + lsPort, ANTIGRAVITY_CSRF_TOKEN: 'test', TEST_LAUNCH_LOG: launches },
+  });
+  stopped = once(child, 'exit');
+  assert.equal(await Promise.race([once(child.stdout, 'data').then(() => true), stopped.then(() => false)]), true);
+  const token = readFileSync(join(home, '.gemini/antigravity/sidecar_data/lan-bridge-agent/relay-token'), 'utf8').trim();
+  const send = async (prompt = 'hello') => {
+    const response = await fetch(`http://127.0.0.1:${port}/new-conversation`, {
+      method: 'POST', headers: { 'x-relay-token': token }, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ prompt, projectId: 'p' }),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  for (const respond of [
+    res => res.end('{}'),
+    res => res.end('{'),
+    res => res.writeHead(500).end(),
+    res => res.writeHead(503).end(),
+    res => res.destroy(),
+    () => {}, // The service reads the request, then exceeds the client deadline.
+  ]) {
+    reply = respond;
+    const { status, data } = await send();
+    assert.equal(status, 502);
+    assert.equal(data.delivery, 'unknown');
+    assert.equal(existsSync(launches), false);
+  }
+  reply = res => res.end('{"conversation":{"id":"desktop123"}}');
+  assert.equal((await send()).data.conversationId, 'desktop123');
+  assert.equal(desktopCalls, 7);
+  assert.equal(existsSync(launches), false);
+
+  reply = res => res.writeHead(501).end();
+  assert.equal((await send()).data.conversationId, 'agentapi123');
+  await new Promise(resolve => { service.close(resolve); service.closeAllConnections(); });
+  assert.equal((await send()).data.conversationId, 'agentapi123');
+  const { status, data } = await send('no-id');
+  assert.equal(status, 502);
+  assert.equal(data.delivery, 'unknown');
+  assert.deepEqual(readFileSync(launches, 'utf8').trim().split('\n'), Array(3).fill('new-conversation'));
+  rmSync(agentapi);
+  const unavailable = await send();
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.data.delivery, 'not_sent');
+});
+
+test('删除与归档拒绝等待审批或有待审批记录的会话', async t => {
+  const { conversations: c, events } = setup(t);
+  c.callDesktopRelay = async () => assert.fail('审批期间不能删除或归档桌面会话');
+  const provider = () => ({
+    summaries: new Map(), close() {},
+    deleteConversation() { assert.fail('审批期间不能删除会话'); },
+    archiveConversation() { assert.fail('审批期间不能归档会话'); },
+  });
+  c.claude = provider();
+  c.deepseek = provider();
+  for (const [id, summaries] of [
+    ['desktop123', c.summaries], ['claude:session123', c.claude.summaries], ['dsh:session123', c.deepseek.summaries],
+  ]) {
+    for (const fields of [
+      { runState: 'waiting_approval' }, { runState: 'idle', pendingApprovalCount: 1 },
+    ]) {
+      const row = { id, ...fields };
+      summaries.set(id, row);
+      await assert.rejects(c.deleteConversation(id), { status: 409, code: 'CONVERSATION_BUSY' });
+      await assert.rejects(c.archiveConversation(id), { status: 409, code: 'CONVERSATION_BUSY' });
+      assert.equal(summaries.get(id), row);
+    }
+  }
+  assert.deepEqual(events, []);
+});
+
+test('删除后迟到的审批清零不会重建摘要，新出现的审批仍可建立摘要', async t => {
+  const { conversations: c, events } = setup(t);
+  const id = 'desktop123';
+  c.callDesktopRelay = async () => ({ reachable: true, ok: true });
+  c.update(id, { runState: 'idle' });
+  await c.deleteConversation(id);
+  const eventCount = events.length;
+  c.setPending(id, 0);
+  assert.equal(c.summaries.has(id), false);
+  assert.equal(events.length, eventCount);
+  c.setPending('desktop456', 1);
+  assert.equal(c.summaries.get('desktop456').runState, 'waiting_approval');
 });
 
 test('parent manifests hide subagents during scan and after late discovery without deleting logs', t => {
