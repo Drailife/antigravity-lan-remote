@@ -15,6 +15,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showPairingSheet = false
+    @State private var isPairing = false
     @State private var showThemeGallery = false
     @State private var showBubbleGallery = false
     @State private var editingNetworkProfile: HostProfile?
@@ -344,7 +345,7 @@ struct SettingsView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showPairingSheet) {
-                PairingSheetView(store: store, discovery: discovery)
+                PairingSheetView(store: store, discovery: discovery, isPairing: $isPairing)
             }
             .sheet(isPresented: $showThemeGallery) {
                 ThemeGallerySheet(bgStore: bgStore)
@@ -355,6 +356,14 @@ struct SettingsView: View {
             .sheet(item: $editingNetworkProfile) { profile in
                 HostNetworkSettingsSheet(profile: profile) { updated in
                     store.updateProfile(updated)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("agy.dismissModals"))) { _ in
+                showThemeGallery = false
+                showBubbleGallery = false
+                editingNetworkProfile = nil
+                if !isPairing {
+                    showPairingSheet = false
                 }
             }
         }
@@ -672,6 +681,7 @@ struct HostNetworkSettingsSheet: View {
 struct PairingSheetView: View {
     @Bindable var store: ApprovalStore
     @Bindable var discovery: BonjourDiscovery
+    @Binding var isPairing: Bool
     @Environment(\.dismiss) private var dismiss
 
     @State private var host = ""
@@ -681,7 +691,6 @@ struct PairingSheetView: View {
     @State private var useTLS = false
     @State private var tlsFingerprint: String?
     @State private var showQRScanner = false
-    @State private var isPairing = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -694,6 +703,7 @@ struct PairingSheetView: View {
                         Label("扫描 电脑端二维码", systemImage: "qrcode.viewfinder")
                     }
                 }
+                .disabled(isPairing)
 
                 Section("局域网自动发现 (_agyremote._tcp)") {
                     if discovery.discoveredBridges.isEmpty {
@@ -718,6 +728,7 @@ struct PairingSheetView: View {
                         }
                     }
                 }
+                .disabled(isPairing)
 
                 Section("手动输入 / 核对参数") {
                     TextField("电脑 IP 或 Tailscale IP", text: $host)
@@ -729,6 +740,7 @@ struct PairingSheetView: View {
                     TextField("设备名称", text: $deviceName)
                     Toggle("启用 LAN TLS（自签证书）", isOn: $useTLS)
                 }
+                .disabled(isPairing)
 
                 if let errorMessage {
                     Section {
@@ -755,6 +767,7 @@ struct PairingSheetView: View {
             .sheet(isPresented: $showQRScanner) {
                 QRScannerView { scanned in
                     showQRScanner = false
+                    guard !isPairing else { return }
                     if let uri = PairingURI.parse(scanned) {
                         host = uri.host
                         portText = String(uri.port)
@@ -772,34 +785,42 @@ struct PairingSheetView: View {
     }
 
     private func performPairing() {
+        guard !isPairing else { return }
         guard let port = Int(portText), (1...65535).contains(port) else {
             errorMessage = "端口号无效"
             return
         }
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedUseTLS = useTLS
+        let selectedFingerprint = tlsFingerprint
+        let trimmedCode = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDeviceName = deviceName.isEmpty ? "iPhone" : deviceName
+
         isPairing = true
         errorMessage = nil
         Task {
+            defer { isPairing = false }
             do {
                 let response = try await LanBridgeClient.pair(
-                    host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                    host: trimmedHost,
                     port: port,
-                    useTLS: useTLS,
-                    tlsFingerprint: tlsFingerprint,
-                    pairCode: pairCode.trimmingCharacters(in: .whitespacesAndNewlines),
-                    deviceName: deviceName.isEmpty ? "iPhone" : deviceName,
+                    useTLS: selectedUseTLS,
+                    tlsFingerprint: selectedFingerprint,
+                    pairCode: trimmedCode,
+                    deviceName: resolvedDeviceName,
                     deviceType: "ios",
                     devicePublicId: UUID().uuidString
                 )
                 let profile = HostProfile(
                     id: response.bridgeId,
                     hostName: response.hostName,
-                    lanHost: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                    lanHost: trimmedHost,
                     tailscaleHost: nil,
                     port: port,
                     deviceId: response.deviceId,
                     deviceToken: response.deviceToken,
-                    useTLS: useTLS,
-                    tlsFingerprint: tlsFingerprint,
+                    useTLS: selectedUseTLS,
+                    tlsFingerprint: selectedFingerprint,
                     lastConnectedAt: Date()
                 )
                 store.addAndConnect(profile: profile)
@@ -807,7 +828,6 @@ struct PairingSheetView: View {
             } catch {
                 errorMessage = error.localizedDescription
             }
-            isPairing = false
         }
     }
 }

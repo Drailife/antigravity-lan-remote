@@ -59,10 +59,31 @@ private final class MarkdownParseCache {
     }
 }
 
+@propertyWrapper
+private struct MarkdownFontSize: DynamicProperty {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric private var scaledSize: CGFloat
+    private let defaultSize: CGFloat
+
+    init(wrappedValue: CGFloat, relativeTo style: Font.TextStyle) {
+        defaultSize = wrappedValue
+        _scaledSize = ScaledMetric(wrappedValue: wrappedValue, relativeTo: style)
+    }
+
+    var wrappedValue: CGFloat {
+        // Preserve fractional point sizes in the default Dynamic Type category.
+        dynamicTypeSize == .large ? defaultSize : scaledSize
+    }
+}
+
 struct MarkdownMessageView: View, @MainActor Equatable {
     let text: String
     let isUser: Bool
     var ink: ChatBubbleInk? = nil
+    @MarkdownFontSize(relativeTo: .subheadline) private var bodyFontSize: CGFloat = 13.5
+    @MarkdownFontSize(relativeTo: .footnote) private var quoteFontSize: CGFloat = 13
+    @MarkdownFontSize(relativeTo: .headline) private var heading1FontSize: CGFloat = 15.5
+    @MarkdownFontSize(relativeTo: .subheadline) private var heading2FontSize: CGFloat = 14.5
 
     private var resolvedInk: ChatBubbleInk {
         ink ?? .standard(isUser: isUser)
@@ -88,7 +109,7 @@ struct MarkdownMessageView: View, @MainActor Equatable {
 
                 case let .paragraph(_, bodyText):
                     Text(MarkdownParseCache.shared.inline(for: bodyText))
-                        .font(.system(size: 13.5))
+                        .font(.system(size: bodyFontSize))
                         .foregroundStyle(tone.primary)
                         .tint(tone.accent)
                         .fixedSize(horizontal: false, vertical: true)
@@ -97,11 +118,11 @@ struct MarkdownMessageView: View, @MainActor Equatable {
                 case let .listItem(_, marker, bodyText):
                     HStack(alignment: .top, spacing: 5) {
                         Text(marker)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: bodyFontSize, weight: .semibold))
                             .foregroundStyle(tone.usesLightInk ? tone.primary.opacity(0.85) : tone.accent)
                             .frame(minWidth: marker == "•" ? 9 : 16, alignment: .leading)
                         Text(MarkdownParseCache.shared.inline(for: bodyText))
-                            .font(.system(size: 13.5))
+                            .font(.system(size: bodyFontSize))
                             .foregroundStyle(tone.primary)
                             .tint(tone.accent)
                             .fixedSize(horizontal: false, vertical: true)
@@ -114,7 +135,7 @@ struct MarkdownMessageView: View, @MainActor Equatable {
                             .fill(tone.quoteBar)
                             .frame(width: 2.5)
                         Text(MarkdownParseCache.shared.inline(for: quoteText))
-                            .font(.system(size: 13))
+                            .font(.system(size: quoteFontSize))
                             .foregroundStyle(tone.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
@@ -143,9 +164,9 @@ struct MarkdownMessageView: View, @MainActor Equatable {
 
     private func headingFont(_ level: Int) -> Font {
         switch level {
-        case 1: .system(size: 15.5)
-        case 2: .system(size: 14.5)
-        default: .system(size: 13.5)
+        case 1: .system(size: heading1FontSize)
+        case 2: .system(size: heading2FontSize)
+        default: .system(size: bodyFontSize)
         }
     }
 }
@@ -277,13 +298,15 @@ private struct MarkdownTableView: View {
 private struct CodeBlockCard: View {
     let language: String?
     let content: String
+    @MarkdownFontSize(relativeTo: .caption2) private var codeFontSize: CGFloat = 11
+    @MarkdownFontSize(relativeTo: .caption2) private var badgeFontSize: CGFloat = 10
     @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text((language ?? "code").uppercased())
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .font(.system(size: badgeFontSize, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.65))
                 Spacer()
                 Button {
@@ -296,9 +319,9 @@ private struct CodeBlockCard: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: badgeFontSize, weight: .semibold))
                         Text(copied ? "已复制" : "复制")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: badgeFontSize, weight: .semibold))
                     }
                     .foregroundStyle(copied ? Color.green : Color.white.opacity(0.8))
                     .padding(.horizontal, 7)
@@ -313,7 +336,7 @@ private struct CodeBlockCard: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(content)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: codeFontSize, design: .monospaced))
                     .foregroundStyle(Color(red: 0.92, green: 0.95, blue: 1.0))
                     .textSelection(.enabled)
                     .padding(9)
