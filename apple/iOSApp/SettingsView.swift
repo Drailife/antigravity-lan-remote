@@ -8,17 +8,24 @@ struct SettingsView: View {
     @Binding var selectedTab: Int
 
     @AppStorage(ThemeStorageKeys.uiTheme) private var uiThemeRaw = AppUITheme.modularCards.rawValue
+    @AppStorage(ThemeStorageKeys.visualTheme) private var visualThemeRaw = AppVisualTheme.classic.rawValue
     @AppStorage(ThemeStorageKeys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.system.rawValue
     @AppStorage(ThemeStorageKeys.userBubbleStyle) private var userBubbleRaw = ChatBubbleStyle.classic.rawValue
     @AppStorage(ThemeStorageKeys.assistantBubbleStyle) private var assistantBubbleRaw = ChatBubbleStyle.classic.rawValue
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showPairingSheet = false
+    @State private var showThemeGallery = false
     @State private var showBubbleGallery = false
     @State private var editingNetworkProfile: HostProfile?
+    private let bgStore = ChatBackgroundStore.shared
 
     private var selectedTheme: AppUITheme {
         AppUITheme(rawValue: uiThemeRaw) ?? .modularCards
+    }
+
+    private var selectedVisualTheme: AppVisualTheme {
+        AppVisualTheme(rawValue: visualThemeRaw) ?? .classic
     }
 
     private var selectedAppearance: AppAppearanceMode {
@@ -34,7 +41,7 @@ struct SettingsView: View {
     }
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: selectedTheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: selectedTheme, visualTheme: selectedVisualTheme, colorScheme: colorScheme)
     }
 
     var body: some View {
@@ -47,7 +54,8 @@ struct SettingsView: View {
                                 ThemePreviewOptionCard(
                                     theme: theme,
                                     isSelected: selectedTheme == theme,
-                                    previewScheme: selectedAppearance.colorScheme ?? colorScheme
+                                    previewScheme: selectedAppearance.colorScheme ?? colorScheme,
+                                    visualTheme: selectedVisualTheme
                                 ) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     withAnimation(.snappy(duration: 0.22)) {
@@ -76,6 +84,40 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .padding(.vertical, 2)
+
+                    Button {
+                        showThemeGallery = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text(selectedVisualTheme.emoji)
+                                .font(.system(size: 16))
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    LinearGradient(
+                                        colors: selectedVisualTheme.swatchColors,
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("全局主题与对话背景")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("\(selectedVisualTheme.title) · 背景：\(bgStore.config.mode.title)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
                     Button {
                         showBubbleGallery = true
@@ -114,7 +156,7 @@ struct SettingsView: View {
                 } header: {
                     Text("外观与主题")
                 } footer: {
-                    Text("三套主题与 15 款聊天气泡均支持浅色和暗黑模式，切换后立即生效。")
+                    Text("8 套全局主题、对话背景（含透明 PNG 主体贴图）与 15 款聊天气泡均支持浅色和暗黑模式，切换后立即生效。")
                 }
 
                 Section("已绑定设备") {
@@ -292,7 +334,7 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .contentMargins(.bottom, 76, for: .scrollContent)
-            .background(palette.canvas.ignoresSafeArea())
+            .background(ThemeCanvasBackdrop(palette: palette))
             .overlay(alignment: .bottom) {
                 SlimFloatingTabBar(
                     selectedTab: $selectedTab,
@@ -303,6 +345,9 @@ struct SettingsView: View {
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showPairingSheet) {
                 PairingSheetView(store: store, discovery: discovery)
+            }
+            .sheet(isPresented: $showThemeGallery) {
+                ThemeGallerySheet(bgStore: bgStore)
             }
             .sheet(isPresented: $showBubbleGallery) {
                 ChatBubbleGallerySheet()

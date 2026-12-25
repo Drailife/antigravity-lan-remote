@@ -72,6 +72,8 @@ struct RootTabView: View {
     var watchBridge: PhoneWatchBridge
     @State private var selectedTab = 0
     @AppStorage(ThemeStorageKeys.uiTheme) private var uiThemeRaw = AppUITheme.modularCards.rawValue
+    @AppStorage(ThemeStorageKeys.visualTheme) private var visualThemeRaw = AppVisualTheme.classic.rawValue
+    @AppStorage(ThemeStorageKeys.ambientEffectsEnabled) private var ambientEffectsEnabled = true
     @AppStorage(ThemeStorageKeys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.system.rawValue
     @AppStorage(ThemeStorageKeys.userBubbleStyle) private var userBubbleRaw = ChatBubbleStyle.classic.rawValue
     @AppStorage(ThemeStorageKeys.assistantBubbleStyle) private var assistantBubbleRaw = ChatBubbleStyle.classic.rawValue
@@ -80,6 +82,10 @@ struct RootTabView: View {
 
     private var uiTheme: AppUITheme {
         AppUITheme(rawValue: uiThemeRaw) ?? .modularCards
+    }
+
+    private var visualTheme: AppVisualTheme {
+        AppVisualTheme(rawValue: visualThemeRaw) ?? .classic
     }
 
     private var appearanceMode: AppAppearanceMode {
@@ -99,7 +105,7 @@ struct RootTabView: View {
     }
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: uiTheme, colorScheme: effectiveColorScheme)
+        ThemePalette.resolve(theme: uiTheme, visualTheme: visualTheme, colorScheme: effectiveColorScheme)
     }
 
     var body: some View {
@@ -124,6 +130,8 @@ struct RootTabView: View {
         }
         .tint(palette.accent)
         .environment(\.appUITheme, uiTheme)
+        .environment(\.appVisualTheme, visualTheme)
+        .environment(\.ambientEffectsEnabled, ambientEffectsEnabled)
         .environment(\.appAppearanceMode, appearanceMode)
         .environment(\.userBubbleStyle, userBubbleStyle)
         .environment(\.assistantBubbleStyle, assistantBubbleStyle)

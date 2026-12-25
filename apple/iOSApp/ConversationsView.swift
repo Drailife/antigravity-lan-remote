@@ -200,6 +200,7 @@ struct ConversationsView: View {
     @Binding var selectedTab: Int
 
     @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.appVisualTheme) private var visualTheme
     @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage("selectedProviderFilter") private var selectedProviderFilterRaw = ProviderFilter.all.rawValue
@@ -227,7 +228,7 @@ struct ConversationsView: View {
     @State private var showAllBentoFolders = false
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: uiTheme, visualTheme: visualTheme, colorScheme: colorScheme)
     }
 
     private var pinnedIds: Set<String> { decodeIdSet(pinnedIdsRaw) }
@@ -468,7 +469,7 @@ struct ConversationsView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 76)
             }
-            .background(palette.canvas.ignoresSafeArea())
+            .background(ThemeCanvasBackdrop(palette: palette))
             .overlay(alignment: .bottom) {
                 SlimFloatingTabBar(
                     selectedTab: $selectedTab,
@@ -2332,12 +2333,14 @@ struct ConversationDetailView: View {
     @Bindable var draftStore: ChatDraftStore
     let conversation: ConversationSummary
     @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.appVisualTheme) private var visualTheme
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var composerFocused: Bool
     @State private var pendingPrompt: String?
+    private let bgStore = ChatBackgroundStore.shared
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: uiTheme, visualTheme: visualTheme, colorScheme: colorScheme)
     }
 
     private func editPrompt(_ text: String) {
@@ -2544,6 +2547,7 @@ struct ConversationDetailView: View {
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
     @State private var showProjectFiles = false
+    @State private var showThemeGallery = false
     @State private var showBubbleGallery = false
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
@@ -3313,7 +3317,13 @@ struct ConversationDetailView: View {
             .background(palette.isDark ? AnyShapeStyle(palette.elevated.opacity(0.96)) : AnyShapeStyle(.ultraThinMaterial))
             .overlay(alignment: .top) { Divider().overlay(palette.hairline) }
         }
-        .background(palette.canvas.ignoresSafeArea())
+        .background(
+            ChatBackgroundView(
+                palette: palette,
+                config: bgStore.config,
+                customImage: bgStore.customImage
+            )
+        )
         .navigationTitle(liveConversation.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -3367,6 +3377,9 @@ struct ConversationDetailView: View {
                             showRenameAlert = true
                         }
                     }
+                    CompactMenuRow("主题与对话背景", systemImage: "sparkles.rectangle.stack") {
+                        dismissThen { showThemeGallery = true }
+                    }
                     CompactMenuRow("聊天气泡装扮", systemImage: "paintpalette") {
                         dismissThen { showBubbleGallery = true }
                     }
@@ -3418,6 +3431,9 @@ struct ConversationDetailView: View {
             .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } message: {
             Text("将同步更新电脑桌面端的会话名称。")
+        }
+        .sheet(isPresented: $showThemeGallery) {
+            ThemeGallerySheet(bgStore: bgStore)
         }
         .sheet(isPresented: $showBubbleGallery) {
             ChatBubbleGallerySheet()
@@ -4023,13 +4039,14 @@ struct TranscriptItemRow: View, @MainActor Equatable {
     let onBranch: (TranscriptItem) -> Void
     var branchTarget: TranscriptItem? = nil
     @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.appVisualTheme) private var visualTheme
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.userBubbleStyle) private var userBubbleStyle
     @Environment(\.assistantBubbleStyle) private var assistantBubbleStyle
     @State private var isExpanded = false
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: uiTheme, visualTheme: visualTheme, colorScheme: colorScheme)
     }
 
     static func == (lhs: TranscriptItemRow, rhs: TranscriptItemRow) -> Bool {

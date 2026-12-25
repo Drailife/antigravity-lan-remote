@@ -5,6 +5,7 @@ import SwiftUI
 struct ChatBubbleGallerySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.appVisualTheme) private var visualTheme
     @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage(ThemeStorageKeys.userBubbleStyle) private var userBubbleRaw = ChatBubbleStyle.classic.rawValue
@@ -14,7 +15,7 @@ struct ChatBubbleGallerySheet: View {
     @State private var selectedCategory: ChatBubbleCategory = .all
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: uiTheme, visualTheme: visualTheme, colorScheme: colorScheme)
     }
 
     private var userStyle: ChatBubbleStyle {

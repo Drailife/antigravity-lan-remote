@@ -15,6 +15,7 @@ struct CompactPopoverButton<Label: View, MenuContent: View>: View {
 
     @State private var isPresented = false
     @Environment(\.appUITheme) private var appUITheme
+    @Environment(\.appVisualTheme) private var appVisualTheme
     @Environment(\.colorScheme) private var colorScheme
 
     init(
@@ -34,7 +35,7 @@ struct CompactPopoverButton<Label: View, MenuContent: View>: View {
     }
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: appUITheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: appUITheme, visualTheme: appVisualTheme, colorScheme: colorScheme)
     }
 
     var body: some View {
@@ -111,10 +112,11 @@ struct CompactMenuSectionHeader: View {
 
 struct CompactMenuDivider: View {
     @Environment(\.appUITheme) private var appUITheme
+    @Environment(\.appVisualTheme) private var appVisualTheme
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = ThemePalette.resolve(theme: appUITheme, colorScheme: colorScheme)
+        let palette = ThemePalette.resolve(theme: appUITheme, visualTheme: appVisualTheme, colorScheme: colorScheme)
         Rectangle()
             .fill(palette.hairline)
             .frame(height: 0.6)
@@ -135,6 +137,7 @@ struct CompactMenuRow: View {
     let action: () -> Void
 
     @Environment(\.appUITheme) private var appUITheme
+    @Environment(\.appVisualTheme) private var appVisualTheme
     @Environment(\.colorScheme) private var colorScheme
 
     init(
@@ -160,7 +163,7 @@ struct CompactMenuRow: View {
     }
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: appUITheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: appUITheme, visualTheme: appVisualTheme, colorScheme: colorScheme)
     }
 
     var body: some View {

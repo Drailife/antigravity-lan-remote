@@ -589,7 +589,16 @@ struct StyledChatBubble<Content: View>: View {
 
     var body: some View {
         let resolved = appearance
+        let isMirrored = role == .assistant
         let shape = RoundedRectangle(cornerRadius: resolved.cornerRadius, style: .continuous)
+        let effectiveOuterPadding = isMirrored
+            ? EdgeInsets(
+                top: resolved.outerPadding.top,
+                leading: resolved.outerPadding.trailing,
+                bottom: resolved.outerPadding.bottom,
+                trailing: resolved.outerPadding.leading
+            )
+            : resolved.outerPadding
 
         content(resolved)
             .padding(isCompactPreview ? EdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10) : resolved.innerPadding)
@@ -598,8 +607,8 @@ struct StyledChatBubble<Content: View>: View {
                     shape.fill(
                         LinearGradient(
                             colors: resolved.fillColors,
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                            startPoint: isMirrored ? .topTrailing : .topLeading,
+                            endPoint: isMirrored ? .bottomLeading : .bottomTrailing
                         )
                     )
                     if resolved.hasPolkaDots {
@@ -623,13 +632,14 @@ struct StyledChatBubble<Content: View>: View {
                     ChatBubbleOrnamentLayer(
                         style: style,
                         isDark: palette.isDark,
-                        scale: isCompactPreview ? 0.78 : 1.0
+                        scale: isCompactPreview ? 0.78 : 1.0,
+                        isMirrored: isMirrored
                     )
                     .allowsHitTesting(false)
                 }
             }
             .shadow(color: resolved.shadowColor, radius: resolved.shadowRadius, y: resolved.shadowY)
-            .padding(isCompactPreview ? .init() : resolved.outerPadding)
+            .padding(isCompactPreview ? .init() : effectiveOuterPadding)
     }
 }
 
@@ -666,8 +676,15 @@ private struct ChatBubbleOrnamentLayer: View {
     let style: ChatBubbleStyle
     let isDark: Bool
     let scale: CGFloat
+    var isMirrored: Bool = false
 
     var body: some View {
+        ornamentContent
+            .scaleEffect(x: isMirrored ? -1 : 1, y: 1)
+    }
+
+    @ViewBuilder
+    private var ornamentContent: some View {
         switch style {
         case .classic:
             EmptyView()
@@ -919,6 +936,7 @@ private struct ChatBubbleOrnamentLayer: View {
             Text("Zzz")
                 .font(.system(size: 7.5 * scale, weight: .bold, design: .rounded))
                 .foregroundStyle(stroke)
+                .scaleEffect(x: isMirrored ? -1 : 1, y: 1)
                 .rotationEffect(.degrees(-8))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .offset(x: 32 * scale, y: -11 * scale)
@@ -1019,6 +1037,7 @@ private struct ChatBubbleOrnamentLayer: View {
             Text("Zzz")
                 .font(.system(size: 8 * scale, weight: .bold, design: .rounded))
                 .foregroundStyle(stroke)
+                .scaleEffect(x: isMirrored ? -1 : 1, y: 1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .offset(x: 33 * scale, y: -11 * scale)
 

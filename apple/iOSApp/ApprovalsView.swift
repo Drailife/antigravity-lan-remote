@@ -5,13 +5,14 @@ struct ApprovalsView: View {
     @Bindable var store: ApprovalStore
     @Binding var selectedTab: Int
     @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.appVisualTheme) private var visualTheme
     @Environment(\.colorScheme) private var colorScheme
     @State private var showHistory = false
     @State private var denyingApproval: ApprovalRequest?
     @State private var denyReason = ""
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: uiTheme, visualTheme: visualTheme, colorScheme: colorScheme)
     }
 
     var body: some View {
@@ -112,7 +113,7 @@ struct ApprovalsView: View {
             }
             .scrollContentBackground(.hidden)
             .contentMargins(.bottom, 76, for: .scrollContent)
-            .background(palette.canvas.ignoresSafeArea())
+            .background(ThemeCanvasBackdrop(palette: palette))
             .overlay(alignment: .bottom) {
                 SlimFloatingTabBar(
                     selectedTab: $selectedTab,
@@ -233,11 +234,12 @@ struct ApprovalCardView: View {
     let onDefer: () -> Void
 
     @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.appVisualTheme) private var visualTheme
     @Environment(\.colorScheme) private var colorScheme
     @State private var showFullArgs = false
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+        ThemePalette.resolve(theme: uiTheme, visualTheme: visualTheme, colorScheme: colorScheme)
     }
 
     var body: some View {

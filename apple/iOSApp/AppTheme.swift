@@ -77,10 +77,114 @@ enum AppUITheme: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - 8 Global Visual Atmosphere Themes
+
+enum ThemeAmbientEffect: String, Sendable {
+    case none
+    case snow
+    case sparkle
+    case sakura
+    case galaxy
+    case pixel
+    case rain
+}
+
+enum AppVisualTheme: String, CaseIterable, Identifiable, Sendable {
+    case classic
+    case winterFrost
+    case animeSky
+    case sakuraBreeze
+    case starryGalaxy
+    case pixelRetro
+    case cyberNeon
+    case matchaCozy
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .classic: "默认简约"
+        case .winterFrost: "冬日初雪"
+        case .animeSky: "晴空物语"
+        case .sakuraBreeze: "樱落和风"
+        case .starryGalaxy: "璀璨星河"
+        case .pixelRetro: "像素物语"
+        case .cyberNeon: "霓虹夜雨"
+        case .matchaCozy: "森系茶歇"
+        }
+    }
+
+    var emoji: String {
+        switch self {
+        case .classic: "✨"
+        case .winterFrost: "❄️"
+        case .animeSky: "🌤️"
+        case .sakuraBreeze: "🌸"
+        case .starryGalaxy: "🌌"
+        case .pixelRetro: "👾"
+        case .cyberNeon: "⚡"
+        case .matchaCozy: "🍵"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .classic: "纯净原生配色，清爽专注"
+        case .winterFrost: "冰川蓝与雪松银，柔雪轻落"
+        case .animeSky: "新海诚系青空云海与暖霞"
+        case .sakuraBreeze: "绯樱粉与和纸白，花瓣微拂"
+        case .starryGalaxy: "深空靛紫星云与细碎繁星"
+        case .pixelRetro: "16-bit 复古暮空与像素描边"
+        case .cyberNeon: "暗夜电光青与洋红微雨"
+        case .matchaCozy: "暖米纸张与抹茶绿，久看不累"
+        }
+    }
+
+    var ambientEffect: ThemeAmbientEffect {
+        switch self {
+        case .classic, .matchaCozy: .none
+        case .winterFrost: .snow
+        case .animeSky: .sparkle
+        case .sakuraBreeze: .sakura
+        case .starryGalaxy: .galaxy
+        case .pixelRetro: .pixel
+        case .cyberNeon: .rain
+        }
+    }
+
+    var bundledWallpaperAsset: String? {
+        switch self {
+        case .winterFrost: "ThemeBgWinter"
+        case .animeSky: "ThemeBgAnimeSky"
+        case .sakuraBreeze: "ThemeBgSakura"
+        case .cyberNeon: "ThemeBgCyberNeon"
+        default: nil
+        }
+    }
+
+    var hasProceduralScene: Bool {
+        self == .starryGalaxy || self == .pixelRetro
+    }
+
+    var swatchColors: [Color] {
+        switch self {
+        case .classic: [Color(red: 0.35, green: 0.35, blue: 0.88), Color(red: 0.62, green: 0.68, blue: 0.96)]
+        case .winterFrost: [Color(red: 0.17, green: 0.49, blue: 0.91), Color(red: 0.78, green: 0.90, blue: 1.0)]
+        case .animeSky: [Color(red: 0.05, green: 0.65, blue: 0.91), Color(red: 0.98, green: 0.57, blue: 0.24)]
+        case .sakuraBreeze: [Color(red: 0.88, green: 0.32, blue: 0.53), Color(red: 0.99, green: 0.85, blue: 0.90)]
+        case .starryGalaxy: [Color(red: 0.49, green: 0.23, blue: 0.93), Color(red: 0.22, green: 0.91, blue: 0.83)]
+        case .pixelRetro: [Color(red: 0.36, green: 0.36, blue: 0.90), Color(red: 1.0, green: 0.65, blue: 0.50)]
+        case .cyberNeon: [Color(red: 0.06, green: 0.83, blue: 0.93), Color(red: 0.98, green: 0.24, blue: 0.56)]
+        case .matchaCozy: [Color(red: 0.30, green: 0.49, blue: 0.31), Color(red: 0.91, green: 0.87, blue: 0.78)]
+        }
+    }
+}
+
 // MARK: - Theme Palette (Light & Night-Friendly Dark Mode)
 
 struct ThemePalette: Sendable {
     let theme: AppUITheme
+    let visualTheme: AppVisualTheme
     let isDark: Bool
 
     let canvas: Color
@@ -96,13 +200,224 @@ struct ThemePalette: Sendable {
     let shadow: Color
     let cardRadius: CGFloat
     let rowRadius: CGFloat
+    let headerGlow: Color
+    let gradientTop: Color
+    let gradientMid: Color
+    let gradientBottom: Color
+    let patternTint: Color
+    let isPixelStyle: Bool
 
-    static func resolve(theme: AppUITheme, colorScheme: ColorScheme) -> ThemePalette {
+    static func resolve(
+        theme: AppUITheme,
+        visualTheme: AppVisualTheme = .classic,
+        colorScheme: ColorScheme
+    ) -> ThemePalette {
         let isDark = colorScheme == .dark
+        let baseCardRadius: CGFloat = switch theme {
+        case .modularCards: 18
+        case .workspaceBento: 16
+        case .ideTree: 12
+        }
+        let baseRowRadius: CGFloat = switch theme {
+        case .modularCards: 14
+        case .workspaceBento: 15
+        case .ideTree: 12
+        }
+
+        switch visualTheme {
+        case .classic:
+            return resolveClassic(theme: theme, isDark: isDark)
+
+        case .winterFrost:
+            return ThemePalette(
+                theme: theme,
+                visualTheme: visualTheme,
+                isDark: isDark,
+                canvas: isDark ? Color(red: 0.043, green: 0.075, blue: 0.125) : Color(red: 0.933, green: 0.961, blue: 0.988),
+                card: isDark ? Color(red: 0.078, green: 0.122, blue: 0.192).opacity(0.92) : Color.white.opacity(0.92),
+                elevated: isDark ? Color(red: 0.106, green: 0.165, blue: 0.255).opacity(0.92) : Color(red: 0.910, green: 0.953, blue: 0.992),
+                hairline: isDark ? Color(red: 0.58, green: 0.79, blue: 1.0).opacity(0.11) : Color(red: 0.28, green: 0.53, blue: 0.78).opacity(0.12),
+                border: isDark ? Color(red: 0.58, green: 0.79, blue: 1.0).opacity(0.18) : Color(red: 0.28, green: 0.53, blue: 0.78).opacity(0.18),
+                accent: isDark ? Color(red: 0.41, green: 0.71, blue: 1.0) : Color(red: 0.17, green: 0.49, blue: 0.91),
+                accentSoft: isDark ? Color(red: 0.41, green: 0.71, blue: 1.0).opacity(0.20) : Color(red: 0.17, green: 0.49, blue: 0.91).opacity(0.13),
+                userBubbleStart: isDark ? Color(red: 0.17, green: 0.44, blue: 0.84) : Color(red: 0.18, green: 0.51, blue: 0.93),
+                userBubbleEnd: isDark ? Color(red: 0.27, green: 0.57, blue: 0.92) : Color(red: 0.35, green: 0.65, blue: 0.97),
+                treeGuide: isDark ? Color(red: 0.41, green: 0.71, blue: 1.0).opacity(0.24) : Color(red: 0.17, green: 0.49, blue: 0.91).opacity(0.24),
+                shadow: isDark ? Color.black.opacity(0.36) : Color(red: 0.13, green: 0.29, blue: 0.49).opacity(0.07),
+                cardRadius: baseCardRadius,
+                rowRadius: baseRowRadius,
+                headerGlow: isDark ? Color(red: 0.40, green: 0.70, blue: 1.0).opacity(0.26) : Color(red: 0.47, green: 0.75, blue: 1.0).opacity(0.32),
+                gradientTop: isDark ? Color(red: 0.043, green: 0.086, blue: 0.161) : Color(red: 0.863, green: 0.933, blue: 1.0),
+                gradientMid: isDark ? Color(red: 0.067, green: 0.133, blue: 0.231) : Color(red: 0.933, green: 0.965, blue: 1.0),
+                gradientBottom: isDark ? Color(red: 0.102, green: 0.161, blue: 0.267) : Color(red: 0.894, green: 0.925, blue: 0.980),
+                patternTint: isDark ? Color(red: 0.58, green: 0.79, blue: 1.0).opacity(0.18) : Color(red: 0.17, green: 0.49, blue: 0.91).opacity(0.16),
+                isPixelStyle: false
+            )
+
+        case .animeSky:
+            return ThemePalette(
+                theme: theme,
+                visualTheme: visualTheme,
+                isDark: isDark,
+                canvas: isDark ? Color(red: 0.051, green: 0.082, blue: 0.149) : Color(red: 0.941, green: 0.969, blue: 1.0),
+                card: isDark ? Color(red: 0.082, green: 0.122, blue: 0.208).opacity(0.92) : Color.white.opacity(0.93),
+                elevated: isDark ? Color(red: 0.114, green: 0.169, blue: 0.278).opacity(0.92) : Color(red: 0.922, green: 0.969, blue: 1.0),
+                hairline: isDark ? Color.white.opacity(0.09) : Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.13),
+                border: isDark ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.24) : Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.22),
+                accent: isDark ? Color(red: 0.22, green: 0.74, blue: 0.97) : Color(red: 0.05, green: 0.65, blue: 0.91),
+                accentSoft: isDark ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.20) : Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.14),
+                userBubbleStart: isDark ? Color(red: 0.01, green: 0.52, blue: 0.78) : Color(red: 0.05, green: 0.65, blue: 0.91),
+                userBubbleEnd: isDark ? Color(red: 0.22, green: 0.74, blue: 0.97) : Color(red: 0.22, green: 0.74, blue: 0.97),
+                treeGuide: isDark ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.26) : Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.25),
+                shadow: isDark ? Color.black.opacity(0.38) : Color(red: 0.05, green: 0.45, blue: 0.72).opacity(0.08),
+                cardRadius: baseCardRadius + 1,
+                rowRadius: baseRowRadius,
+                headerGlow: isDark ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.24) : Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.28),
+                gradientTop: isDark ? Color(red: 0.043, green: 0.098, blue: 0.212) : Color(red: 0.729, green: 0.902, blue: 0.992),
+                gradientMid: isDark ? Color(red: 0.086, green: 0.165, blue: 0.322) : Color(red: 0.878, green: 0.949, blue: 0.996),
+                gradientBottom: isDark ? Color(red: 0.231, green: 0.149, blue: 0.251) : Color(red: 1.0, green: 0.929, blue: 0.835),
+                patternTint: isDark ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.18) : Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.18),
+                isPixelStyle: false
+            )
+
+        case .sakuraBreeze:
+            return ThemePalette(
+                theme: theme,
+                visualTheme: visualTheme,
+                isDark: isDark,
+                canvas: isDark ? Color(red: 0.106, green: 0.067, blue: 0.094) : Color(red: 0.992, green: 0.957, blue: 0.969),
+                card: isDark ? Color(red: 0.157, green: 0.098, blue: 0.137).opacity(0.92) : Color(red: 1.0, green: 0.988, blue: 0.992).opacity(0.93),
+                elevated: isDark ? Color(red: 0.204, green: 0.129, blue: 0.180).opacity(0.92) : Color(red: 0.992, green: 0.925, blue: 0.949),
+                hairline: isDark ? Color(red: 0.98, green: 0.66, blue: 0.83).opacity(0.11) : Color(red: 0.93, green: 0.28, blue: 0.60).opacity(0.11),
+                border: isDark ? Color(red: 0.98, green: 0.66, blue: 0.83).opacity(0.20) : Color(red: 0.93, green: 0.28, blue: 0.60).opacity(0.18),
+                accent: isDark ? Color(red: 0.96, green: 0.45, blue: 0.71) : Color(red: 0.88, green: 0.32, blue: 0.53),
+                accentSoft: isDark ? Color(red: 0.96, green: 0.45, blue: 0.71).opacity(0.20) : Color(red: 0.88, green: 0.32, blue: 0.53).opacity(0.13),
+                userBubbleStart: isDark ? Color(red: 0.86, green: 0.30, blue: 0.53) : Color(red: 0.91, green: 0.36, blue: 0.57),
+                userBubbleEnd: isDark ? Color(red: 0.94, green: 0.44, blue: 0.66) : Color(red: 0.96, green: 0.54, blue: 0.69),
+                treeGuide: isDark ? Color(red: 0.96, green: 0.45, blue: 0.71).opacity(0.24) : Color(red: 0.88, green: 0.32, blue: 0.53).opacity(0.24),
+                shadow: isDark ? Color.black.opacity(0.40) : Color(red: 0.71, green: 0.24, blue: 0.42).opacity(0.07),
+                cardRadius: baseCardRadius + 1,
+                rowRadius: baseRowRadius,
+                headerGlow: isDark ? Color(red: 0.96, green: 0.45, blue: 0.71).opacity(0.22) : Color(red: 0.96, green: 0.45, blue: 0.71).opacity(0.26),
+                gradientTop: isDark ? Color(red: 0.145, green: 0.075, blue: 0.125) : Color(red: 1.0, green: 0.894, blue: 0.933),
+                gradientMid: isDark ? Color(red: 0.106, green: 0.067, blue: 0.094) : Color(red: 1.0, green: 0.965, blue: 0.976),
+                gradientBottom: isDark ? Color(red: 0.169, green: 0.094, blue: 0.145) : Color(red: 0.961, green: 0.937, blue: 0.902),
+                patternTint: isDark ? Color(red: 0.96, green: 0.45, blue: 0.71).opacity(0.18) : Color(red: 0.88, green: 0.32, blue: 0.53).opacity(0.15),
+                isPixelStyle: false
+            )
+
+        case .starryGalaxy:
+            return ThemePalette(
+                theme: theme,
+                visualTheme: visualTheme,
+                isDark: isDark,
+                canvas: isDark ? Color(red: 0.027, green: 0.035, blue: 0.106) : Color(red: 0.953, green: 0.945, blue: 0.988),
+                card: isDark ? Color(red: 0.075, green: 0.082, blue: 0.192).opacity(0.88) : Color.white.opacity(0.92),
+                elevated: isDark ? Color(red: 0.114, green: 0.122, blue: 0.271).opacity(0.90) : Color(red: 0.929, green: 0.914, blue: 0.996),
+                hairline: isDark ? Color(red: 0.77, green: 0.71, blue: 0.99).opacity(0.12) : Color(red: 0.49, green: 0.23, blue: 0.93).opacity(0.12),
+                border: isDark ? Color(red: 0.65, green: 0.55, blue: 0.98).opacity(0.26) : Color(red: 0.49, green: 0.23, blue: 0.93).opacity(0.20),
+                accent: isDark ? Color(red: 0.65, green: 0.55, blue: 0.98) : Color(red: 0.49, green: 0.23, blue: 0.93),
+                accentSoft: isDark ? Color(red: 0.65, green: 0.55, blue: 0.98).opacity(0.20) : Color(red: 0.49, green: 0.23, blue: 0.93).opacity(0.13),
+                userBubbleStart: isDark ? Color(red: 0.49, green: 0.23, blue: 0.93) : Color(red: 0.43, green: 0.16, blue: 0.85),
+                userBubbleEnd: isDark ? Color(red: 0.26, green: 0.22, blue: 0.79) : Color(red: 0.31, green: 0.27, blue: 0.90),
+                treeGuide: isDark ? Color(red: 0.65, green: 0.55, blue: 0.98).opacity(0.28) : Color(red: 0.49, green: 0.23, blue: 0.93).opacity(0.24),
+                shadow: isDark ? Color.black.opacity(0.46) : Color(red: 0.30, green: 0.11, blue: 0.58).opacity(0.08),
+                cardRadius: baseCardRadius,
+                rowRadius: baseRowRadius,
+                headerGlow: isDark ? Color(red: 0.65, green: 0.55, blue: 0.98).opacity(0.28) : Color(red: 0.55, green: 0.36, blue: 0.96).opacity(0.24),
+                gradientTop: isDark ? Color(red: 0.024, green: 0.031, blue: 0.102) : Color(red: 0.906, green: 0.878, blue: 1.0),
+                gradientMid: isDark ? Color(red: 0.078, green: 0.071, blue: 0.231) : Color(red: 0.953, green: 0.945, blue: 0.988),
+                gradientBottom: isDark ? Color(red: 0.047, green: 0.122, blue: 0.220) : Color(red: 0.875, green: 0.969, blue: 0.961),
+                patternTint: isDark ? Color(red: 0.77, green: 0.71, blue: 0.99).opacity(0.22) : Color(red: 0.49, green: 0.23, blue: 0.93).opacity(0.18),
+                isPixelStyle: false
+            )
+
+        case .pixelRetro:
+            return ThemePalette(
+                theme: theme,
+                visualTheme: visualTheme,
+                isDark: isDark,
+                canvas: isDark ? Color(red: 0.086, green: 0.082, blue: 0.169) : Color(red: 0.957, green: 0.941, blue: 1.0),
+                card: isDark ? Color(red: 0.122, green: 0.118, blue: 0.231) : Color(red: 1.0, green: 0.992, blue: 0.969),
+                elevated: isDark ? Color(red: 0.165, green: 0.157, blue: 0.306) : Color(red: 0.922, green: 0.910, blue: 1.0),
+                hairline: isDark ? Color(red: 0.65, green: 0.71, blue: 0.99).opacity(0.18) : Color(red: 0.29, green: 0.29, blue: 0.49).opacity(0.18),
+                border: isDark ? Color(red: 0.51, green: 0.55, blue: 0.97).opacity(0.55) : Color(red: 0.29, green: 0.29, blue: 0.49).opacity(0.42),
+                accent: isDark ? Color(red: 0.55, green: 0.58, blue: 1.0) : Color(red: 0.36, green: 0.36, blue: 0.90),
+                accentSoft: isDark ? Color(red: 0.55, green: 0.58, blue: 1.0).opacity(0.22) : Color(red: 0.36, green: 0.36, blue: 0.90).opacity(0.15),
+                userBubbleStart: Color(red: 0.36, green: 0.36, blue: 0.90),
+                userBubbleEnd: Color(red: 0.48, green: 0.41, blue: 0.94),
+                treeGuide: isDark ? Color(red: 0.55, green: 0.58, blue: 1.0).opacity(0.32) : Color(red: 0.36, green: 0.36, blue: 0.90).opacity(0.30),
+                shadow: isDark ? Color.black.opacity(0.50) : Color(red: 0.18, green: 0.17, blue: 0.33).opacity(0.16),
+                cardRadius: 7,
+                rowRadius: 6,
+                headerGlow: isDark ? Color(red: 0.51, green: 0.55, blue: 0.97).opacity(0.24) : Color(red: 0.49, green: 0.53, blue: 0.84).opacity(0.28),
+                gradientTop: isDark ? Color(red: 0.106, green: 0.102, blue: 0.231) : Color(red: 0.722, green: 0.753, blue: 1.0),
+                gradientMid: isDark ? Color(red: 0.176, green: 0.149, blue: 0.349) : Color(red: 0.906, green: 0.847, blue: 0.969),
+                gradientBottom: isDark ? Color(red: 0.278, green: 0.180, blue: 0.298) : Color(red: 1.0, green: 0.890, blue: 0.827),
+                patternTint: isDark ? Color(red: 0.65, green: 0.71, blue: 0.99).opacity(0.16) : Color(red: 0.29, green: 0.29, blue: 0.49).opacity(0.14),
+                isPixelStyle: true
+            )
+
+        case .cyberNeon:
+            return ThemePalette(
+                theme: theme,
+                visualTheme: visualTheme,
+                isDark: isDark,
+                canvas: isDark ? Color(red: 0.031, green: 0.043, blue: 0.086) : Color(red: 0.933, green: 0.949, blue: 0.976),
+                card: isDark ? Color(red: 0.063, green: 0.086, blue: 0.161).opacity(0.90) : Color.white.opacity(0.93),
+                elevated: isDark ? Color(red: 0.090, green: 0.125, blue: 0.231).opacity(0.92) : Color(red: 0.910, green: 0.941, blue: 0.988),
+                hairline: isDark ? Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.14) : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.08),
+                border: isDark ? Color(red: 0.13, green: 0.83, blue: 0.93).opacity(0.30) : Color(red: 0.02, green: 0.71, blue: 0.83).opacity(0.28),
+                accent: isDark ? Color(red: 0.13, green: 0.83, blue: 0.93) : Color(red: 0.03, green: 0.57, blue: 0.70),
+                accentSoft: isDark ? Color(red: 0.13, green: 0.83, blue: 0.93).opacity(0.18) : Color(red: 0.03, green: 0.57, blue: 0.70).opacity(0.14),
+                userBubbleStart: isDark ? Color(red: 0.02, green: 0.71, blue: 0.83) : Color(red: 0.03, green: 0.57, blue: 0.70),
+                userBubbleEnd: isDark ? Color(red: 0.49, green: 0.23, blue: 0.93) : Color(red: 0.39, green: 0.40, blue: 0.95),
+                treeGuide: isDark ? Color(red: 0.13, green: 0.83, blue: 0.93).opacity(0.30) : Color(red: 0.03, green: 0.57, blue: 0.70).opacity(0.26),
+                shadow: isDark ? Color.black.opacity(0.48) : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.07),
+                cardRadius: min(baseCardRadius, 14),
+                rowRadius: min(baseRowRadius, 12),
+                headerGlow: isDark ? Color(red: 0.00, green: 0.94, blue: 1.0).opacity(0.20) : Color(red: 0.02, green: 0.71, blue: 0.83).opacity(0.22),
+                gradientTop: isDark ? Color(red: 0.027, green: 0.043, blue: 0.094) : Color(red: 0.878, green: 0.969, blue: 0.980),
+                gradientMid: isDark ? Color(red: 0.071, green: 0.090, blue: 0.212) : Color(red: 0.933, green: 0.949, blue: 1.0),
+                gradientBottom: isDark ? Color(red: 0.141, green: 0.063, blue: 0.173) : Color(red: 0.988, green: 0.906, blue: 0.953),
+                patternTint: isDark ? Color(red: 0.13, green: 0.83, blue: 0.93).opacity(0.14) : Color(red: 0.03, green: 0.57, blue: 0.70).opacity(0.12),
+                isPixelStyle: false
+            )
+
+        case .matchaCozy:
+            return ThemePalette(
+                theme: theme,
+                visualTheme: visualTheme,
+                isDark: isDark,
+                canvas: isDark ? Color(red: 0.078, green: 0.090, blue: 0.078) : Color(red: 0.965, green: 0.949, blue: 0.910),
+                card: isDark ? Color(red: 0.114, green: 0.129, blue: 0.114) : Color(red: 1.0, green: 0.992, blue: 0.973),
+                elevated: isDark ? Color(red: 0.145, green: 0.169, blue: 0.145) : Color(red: 0.945, green: 0.925, blue: 0.875),
+                hairline: isDark ? Color.white.opacity(0.08) : Color(red: 0.47, green: 0.40, blue: 0.31).opacity(0.12),
+                border: isDark ? Color(red: 0.53, green: 0.74, blue: 0.54).opacity(0.18) : Color(red: 0.36, green: 0.54, blue: 0.37).opacity(0.18),
+                accent: isDark ? Color(red: 0.49, green: 0.77, blue: 0.51) : Color(red: 0.30, green: 0.49, blue: 0.31),
+                accentSoft: isDark ? Color(red: 0.49, green: 0.77, blue: 0.51).opacity(0.18) : Color(red: 0.30, green: 0.49, blue: 0.31).opacity(0.13),
+                userBubbleStart: isDark ? Color(red: 0.24, green: 0.43, blue: 0.25) : Color(red: 0.30, green: 0.49, blue: 0.31),
+                userBubbleEnd: isDark ? Color(red: 0.32, green: 0.53, blue: 0.34) : Color(red: 0.40, green: 0.60, blue: 0.41),
+                treeGuide: isDark ? Color(red: 0.49, green: 0.77, blue: 0.51).opacity(0.24) : Color(red: 0.30, green: 0.49, blue: 0.31).opacity(0.24),
+                shadow: isDark ? Color.black.opacity(0.36) : Color(red: 0.33, green: 0.27, blue: 0.20).opacity(0.07),
+                cardRadius: baseCardRadius,
+                rowRadius: baseRowRadius,
+                headerGlow: isDark ? Color(red: 0.49, green: 0.72, blue: 0.51).opacity(0.18) : Color(red: 0.36, green: 0.54, blue: 0.37).opacity(0.18),
+                gradientTop: isDark ? Color(red: 0.075, green: 0.094, blue: 0.078) : Color(red: 0.953, green: 0.929, blue: 0.878),
+                gradientMid: isDark ? Color(red: 0.102, green: 0.129, blue: 0.106) : Color(red: 0.973, green: 0.961, blue: 0.925),
+                gradientBottom: isDark ? Color(red: 0.125, green: 0.141, blue: 0.110) : Color(red: 0.910, green: 0.937, blue: 0.894),
+                patternTint: isDark ? Color(red: 0.49, green: 0.77, blue: 0.51).opacity(0.13) : Color(red: 0.36, green: 0.54, blue: 0.37).opacity(0.12),
+                isPixelStyle: false
+            )
+        }
+    }
+
+    private static func resolveClassic(theme: AppUITheme, isDark: Bool) -> ThemePalette {
         switch theme {
         case .modularCards:
             return ThemePalette(
                 theme: theme,
+                visualTheme: .classic,
                 isDark: isDark,
                 canvas: isDark ? Color(red: 0.055, green: 0.063, blue: 0.082) : Color(red: 0.953, green: 0.961, blue: 0.976),
                 card: isDark ? Color(red: 0.102, green: 0.114, blue: 0.145) : Color.white,
@@ -116,12 +431,19 @@ struct ThemePalette: Sendable {
                 treeGuide: isDark ? Color.white.opacity(0.14) : Color.indigo.opacity(0.2),
                 shadow: isDark ? Color.black.opacity(0.32) : Color.black.opacity(0.045),
                 cardRadius: 18,
-                rowRadius: 14
+                rowRadius: 14,
+                headerGlow: .clear,
+                gradientTop: isDark ? Color(red: 0.055, green: 0.063, blue: 0.082) : Color(red: 0.94, green: 0.95, blue: 0.98),
+                gradientMid: isDark ? Color(red: 0.075, green: 0.085, blue: 0.12) : Color(red: 0.96, green: 0.97, blue: 0.99),
+                gradientBottom: isDark ? Color(red: 0.06, green: 0.08, blue: 0.14) : Color(red: 0.93, green: 0.95, blue: 0.99),
+                patternTint: isDark ? Color.white.opacity(0.08) : Color.indigo.opacity(0.10),
+                isPixelStyle: false
             )
 
         case .workspaceBento:
             return ThemePalette(
                 theme: theme,
+                visualTheme: .classic,
                 isDark: isDark,
                 canvas: isDark ? Color(red: 0.067, green: 0.071, blue: 0.086) : Color(red: 0.969, green: 0.965, blue: 0.949),
                 card: isDark ? Color(red: 0.114, green: 0.122, blue: 0.149) : Color.white,
@@ -135,12 +457,19 @@ struct ThemePalette: Sendable {
                 treeGuide: isDark ? Color.white.opacity(0.14) : Color.indigo.opacity(0.2),
                 shadow: isDark ? Color.black.opacity(0.30) : Color(red: 0.16, green: 0.14, blue: 0.10).opacity(0.055),
                 cardRadius: 16,
-                rowRadius: 15
+                rowRadius: 15,
+                headerGlow: .clear,
+                gradientTop: isDark ? Color(red: 0.067, green: 0.071, blue: 0.086) : Color(red: 0.969, green: 0.965, blue: 0.949),
+                gradientMid: isDark ? Color(red: 0.086, green: 0.090, blue: 0.114) : Color(red: 0.980, green: 0.976, blue: 0.961),
+                gradientBottom: isDark ? Color(red: 0.075, green: 0.086, blue: 0.125) : Color(red: 0.945, green: 0.941, blue: 0.922),
+                patternTint: isDark ? Color.white.opacity(0.08) : Color.indigo.opacity(0.10),
+                isPixelStyle: false
             )
 
         case .ideTree:
             return ThemePalette(
                 theme: theme,
+                visualTheme: .classic,
                 isDark: isDark,
                 canvas: isDark ? Color(red: 0.051, green: 0.059, blue: 0.078) : Color(red: 0.941, green: 0.953, blue: 0.973),
                 card: isDark ? Color(red: 0.086, green: 0.098, blue: 0.133) : Color.white,
@@ -154,7 +483,13 @@ struct ThemePalette: Sendable {
                 treeGuide: isDark ? Color(red: 0.21, green: 0.25, blue: 0.36) : Color(red: 0.357, green: 0.369, blue: 0.957).opacity(0.28),
                 shadow: isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.04),
                 cardRadius: 12,
-                rowRadius: 12
+                rowRadius: 12,
+                headerGlow: .clear,
+                gradientTop: isDark ? Color(red: 0.051, green: 0.059, blue: 0.078) : Color(red: 0.941, green: 0.953, blue: 0.973),
+                gradientMid: isDark ? Color(red: 0.067, green: 0.078, blue: 0.110) : Color(red: 0.961, green: 0.969, blue: 0.988),
+                gradientBottom: isDark ? Color(red: 0.059, green: 0.071, blue: 0.118) : Color(red: 0.914, green: 0.929, blue: 0.961),
+                patternTint: isDark ? Color.white.opacity(0.08) : Color.indigo.opacity(0.10),
+                isPixelStyle: false
             )
         }
     }
@@ -207,6 +542,14 @@ private struct AppAppearanceModeKey: EnvironmentKey {
     static let defaultValue: AppAppearanceMode = .system
 }
 
+private struct AppVisualThemeKey: EnvironmentKey {
+    static let defaultValue: AppVisualTheme = .classic
+}
+
+private struct AmbientEffectsEnabledKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
 extension EnvironmentValues {
     var appUITheme: AppUITheme {
         get { self[AppUIThemeKey.self] }
@@ -217,12 +560,24 @@ extension EnvironmentValues {
         get { self[AppAppearanceModeKey.self] }
         set { self[AppAppearanceModeKey.self] = newValue }
     }
+
+    var appVisualTheme: AppVisualTheme {
+        get { self[AppVisualThemeKey.self] }
+        set { self[AppVisualThemeKey.self] = newValue }
+    }
+
+    var ambientEffectsEnabled: Bool {
+        get { self[AmbientEffectsEnabledKey.self] }
+        set { self[AmbientEffectsEnabledKey.self] = newValue }
+    }
 }
 
 // MARK: - Theme Storage Keys
 
 enum ThemeStorageKeys {
     static let uiTheme = "appUITheme"
+    static let visualTheme = "appVisualTheme"
+    static let ambientEffectsEnabled = "appAmbientEffectsEnabled"
     static let appearanceMode = "appAppearanceMode"
     static let userBubbleStyle = "chatUserBubbleStyle"
     static let assistantBubbleStyle = "chatAssistantBubbleStyle"
@@ -234,10 +589,11 @@ struct ThemePreviewOptionCard: View {
     let theme: AppUITheme
     let isSelected: Bool
     let previewScheme: ColorScheme
+    var visualTheme: AppVisualTheme = .classic
     let onSelect: () -> Void
 
     private var palette: ThemePalette {
-        ThemePalette.resolve(theme: theme, colorScheme: previewScheme)
+        ThemePalette.resolve(theme: theme, visualTheme: visualTheme, colorScheme: previewScheme)
     }
 
     var body: some View {
