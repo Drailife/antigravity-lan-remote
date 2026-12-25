@@ -622,6 +622,7 @@ export class Conversations {
   }
   async refresh(id) {
     if (!id || id.startsWith('codex:')) await this.codex?.refreshProjects();
+    if (!id) await this.codex?.refreshDesktopTurns();
     if (id?.startsWith('codex:')) return this.codex?.loadHistory(id);
     if (id?.startsWith('dsh:') || id?.startsWith('claude:')) return;
     const projectNames = new Map();

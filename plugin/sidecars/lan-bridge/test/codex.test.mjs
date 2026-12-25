@@ -264,6 +264,9 @@ function harness(t, extra = {}) {
       input, args, cwd: process.cwd(), home: process.env.CODEX_HOME
     }) + '\\n');
     if (input === 'early') fail();
+    if (input === 'already-active') {
+      console.error('remote thread already has an active turn'); process.exit(1);
+    }
     if (input === 'writer-lock') {
       setTimeout(() => { console.error('thread already has an active writer'); process.exit(1); }, 220);
       return;
@@ -616,6 +619,7 @@ test('桌面恢复等待真实线程事件，迟到的写入锁错误不得返�
   writeFileSync(path, jsonl(meta(raw,{source:'vscode'}),user,done));
   c.scan();
   c.codex.hasDaemonSocket = () => true;
+  c.codex.runProjectSession = async () => new Map([[id, null]]);
   const res = await request(messages,{text:'writer-lock'});
   error(res,409,'CODEX_WRITER_BUSY');
   assert.equal(calls().length,1);
@@ -769,4 +773,79 @@ test('按回答分支只接受本会话已完成的轮次，并校验新分支�
   await assert.rejects(c.codex.openDesktopSession(id,'forkAt','first'));
   last = 'first';
   assert.equal((await c.codex.openDesktopSession(id,'forkAt','first')).id,'codex:branch_1234');
+});
+
+test('重启后恢复超过五分钟无日志的桌面轮次，防止重复启动并识别结束', async t => {
+  const { options, path, events } = fixture(t);
+  const c = new Codex({ ...options, codexBin: process.execPath });
+  t.after(() => c.close());
+  writeFileSync(path, jsonl(meta(raw, { source: 'vscode' }), user, event('task_started', { turn_id: 'old' })));
+  const past = new Date(Date.now() - 7200000);
+  utimesSync(path, past, past);
+  c.hasDaemonSocket = () => true;
+  let active = true;
+  c.runProjectSession = async steps => {
+    let current = steps.next();
+    while (!current.done) {
+      const { method, params } = current.value;
+      if (method === 'thread/loaded/list') current = steps.next({ data: [raw] });
+      else if (method === 'thread/read') {
+        assert.equal(params.threadId, raw);
+        assert.equal(params.includeTurns, false);
+        current = steps.next({ thread: { id: raw, status: { type: active ? 'active' : 'idle' } } });
+      } else {
+        assert.equal(method, 'thread/turns/list');
+        assert.equal(params.itemsView, 'notLoaded');
+        current = steps.next({ data: [{ id: 'live', status: 'inProgress' }] });
+      }
+    }
+    return current.value;
+  };
+  c.scan();
+  assert.equal(c.summaries.get(id).runState, 'running');
+  await c.refreshDesktopTurns();
+  c.scan();
+  assert.equal(c.summaries.get(id).codexTurnId, 'live');
+  c.update(id, { runState: 'idle', codexTurnId: undefined });
+  c.launch = () => assert.fail('不能重复执行');
+  await assert.rejects(c.sendMessage(id, '继续'), { code: 'CONVERSATION_BUSY' });
+  assert.equal(c.summaries.get(id).runState, 'running');
+  active = false;
+  await c.syncDesktopTurns(id);
+  c.scan();
+  assert.equal(c.summaries.get(id).runState, 'idle');
+  assert.equal(c.summaries.get(id).codexTurnId, undefined);
+  assert.ok(!events.some(e => e.type === 'task.stopped'));
+});
+
+test('桌面轮次查询失败或延迟时不会覆盖已收到的结束事件', async t => {
+  const { options, path } = fixture(t);
+  const c = new Codex(options);
+  t.after(() => c.close());
+  writeFileSync(path, jsonl(meta(raw, {source:'vscode'}), user, event('task_started',{turn_id:'first'})));
+  c.scan();
+  c.runProjectSession = async () => { throw Error('offline'); };
+  await c.syncDesktopTurns(id);
+  assert.equal(c.summaries.get(id).runState, 'running');
+  c.runProjectSession = async () => {
+    appendFileSync(path,jsonl(done));
+    c.scan();
+    return new Map([[id,'first']]);
+  };
+  await c.syncDesktopTurns(id);
+  assert.equal(c.summaries.get(id).runState,'idle');
+});
+
+test('发送前后发生轮次竞争时保留正在执行状态，不误报任务失败', async t => {
+  const { request, path, c, events } = harness(t);
+  writeFileSync(path, jsonl(meta(raw,{source:'vscode'}),user,done));
+  c.scan();
+  c.codex.hasDaemonSocket = () => true;
+  let checks = 0;
+  c.codex.runProjectSession = async () => new Map([[id, ++checks === 1 ? null : 'live']]);
+  const res = await request(messages,{text:'already-active'});
+  error(res,409,'CONVERSATION_BUSY');
+  assert.equal(c.codex.summaries.get(id).runState,'running');
+  assert.equal(c.codex.summaries.get(id).codexTurnId,'live');
+  assert.ok(!events.some(e => e.type === 'task.stopped'));
 });

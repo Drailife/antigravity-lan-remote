@@ -19,11 +19,11 @@ export function openDesktopThread(socketPath, threadId, fork, proxyBin) {
 }
 
 // 项目操作在同一个官方连接内依次执行，先核实新线程，再发送首条消息。
-export function projectSession(socketPath, proxyBin, steps) {
-  return control(socketPath, null, null, null, proxyBin, false, null, steps);
+export function projectSession(socketPath, proxyBin, steps, timeoutMs) {
+  return control(socketPath, null, null, null, proxyBin, false, null, steps, timeoutMs);
 }
 
-function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping, threadMethod, steps) {
+function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping, threadMethod, steps, sessionTimeout = 40000) {
   return new Promise((resolve, reject) => {
     const key = randomBytes(16).toString('base64');
     const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
@@ -45,7 +45,7 @@ function control(socketPath, threadId, expectedTurnId, text, proxyBin, stopping,
     let socket, finished = false;
     let poll;
     // Windows 桌面服务可能已创建分支，经过十多秒才通过 CLI 代理返回 ID。
-    const timeoutMs = steps ? 40000 : stopping ? 5000 : threadMethod && proxyBin ? 30000 : 10000;
+    const timeoutMs = steps ? sessionTimeout : stopping ? 5000 : threadMethod && proxyBin ? 30000 : 10000;
     const timedOut = steps ? '桌面请求超时，请刷新列表确认结果后再重试'
       : threadMethod ? '连接超时，请先刷新会话列表确认结果'
       : stopping ? '未确认中断，请刷新会话，新消息未发送' : '引导请求超时，请先核对会话再重试';

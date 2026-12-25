@@ -322,6 +322,45 @@ export function* forkAtAnswer(threadId, lastTurnId) {
   return thread.id;
 }
 
+// Never resume a thread just to inspect it. A saved inProgress turn alone may
+// belong to a previous daemon, so check the live thread status first.
+function* desktopTurns(ids, single) {
+  const states = new Map();
+  let loaded;
+  if (!single) {
+    loaded = new Set();
+    let cursor;
+    const seen = new Set();
+    do {
+      const page = yield { method: 'thread/loaded/list', params: { cursor } };
+      if (!Array.isArray(page?.data)) throw invalid('无法读取桌面线程列表');
+      for (const raw of page.data) loaded.add(raw);
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw invalid('线程分页异常');
+      seen.add(cursor);
+    } while (cursor);
+  }
+  for (const id of ids) {
+    const threadId = id.slice(6);
+    if (loaded && !loaded.has(threadId)) {
+      states.set(id, null);
+      continue;
+    }
+    const { thread } = yield { method: 'thread/read', params: { threadId, includeTurns: false } };
+    if (thread?.id !== threadId) continue;
+    if (['idle', 'notLoaded'].includes(thread.status?.type)) states.set(id, null);
+    if (thread.status?.type !== 'active') continue;
+    const { data } = yield { method: 'thread/turns/list', params: { threadId, limit: 1, itemsView: 'notLoaded' } };
+    const turn = data?.[0];
+    if (turn?.status === 'inProgress' && turn.id) states.set(id, turn.id);
+  }
+  return states;
+}
+
+function desktopBusy() {
+  return new BridgeError(409, 'CONVERSATION_BUSY', '此会话仍在执行，消息未发送。请使用引导或等待任务完成。');
+}
+
 export class Codex {
   constructor(options) {
     this.dir = resolve(options.codexDir ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'));
@@ -710,7 +749,8 @@ export class Codex {
     const raw = id.slice(6);
     const title = this.titles.get(raw);
     const prev = this.summaries.get(id);
-    if (this.initialScan && tail.state === 'running' && !this.activeRuns.has(id)
+    const isDesktop = originator === 'Codex Desktop' || source === 'vscode';
+    if (this.initialScan && !(isDesktop && tail.turnId && this.hasDaemonSocket()) && tail.state === 'running' && !this.activeRuns.has(id)
         && Date.now() - st.mtimeMs > this.staleRunningMs) tail.state = 'idle';
     const isInternalCollab =
       this.collabIds.has(raw) ||
@@ -727,7 +767,6 @@ export class Codex {
     }
     if (this.indexOnly.delete(id)) this.transcripts.delete(id);
     tail.filtered = false;
-    const isDesktop = originator === 'Codex Desktop' || source === 'vscode';
     if (isDesktop) this.desktopIds.add(id);
     // Only new lifecycle records can override a state set by spawn/close.
     const lifecycleChanged = tail.state !== undefined;
@@ -752,7 +791,8 @@ export class Codex {
     const cleanFirstUser = effectiveFirstUser ? (stripWorkDirPrefix(effectiveFirstUser) || effectiveFirstUser) : undefined;
     const summary = this.update(id, {
       title: cleanTitle || prev?.title || (tail.forkedFrom ? '分支 · ' + (this.titles.get(tail.forkedFrom) || cleanFirstUser || 'Codex') : '') || cleanFirstUser || firstLine(latestMergedText ?? '') || id,
-      codexTurnId: isDesktop || this.desktopIds.has(id) ? tail.turnId : undefined,
+      codexTurnId: isDesktop || this.desktopIds.has(id)
+        ? (lifecycleChanged || !prev ? tail.turnId : prev.codexTurnId) : undefined,
       projectPath: tail.overrideCwd || tail.cwd || prev?.projectPath || '',
       lastMessagePreview: latestMergedText?.slice(0, 240) ?? prev?.lastMessagePreview ?? '',
       runState: state,
@@ -786,10 +826,39 @@ export class Codex {
     }
   }
 
-  runProjectSession(steps) {
+  refreshDesktopTurns() {
+    if (this.turnRefresh) return this.turnRefresh;
+    if (this.closed || Date.now() < (this.nextTurnCheck ?? 0) || !this.hasDaemonSocket()) return;
+    this.nextTurnCheck = Date.now() + 15000;
+    this.turnRefresh = this.syncDesktopTurns().finally(() => { this.turnRefresh = null; });
+    return this.turnRefresh;
+  }
+
+  async syncDesktopTurns(single) {
+    const before = new Map();
+    for (const id of single ? [single] : this.desktopIds) {
+      const row = this.summaries.get(id);
+      if (row && !this.activeRuns.has(id) && row.runState !== 'cancelling') before.set(id, row);
+    }
+    if (!before.size || this.closed) return;
+    let states;
+    try {
+      states = await this.runProjectSession(desktopTurns(before.keys(), single), 5000);
+    } catch { return; } // Old or offline daemon: keep the last known state.
+    if (this.closed) return;
+    for (const [id, turn] of states) {
+      const row = this.summaries.get(id), prior = before.get(id);
+      if (!row || this.activeRuns.has(id) || row.runState !== prior.runState ||
+          row.codexTurnId !== prior.codexTurnId || row.updatedAt !== prior.updatedAt) continue;
+      if (turn) this.update(id, { runState: 'running', codexTurnId: turn });
+      else if (row.codexTurnId || (single && row.runState === 'running')) this.update(id, { runState: 'idle', codexTurnId: undefined });
+    }
+  }
+
+  runProjectSession(steps, timeoutMs) {
     if (this.closed || !this.hasDaemonSocket()) throw unavailable();
     return projectSession(join(this.dir, 'app-server-control', 'app-server-control.sock'),
-      process.platform === 'win32' ? this.bin : undefined, steps);
+      process.platform === 'win32' ? this.bin : undefined, steps, timeoutMs);
   }
 
   listDesktopProjects() {
@@ -888,6 +957,10 @@ export class Codex {
     if (this.desktopIds.has(id) && !this.hasDaemonSocket())
       throw new BridgeError(503, 'CODEX_DESKTOP_UNAVAILABLE', '无法连接此电脑的 Codex 桌面服务，消息未发送；请检查桌面服务连接');
     if (this.desktopIds.has(id) && this.bin && !this.closed) {
+      await this.syncDesktopTurns(id);
+      const current = this.summaries.get(id);
+      if (this.closed || !current || !this.desktopIds.has(id)) throw unavailable();
+      if (this.activeRuns.has(id) || current.runState !== 'idle' || current.codexTurnId) throw desktopBusy();
       const remoteArgs = [
         'exec', '--remote', 'unix://', '--json', '--color', 'never',
         ...modelArgs(this.dir, model, true), 'resume', raw, '-',
@@ -1065,6 +1138,15 @@ export class Codex {
       child.once('close', (code, signal) => {
         clearTimeout(timeout);
         this.children.delete(child);
+        // Another client may have started a turn between the check and CLI launch.
+        if (desktopResume && /already has an active turn/i.test(stderr)) {
+          if (this.activeRuns.get(id) === run) {
+            this.activeRuns.delete(id);
+            void this.syncDesktopTurns(id);
+          }
+          doneReject(desktopBusy());
+          return;
+        }
         const locked = desktopResume && /already has an active writer/i.test(stderr);
         const error = locked ? '桌面独占此会话，请在右上角选择分支续聊' :
           redact(stderr.trim() || 'Codex exited: ' + (signal ?? code)).slice(0, 500);

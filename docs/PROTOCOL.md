@@ -352,3 +352,7 @@ iOS 默认同步最近一个月，支持最近三个月、半年、一年或全�
 
 - `GET /api/v1/git/log?path=<dir>&limit=30&skip=0`：仅允许读取允许工作区目录内的只读 Git 历史，返回 `{ isGitRepo, repoRoot, name, branch, dirtyCount, commits: [{ hash, shortHash, author, date, subject, refs }], hasMore }`；非 Git 目录返回 `isGitRepo: false`。
 - `GET /api/v1/git/commit?path=<dir>&hash=<sha>`：校验十六进制提交哈希并返回 `{ hash, shortHash, author, date, subject, body, files: [{ path, additions, deletions, binary }], totalAdditions, totalDeletions, diff, diffTruncated }`；自动屏蔽 `.env`、证书私钥等敏感文件的 diff 内容，且差异文本默认截断在 120 KB 以内。
+
+### Codex 桌面运行状态恢复
+
+桥接启动和后台刷新时通过本地桌面服务查询已加载线程、活动状态及当前轮次。长时间没有日志更新的桌面任务仍可恢复为 running。普通续聊前会再次核对目标线程，若已有活动轮次则返回 HTTP 409（CONVERSATION_BUSY），保留手机草稿，不自动重发或中断原任务。引导优先使用已核实的 codexTurnId。
