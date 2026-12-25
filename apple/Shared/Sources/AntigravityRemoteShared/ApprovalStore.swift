@@ -763,6 +763,20 @@ private func mergeTranscript(existing: [TranscriptItem], incoming: [TranscriptIt
         return result
     }
 
+    public func fetchGitLog(path: String, limit: Int = 30, skip: Int = 0) async throws -> GitLogResponse {
+        guard let bridge = client else { throw BridgeClientError.network("未连接到电脑") }
+        let result = try await bridge.fetchGitLog(path: path, limit: limit, skip: skip)
+        guard client === bridge else { throw CancellationError() }
+        return result
+    }
+
+    public func fetchGitCommitDetail(path: String, hash: String) async throws -> GitCommitDetail {
+        guard let bridge = client else { throw BridgeClientError.network("未连接到电脑") }
+        let result = try await bridge.fetchGitCommitDetail(path: path, hash: hash)
+        guard client === bridge else { throw CancellationError() }
+        return result
+    }
+
     public func openDesktopSession(id: String, fork: Bool, turnId: String? = nil) async -> ConversationSummary? {
         guard let bridge = client else { return nil }
         var target: ConversationSummary?

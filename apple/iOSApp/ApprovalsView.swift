@@ -3,9 +3,16 @@ import AntigravityRemoteShared
 
 struct ApprovalsView: View {
     @Bindable var store: ApprovalStore
+    @Binding var selectedTab: Int
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showHistory = false
     @State private var denyingApproval: ApprovalRequest?
     @State private var denyReason = ""
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     var body: some View {
         NavigationStack {
@@ -102,6 +109,16 @@ struct ApprovalsView: View {
                         }
                     }
                 }
+            }
+            .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, 76, for: .scrollContent)
+            .background(palette.canvas.ignoresSafeArea())
+            .overlay(alignment: .bottom) {
+                SlimFloatingTabBar(
+                    selectedTab: $selectedTab,
+                    pendingCount: store.pendingApprovals.count + store.pendingQuestions.count,
+                    palette: palette
+                )
             }
             .toolbar(.hidden, for: .navigationBar)
             .refreshable {
@@ -208,7 +225,13 @@ struct ApprovalCardView: View {
     let onDenyTap: () -> Void
     let onDefer: () -> Void
 
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showFullArgs = false
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -242,7 +265,11 @@ struct ApprovalCardView: View {
                     .font(.footnote.monospaced())
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(palette.border, lineWidth: 0.7)
+                    )
 
                 ProgressView(value: progress)
                     .tint(remaining < 20 ? .red : riskColor)

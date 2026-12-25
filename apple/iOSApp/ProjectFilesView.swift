@@ -23,18 +23,33 @@ private func iconForFile(_ name: String) -> (symbol: String, color: Color) {
     }
 }
 
+enum ProjectBrowserTab: String, CaseIterable, Identifiable {
+    case files
+    case git
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .files: "项目文件"
+        case .git: "Git 提交"
+        }
+    }
+}
+
 struct ProjectFilesSheet: View {
     @Bindable var store: ApprovalStore
     let initialPath: String?
+    var initialTab: ProjectBrowserTab = .files
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Group {
                 if let initialPath, !initialPath.isEmpty {
-                    ProjectDirectoryView(store: store, directoryPath: initialPath)
+                    ProjectBrowserView(store: store, directoryPath: initialPath, initialTab: initialTab)
                 } else {
-                    ProjectWorkspaceListView(store: store)
+                    ProjectWorkspaceListView(store: store, initialTab: initialTab)
                 }
             }
             .toolbar {
@@ -46,9 +61,61 @@ struct ProjectFilesSheet: View {
     }
 }
 
+struct ProjectBrowserView: View {
+    @Bindable var store: ApprovalStore
+    let directoryPath: String
+    @State private var activeTab: ProjectBrowserTab
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(store: ApprovalStore, directoryPath: String, initialTab: ProjectBrowserTab = .files) {
+        self.store = store
+        self.directoryPath = directoryPath
+        _activeTab = State(initialValue: initialTab)
+    }
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("查看模式", selection: $activeTab) {
+                ForEach(ProjectBrowserTab.allCases) { tab in
+                    Text(tab.label).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(palette.canvas)
+
+            if activeTab == .files {
+                ProjectDirectoryView(store: store, directoryPath: directoryPath)
+            } else {
+                GitHistoryView(store: store, directoryPath: directoryPath)
+            }
+        }
+        .navigationTitle(URL(fileURLWithPath: directoryPath).lastPathComponent)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 private struct ProjectWorkspaceListView: View {
     @Bindable var store: ApprovalStore
+    @State private var selectedTab: ProjectBrowserTab
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var searchText = ""
+
+    init(store: ApprovalStore, initialTab: ProjectBrowserTab = .files) {
+        self.store = store
+        _selectedTab = State(initialValue: initialTab)
+    }
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     private var workspaces: [WorkspaceFolder] {
         let base: [WorkspaceFolder]
@@ -74,15 +141,31 @@ private struct ProjectWorkspaceListView: View {
     var body: some View {
         List {
             Section {
+                Picker("打开方式", selection: $selectedTab) {
+                    ForEach(ProjectBrowserTab.allCases) { tab in
+                        Text(tab.label).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
+            }
+
+            Section {
                 ForEach(workspaces) { ws in
                     NavigationLink {
-                        ProjectDirectoryView(store: store, directoryPath: ws.path)
+                        ProjectBrowserView(store: store, directoryPath: ws.path, initialTab: selectedTab)
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "folder.fill")
-                                .font(.title3)
-                                .foregroundStyle(.indigo)
-                                .frame(width: 26)
+                        HStack(spacing: 11) {
+                            let accent = palette.folderAccent(for: ws.path)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(accent.opacity(palette.isDark ? 0.20 : 0.14))
+                                    .frame(width: 32, height: 32)
+                                Image(systemName: uiTheme == .ideTree ? "folder" : "folder.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(accent)
+                            }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(ws.name)
                                     .font(.subheadline.weight(.semibold))
@@ -93,7 +176,7 @@ private struct ProjectWorkspaceListView: View {
                                     .truncationMode(.middle)
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 3)
                     }
                 }
             } header: {
@@ -102,7 +185,9 @@ private struct ProjectWorkspaceListView: View {
                 Text("为节省流量，仅支持查看 ≤ 5 MB 的纯文本/代码文件与 ≤ 10 MB 的图片，敏感凭证与二进制文件已自动屏蔽。")
             }
         }
-        .navigationTitle("项目文件")
+        .scrollContentBackground(.hidden)
+        .background(palette.canvas.ignoresSafeArea())
+        .navigationTitle(selectedTab == .git ? "Git 提交记录" : "项目文件")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索项目目录…")
         .task {
@@ -117,10 +202,16 @@ struct ProjectDirectoryView: View {
     @Bindable var store: ApprovalStore
     let directoryPath: String
 
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var listing: ProjectDirectoryListing?
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var searchText = ""
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     private var filteredEntries: [ProjectFileEntry] {
         let all = listing?.entries ?? []
@@ -155,9 +246,14 @@ struct ProjectDirectoryView: View {
                                         ProjectDirectoryView(store: store, directoryPath: entry.path)
                                     } label: {
                                         HStack(spacing: 10) {
-                                            Image(systemName: "folder.fill")
-                                                .foregroundStyle(.blue)
-                                                .frame(width: 22)
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(palette.accent.opacity(palette.isDark ? 0.20 : 0.13))
+                                                    .frame(width: 26, height: 26)
+                                                Image(systemName: uiTheme == .ideTree ? "folder" : "folder.fill")
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundStyle(palette.accent)
+                                            }
                                             Text(entry.name)
                                                 .font(.subheadline.weight(.medium))
                                                 .lineLimit(1)
@@ -195,6 +291,8 @@ struct ProjectDirectoryView: View {
                         }
                     }
                 }
+                .scrollContentBackground(.hidden)
+                .background(palette.canvas.ignoresSafeArea())
                 .refreshable {
                     await load()
                 }
@@ -263,6 +361,8 @@ private struct ProjectTextFileViewer: View {
     let filePath: String
     let fileName: String
 
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var file: ProjectTextFile?
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -270,6 +370,10 @@ private struct ProjectTextFileViewer: View {
     @State private var showLineNumbers = true
     @State private var searchQuery = ""
     @State private var copied = false
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     private var indexedLines: [(num: Int, text: String)] {
         guard let content = file?.content else { return [] }
@@ -309,7 +413,7 @@ private struct ProjectTextFileViewer: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
-                    .background(Color(.secondarySystemGroupedBackground))
+                    .background(palette.elevated)
                     Divider()
 
                     if indexedLines.isEmpty {
@@ -331,7 +435,7 @@ private struct ProjectTextFileViewer: View {
                         }
                     }
                 }
-                .background(Color(.systemGroupedBackground))
+                .background(palette.canvas)
             }
         }
         .navigationTitle(fileName)

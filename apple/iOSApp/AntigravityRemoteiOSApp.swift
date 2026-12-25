@@ -70,27 +70,49 @@ struct RootTabView: View {
     @Bindable var discovery: BonjourDiscovery
     var watchBridge: PhoneWatchBridge
     @State private var selectedTab = 0
+    @AppStorage(ThemeStorageKeys.uiTheme) private var uiThemeRaw = AppUITheme.modularCards.rawValue
+    @AppStorage(ThemeStorageKeys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.system.rawValue
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    private var uiTheme: AppUITheme {
+        AppUITheme(rawValue: uiThemeRaw) ?? .modularCards
+    }
+
+    private var appearanceMode: AppAppearanceMode {
+        AppAppearanceMode(rawValue: appearanceModeRaw) ?? .system
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        appearanceMode.colorScheme ?? systemColorScheme
+    }
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: effectiveColorScheme)
+    }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        ZStack {
             ConversationsView(store: store, draftStore: draftStore, selectedTab: $selectedTab)
-                .tabItem {
-                    Label("会话", systemImage: "bubble.left.and.bubble.right")
-                }
-                .tag(0)
+                .opacity(selectedTab == 0 ? 1 : 0)
+                .allowsHitTesting(selectedTab == 0)
+                .zIndex(selectedTab == 0 ? 1 : 0)
+                .accessibilityHidden(selectedTab != 0)
 
-            ApprovalsView(store: store)
-                .tabItem {
-                    Label("待处理", systemImage: "checkmark.shield")
-                }
-                .badge(store.pendingApprovals.count + store.pendingQuestions.count)
-                .tag(1)
+            ApprovalsView(store: store, selectedTab: $selectedTab)
+                .opacity(selectedTab == 1 ? 1 : 0)
+                .allowsHitTesting(selectedTab == 1)
+                .zIndex(selectedTab == 1 ? 1 : 0)
+                .accessibilityHidden(selectedTab != 1)
 
-            SettingsView(store: store, discovery: discovery, watchBridge: watchBridge)
-                .tabItem {
-                    Label("设置", systemImage: "gearshape")
-                }
-                .tag(2)
+            SettingsView(store: store, discovery: discovery, watchBridge: watchBridge, selectedTab: $selectedTab)
+                .opacity(selectedTab == 2 ? 1 : 0)
+                .allowsHitTesting(selectedTab == 2)
+                .zIndex(selectedTab == 2 ? 1 : 0)
+                .accessibilityHidden(selectedTab != 2)
         }
+        .tint(palette.accent)
+        .environment(\.appUITheme, uiTheme)
+        .environment(\.appAppearanceMode, appearanceMode)
+        .preferredColorScheme(appearanceMode.colorScheme)
     }
 }

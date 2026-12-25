@@ -195,16 +195,28 @@ struct ConversationsView: View {
     @Bindable var draftStore: ChatDraftStore
     @Binding var selectedTab: Int
 
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
+
     @State private var filter: ProviderFilter = .all
     @State private var searchText = ""
     @AppStorage("groupByFolder") private var groupByFolder = true
     @AppStorage("pinnedConversationIds") private var pinnedIdsRaw = ""
     @AppStorage("collapsedFolderIds") private var collapsedFoldersRaw = ""
     @State private var showNewConversationSheet = false
+    @State private var newConversationInitialCwd: String?
     @State private var showProjectFilesSheet = false
+    @State private var projectFilesInitialPath: String?
+    @State private var projectFilesInitialTab: ProjectBrowserTab = .files
     @State private var quotaSheetTab: QuotaProviderTab?
     @State private var navigatedConversation: ConversationSummary?
     @State private var pendingDeleteConversation: ConversationSummary?
+    @State private var selectedBentoFolderId: String?
+    @State private var showAllBentoFolders = false
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     private var pinnedIds: Set<String> { decodeIdSet(pinnedIdsRaw) }
     private var collapsedFolders: Set<String> {
@@ -213,6 +225,18 @@ struct ConversationsView: View {
 
     private var pendingActionCount: Int {
         store.pendingApprovals.count + store.pendingQuestions.count
+    }
+
+    private var filterOptions: [ThemedProviderFilterOption] {
+        ([ProviderFilter.all] + store.agents.enabled.compactMap { ProviderFilter(rawValue: $0.rawValue) })
+            .map { ThemedProviderFilterOption(id: $0.rawValue, label: $0.label) }
+    }
+
+    private var filterIdBinding: Binding<String> {
+        Binding(
+            get: { filter.rawValue },
+            set: { filter = ProviderFilter(rawValue: $0) ?? .all }
+        )
     }
 
     private var filteredConversations: [ConversationSummary] {
@@ -255,91 +279,191 @@ struct ConversationsView: View {
         ConversationGroup.grouped(unpinnedConversations)
     }
 
+    private var activeBentoGroup: ConversationGroup? {
+        guard let selectedBentoFolderId else { return nil }
+        return folderGroups.first(where: { $0.id == selectedBentoFolderId })
+    }
+
+    private var bentoStreamConversations: [ConversationSummary] {
+        if let group = activeBentoGroup {
+            return group.conversations
+        }
+        return unpinnedConversations
+    }
+
+    private func openNewConversation(initialCwd: String? = nil) {
+        newConversationInitialCwd = initialCwd
+        showNewConversationSheet = true
+    }
+
+    private func openProjectFiles(initialPath: String? = nil, tab: ProjectBrowserTab = .files) {
+        projectFilesInitialPath = initialPath
+        projectFilesInitialTab = tab
+        showProjectFilesSheet = true
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                // Pending Shortcut + Separated Compact Quota + Provider Filter
-                Section {
-                    ConversationsTopControls(
-                        store: store,
-                        filter: $filter,
-                        selectedTab: $selectedTab,
-                        onOpenQuota: { tab in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: uiTheme == .ideTree ? 12 : 14) {
+                    if pendingActionCount > 0 {
+                        ThemedPendingActionBanner(count: pendingActionCount, palette: palette) {
+                            selectedTab = 1
+                        }
+                    }
+
+                    if store.activeProfile != nil {
+                        ThemedTopTelemetryBar(store: store, palette: palette) { tab in
                             quotaSheetTab = tab
                             if store.quotaUsage == nil {
                                 Task { await store.refreshQuota() }
                             }
                         }
-                    )
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                    .listRowBackground(Color.clear)
-                }
-
-                if filteredConversations.isEmpty {
-                    let emptyTitle: String = if !searchText.isEmpty {
-                        "没有匹配的会话"
-                    } else {
-                        switch filter {
-                        case .codex: "暂无 Codex 会话"
-                        case .claude: "暂无 Claude Code 会话"
-                        case .deepseek: "暂无 DeepSeek 会话"
-                        default: "暂无活跃会话"
-                        }
-                    }
-                    ContentUnavailableView(
-                        emptyTitle,
-                        systemImage: searchText.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass",
-                        description: Text(searchText.isEmpty
-                                          ? "连接电脑后会自动同步已启用的 Agent 会话，或点击右上角 + 发起新任务。"
-                                          : "换个关键词试试，或清空搜索条件。")
-                    )
-                } else {
-                    if !pinnedConversations.isEmpty {
-                        Section {
-                            ForEach(pinnedConversations) { conv in
-                                conversationLinkRow(conv, showFolder: true, isPinned: true)
-                            }
-                        } header: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "pin.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.indigo)
-                                Text("已置顶")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(.primary)
-                                    .textCase(nil)
-                            }
-                        }
                     }
 
-                    if groupByFolder {
-                        let collapsed = collapsedFolders
-                        ForEach(folderGroups) { group in
-                            let rows = collapsed.contains(group.id) ? [] : group.conversations
-                            Section {
-                                ForEach(rows) { conv in
-                                    conversationLinkRow(conv, showFolder: false, isPinned: false)
-                                }
-                            } header: {
-                                FolderSectionHeader(
-                                    group: group,
-                                    isCollapsed: collapsed.contains(group.id)
-                                ) {
-                                    toggleFolder(group.id)
-                                }
-                                .equatable()
-                            }
-                        }
+                    if uiTheme != .workspaceBento {
+                        ThemedProviderFilterBar(
+                            options: filterOptions,
+                            selectedId: filterIdBinding,
+                            palette: palette
+                        )
+                    }
+
+                    if filteredConversations.isEmpty {
+                        emptyStateCard
                     } else {
-                        Section(pinnedConversations.isEmpty ? "" : "最近会话") {
-                            ForEach(unpinnedConversations) { conv in
-                                conversationLinkRow(conv, showFolder: true, isPinned: false)
+                        if !pinnedConversations.isEmpty {
+                            pinnedSectionCard
+                        }
+
+                        switch uiTheme {
+                        case .modularCards:
+                            if groupByFolder {
+                                let collapsed = collapsedFolders
+                                ForEach(folderGroups) { group in
+                                    ModularFolderCardView(
+                                        group: group,
+                                        isCollapsed: collapsed.contains(group.id),
+                                        palette: palette,
+                                        onToggle: { toggleFolder(group.id) },
+                                        onNewInFolder: { path in openNewConversation(initialCwd: path) },
+                                        onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) }
+                                    ) { conv in
+                                        conversationActionRow(conv, showFolder: false, isPinned: false)
+                                    }
+                                }
+                            } else {
+                                flatConversationListCard(
+                                    title: pinnedConversations.isEmpty ? nil : "最近会话",
+                                    conversations: unpinnedConversations
+                                )
+                            }
+
+                        case .workspaceBento:
+                            if groupByFolder && !folderGroups.isEmpty {
+                                WorkspaceBentoFolderGrid(
+                                    groups: folderGroups,
+                                    selectedGroupId: $selectedBentoFolderId,
+                                    showAllFolders: $showAllBentoFolders,
+                                    palette: palette,
+                                    onNewInFolder: { path in openNewConversation(initialCwd: path) },
+                                    onOpenFiles: { path in openProjectFiles(initialPath: path, tab: .files) },
+                                    onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) }
+                                )
+                            }
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 8) {
+                                    Text(activeBentoGroup?.name ?? "会话列表")
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text("\(bentoStreamConversations.count)")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(palette.elevated, in: Capsule())
+                                    Spacer()
+                                }
+
+                                ThemedProviderFilterBar(
+                                    options: filterOptions,
+                                    selectedId: filterIdBinding,
+                                    palette: palette
+                                )
+
+                                ForEach(bentoStreamConversations) { conv in
+                                    conversationActionRow(
+                                        conv,
+                                        showFolder: activeBentoGroup == nil,
+                                        isPinned: false,
+                                        showEngineChip: true
+                                    )
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .background(palette.card, in: RoundedRectangle(cornerRadius: palette.rowRadius, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: palette.rowRadius, style: .continuous)
+                                            .stroke(
+                                                conv.pendingApprovalCount > 0 ? Color.orange.opacity(0.42) : palette.border,
+                                                lineWidth: conv.pendingApprovalCount > 0 ? 1.0 : 0.8
+                                            )
+                                    )
+                                    .shadow(color: palette.shadow, radius: 6, y: 2)
+                                }
+                            }
+
+                        case .ideTree:
+                            if groupByFolder {
+                                let collapsed = collapsedFolders
+                                ForEach(folderGroups) { group in
+                                    IDETreeFolderGroupView(
+                                        group: group,
+                                        isCollapsed: collapsed.contains(group.id),
+                                        palette: palette,
+                                        onToggle: { toggleFolder(group.id) },
+                                        onNewInFolder: { path in openNewConversation(initialCwd: path) },
+                                        onOpenGit: { path in openProjectFiles(initialPath: path, tab: .git) }
+                                    ) { conv in
+                                        conversationActionRow(conv, showFolder: false, isPinned: false)
+                                    }
+                                }
+                            } else {
+                                VStack(spacing: 8) {
+                                    ForEach(unpinnedConversations) { conv in
+                                        let hasPending = conv.pendingApprovalCount > 0
+                                        conversationActionRow(conv, showFolder: true, isPinned: false)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 10)
+                                            .background(
+                                                hasPending
+                                                    ? (palette.isDark ? Color.orange.opacity(0.08) : Color.orange.opacity(0.06))
+                                                    : palette.card,
+                                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                    .stroke(hasPending ? Color.orange.opacity(0.45) : palette.border, lineWidth: 0.85)
+                                            )
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 76)
             }
-            .listStyle(.insetGrouped)
+            .background(palette.canvas.ignoresSafeArea())
+            .overlay(alignment: .bottom) {
+                SlimFloatingTabBar(
+                    selectedTab: $selectedTab,
+                    pendingCount: pendingActionCount,
+                    palette: palette
+                )
+            }
             .animation(nil, value: store.conversations)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索会话、项目或消息")
             .navigationBarTitleDisplayMode(.inline)
@@ -349,21 +473,24 @@ struct ConversationsView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        groupByFolder.toggle()
+                        withAnimation(.snappy(duration: 0.22)) {
+                            groupByFolder.toggle()
+                        }
                     } label: {
                         Image(systemName: groupByFolder ? "folder.fill" : "clock")
                             .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(palette.accent)
                     }
                     .accessibilityLabel(groupByFolder ? "切换为按时间排序" : "切换为按项目分组")
                 }
                 ToolbarItem(placement: .principal) {
-                    GlobalConnectionStrip(store: store) {
+                    GlobalConnectionStrip(store: store, palette: palette) {
                         selectedTab = 2
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        showProjectFilesSheet = true
+                        openProjectFiles(initialPath: activeBentoGroup?.primaryProjectPath)
                     } label: {
                         Image(systemName: "doc.text.magnifyingglass")
                             .symbolRenderingMode(.hierarchical)
@@ -372,11 +499,12 @@ struct ConversationsView: View {
                     .disabled(store.activeProfile == nil)
 
                     Button {
-                        showNewConversationSheet = true
+                        openNewConversation(initialCwd: activeBentoGroup?.primaryProjectPath)
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
                             .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(palette.accent)
                     }
                     .disabled(store.activeProfile == nil)
                 }
@@ -388,6 +516,7 @@ struct ConversationsView: View {
             }
             .task(id: store.activeProfile?.id) {
                 filter = .all
+                selectedBentoFolderId = nil
                 guard store.activeProfile != nil else { return }
                 // 切换设备即发起 HTTP 刷新，不等待实时连接建立。
                 async let stateTask: Void = store.refreshAll()
@@ -411,13 +540,14 @@ struct ConversationsView: View {
             .sheet(isPresented: $showNewConversationSheet) {
                 NewConversationSheet(
                     store: store,
-                    defaultProvider: AgentProvider(rawValue: filter.rawValue) ?? store.agents.defaultProvider
+                    defaultProvider: AgentProvider(rawValue: filter.rawValue) ?? store.agents.defaultProvider,
+                    initialCwd: newConversationInitialCwd
                 ) { created in
                     navigatedConversation = created
                 }
             }
             .sheet(isPresented: $showProjectFilesSheet) {
-                ProjectFilesSheet(store: store, initialPath: nil)
+                ProjectFilesSheet(store: store, initialPath: projectFilesInitialPath, initialTab: projectFilesInitialTab)
             }
             .sheet(item: $quotaSheetTab) { tab in
                 QuotaDetailSheet(
@@ -440,6 +570,107 @@ struct ConversationsView: View {
         }
     }
 
+    private var emptyStateCard: some View {
+        let emptyTitle: String = if !searchText.isEmpty {
+            "没有匹配的会话"
+        } else {
+            switch filter {
+            case .codex: "暂无 Codex 会话"
+            case .claude: "暂无 Claude Code 会话"
+            case .deepseek: "暂无 DeepSeek 会话"
+            default: "暂无活跃会话"
+            }
+        }
+        return ContentUnavailableView(
+            emptyTitle,
+            systemImage: searchText.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass",
+            description: Text(searchText.isEmpty
+                              ? "连接电脑后会自动同步已启用的 Agent 会话，或点击右上角 + 发起新任务。"
+                              : "换个关键词试试，或清空搜索条件。")
+        )
+        .padding(.vertical, 36)
+        .frame(maxWidth: .infinity)
+        .background(palette.card, in: RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.8)
+        )
+    }
+
+    private var pinnedSectionCard: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "pin.fill")
+                    .font(.caption2.bold())
+                    .foregroundStyle(palette.accent)
+                Text("已置顶")
+                    .font(.caption.bold())
+                    .foregroundStyle(.primary)
+                Text("\(pinnedConversations.count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), in: Capsule())
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(palette.elevated)
+
+            Divider().overlay(palette.hairline)
+
+            VStack(spacing: 0) {
+                ForEach(Array(pinnedConversations.enumerated()), id: \.element.id) { idx, conv in
+                    conversationActionRow(conv, showFolder: true, isPinned: true)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    if idx < pinnedConversations.count - 1 {
+                        Divider()
+                            .overlay(palette.hairline)
+                            .padding(.leading, 59)
+                    }
+                }
+            }
+            .background(palette.card)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+                .stroke(palette.accent.opacity(0.24), lineWidth: 0.9)
+        )
+        .shadow(color: palette.shadow, radius: 6, y: 2)
+    }
+
+    private func flatConversationListCard(title: String?, conversations: [ConversationSummary]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let title {
+                Text(title)
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(conversations.enumerated()), id: \.element.id) { idx, conv in
+                    conversationActionRow(conv, showFolder: true, isPinned: false)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    if idx < conversations.count - 1 {
+                        Divider()
+                            .overlay(palette.hairline)
+                            .padding(.leading, 59)
+                    }
+                }
+            }
+            .background(palette.card, in: RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+                    .stroke(palette.border, lineWidth: 0.8)
+            )
+            .shadow(color: palette.shadow, radius: 6, y: 2)
+        }
+    }
+
     private func cleanupLocalConversationState(_ convId: String) {
         var pins = pinnedIds
         if pins.remove(convId) != nil {
@@ -455,49 +686,45 @@ struct ConversationsView: View {
     }
 
     @ViewBuilder
-    private func conversationLinkRow(_ conv: ConversationSummary, showFolder: Bool, isPinned: Bool) -> some View {
-        NavigationLink {
-            ConversationDetailView(store: store, draftStore: draftStore, conversation: conv)
+    private func conversationActionRow(
+        _ conv: ConversationSummary,
+        showFolder: Bool,
+        isPinned: Bool,
+        showEngineChip: Bool = false
+    ) -> some View {
+        Button {
+            navigatedConversation = conv
         } label: {
             ConversationRowView(
                 conversation: conv,
                 showFolder: showFolder,
+                showEngineChip: showEngineChip,
+                theme: uiTheme,
+                isDark: palette.isDark,
                 draftPreview: draftStore.draftPreview(hostId: store.activeProfile?.id, conversationId: conv.id),
                 unavailableReason: unavailableReason(for: conv, store: store)
             )
             .equatable()
+            .contentShape(Rectangle())
         }
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                togglePin(conv.id)
-            } label: {
-                Label(isPinned ? "取消置顶" : "置顶", systemImage: isPinned ? "pin.slash" : "pin.fill")
-            }
-            .tint(.indigo)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button {
-                pendingDeleteConversation = conv
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-            .tint(.red)
-            Button {
-                Task {
-                    if await store.archiveConversation(id: conv.id) {
-                        cleanupLocalConversationState(conv.id)
-                    }
-                }
-            } label: {
-                Label("归档", systemImage: "archivebox.fill")
-            }
-            .tint(.orange)
-        }
+        .buttonStyle(.plain)
         .contextMenu {
             Button {
                 togglePin(conv.id)
             } label: {
                 Label(isPinned ? "取消置顶" : "置顶会话", systemImage: isPinned ? "pin.slash" : "pin")
+            }
+            if let path = conv.projectPath, !path.isEmpty {
+                Button {
+                    openProjectFiles(initialPath: path, tab: .files)
+                } label: {
+                    Label("查看项目文件", systemImage: "doc.text.magnifyingglass")
+                }
+                Button {
+                    openProjectFiles(initialPath: path, tab: .git)
+                } label: {
+                    Label("查看 Git 提交记录", systemImage: "clock.arrow.circlepath")
+                }
             }
             Button {
                 Task {
@@ -524,7 +751,7 @@ struct ConversationsView: View {
     }
 
     private func toggleFolder(_ id: String) {
-        withAnimation(.snappy(duration: 0.2)) {
+        withAnimation(.snappy(duration: 0.22)) {
             var set = collapsedFolders
             if set.contains(id) { set.remove(id) } else { set.insert(id) }
             collapsedFoldersRaw = encodeIdSet(set)
@@ -532,134 +759,9 @@ struct ConversationsView: View {
     }
 }
 
-private struct ConversationsTopControls: View {
-    @Bindable var store: ApprovalStore
-    @Binding var filter: ProviderFilter
-    @Binding var selectedTab: Int
-    @AppStorage("serviceStatusExpanded") private var serviceStatusExpanded = false
-    let onOpenQuota: (QuotaProviderTab) -> Void
-
-    private var pendingActionCount: Int {
-        store.pendingApprovals.count + store.pendingQuestions.count
-    }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            if pendingActionCount > 0 {
-                Button {
-                    selectedTab = 1
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.orange)
-                        Text("\(pendingActionCount) 项操作等待你的确认")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text("去处理")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.orange)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.orange)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(.orange.opacity(0.35), lineWidth: 0.75)
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-
-            if store.activeProfile != nil {
-                CompactQuotaBar(
-                    usage: store.quotaUsage,
-                    isLoading: store.isLoadingQuota,
-                    agents: store.agents,
-                    onTap: onOpenQuota
-                )
-            }
-
-            DisclosureGroup(isExpanded: $serviceStatusExpanded) {
-                VStack(alignment: .leading, spacing: 7) {
-                if case .connected = store.connectionState {
-                    if store.agents.enabled.contains(.antigravity) {
-                        serviceStatus("Antigravity", detail: "已连接电脑 · 桌面服务待验证", unavailable: false)
-                    }
-                    if store.agents.enabled.contains(.codex) {
-                        serviceStatus("Codex", detail: store.codexAvailable
-                            ? (store.codexDesktopAvailable == false ? "CLI 已识别 · 桌面未检测到" : (store.codexDesktopAvailable == true ? "CLI / 桌面已识别" : "CLI 已识别 · 桌面待验证"))
-                            : "尚未检测到 CLI", unavailable: !store.codexAvailable || store.codexDesktopAvailable == false)
-                    }
-                    if store.agents.enabled.contains(.deepseek) {
-                        serviceStatus("DeepSeek", detail: store.deepseekAvailable ? "CLI 已识别" : "尚未检测到 · 请检查电脑端 Harness", unavailable: !store.deepseekAvailable)
-                    }
-                    if store.agents.enabled.contains(.claude) {
-                        serviceStatus("Claude Code", detail: store.claudeAvailable ? "CLI 已识别" : "尚未检测到 CLI", unavailable: !store.claudeAvailable)
-                    }
-                    Text("检测仅供参考，不拦截发送；实际结果以发送响应为准。")
-                        .font(.caption2).foregroundStyle(.secondary)
-                } else {
-                    Label("实时连接未就绪 · 可尝试发送，失败保留草稿", systemImage: "wifi.slash")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                }
-                .padding(.top, 6)
-            } label: {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("发送服务状态").font(.caption.weight(.semibold))
-                    Spacer(minLength: 6)
-                    Text(serviceStatusSummary)
-                        .font(.caption2)
-                        .foregroundStyle(hasUnavailableService ? Color.orange : Color.secondary)
-                        .multilineTextAlignment(.trailing)
-                }
-            }
-            .tint(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-
-            Picker("AI 过滤", selection: $filter) {
-                ForEach([ProviderFilter.all] + store.agents.enabled.compactMap { ProviderFilter(rawValue: $0.rawValue) }) { option in
-                    Text(option.label).tag(option)
-                }
-            }
-            .pickerStyle(.segmented)
-        }
-    }
-    private var hasUnavailableService: Bool {
-        guard case .connected = store.connectionState else { return true }
-        return (store.agents.enabled.contains(.codex) && (!store.codexAvailable || store.codexDesktopAvailable == false))
-            || (store.agents.enabled.contains(.claude) && !store.claudeAvailable)
-            || (store.agents.enabled.contains(.deepseek) && !store.deepseekAvailable)
-    }
-
-    private var serviceStatusSummary: String {
-        guard case .connected = store.connectionState else { return "连接待确认 · 可尝试发送" }
-        return hasUnavailableService ? "部分能力待确认" : "已连接 · 部分能力待验证"
-    }
-
-    private func serviceStatus(_ name: String, detail: String, unavailable: Bool) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: unavailable ? "exclamationmark.triangle.fill" : "info.circle")
-                .foregroundStyle(unavailable ? Color.orange : Color.secondary)
-            Text(name).fontWeight(.medium)
-            Spacer(minLength: 4)
-            Text(detail).foregroundStyle(unavailable ? Color.orange : Color.secondary)
-                .multilineTextAlignment(.trailing)
-        }
-        .font(.caption)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 private struct GlobalConnectionStrip: View {
     @Bindable var store: ApprovalStore
+    let palette: ThemePalette
     let onTap: () -> Void
 
     private var dotColor: Color {
@@ -679,6 +781,7 @@ private struct GlobalConnectionStrip: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: 7, height: 7)
+                .shadow(color: dotColor.opacity(palette.isDark ? 0.65 : 0.3), radius: 2.5)
             Text(displayHostName)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
@@ -689,7 +792,7 @@ private struct GlobalConnectionStrip: View {
             if store.rules?.autoApproveSafe == true {
                 Image(systemName: "bolt.shield.fill")
                     .font(.system(size: 10))
-                    .foregroundStyle(.indigo)
+                    .foregroundStyle(palette.accent)
             }
             if !store.savedProfiles.isEmpty {
                 Image(systemName: "chevron.up.chevron.down")
@@ -697,9 +800,10 @@ private struct GlobalConnectionStrip: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Color(.secondarySystemGroupedBackground).opacity(0.85), in: Capsule())
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5.5)
+        .background(palette.card, in: Capsule())
+        .overlay(Capsule().stroke(palette.border, lineWidth: 0.8))
     }
 
     var body: some View {
@@ -877,6 +981,7 @@ private struct DeleteConversationSheet: View {
 private struct NewConversationSheet: View {
     @Bindable var store: ApprovalStore
     let defaultProvider: AgentProvider
+    var initialCwd: String? = nil
     let onCreated: (ConversationSummary) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -1202,8 +1307,12 @@ private struct NewConversationSheet: View {
                 selectedModel = ModelPreferenceStore.lastModel(forProvider: defaultProvider)
                 if target == .desktop && selectedModel.hasSuffix(":fast") { selectedModel.removeLast(5) }
                 await store.refreshModelsAndWorkspaces()
-                if cwd.isEmpty, let first = quickFolders.first {
-                    cwd = first.path
+                if cwd.isEmpty {
+                    if let initialCwd, !initialCwd.isEmpty {
+                        cwd = initialCwd
+                    } else if let first = quickFolders.first {
+                        cwd = first.path
+                    }
                 }
             }
             .sheet(isPresented: $showProjects) {
@@ -1400,72 +1509,23 @@ private struct FolderPickerSheet: View {
     }
 }
 
-// MARK: - Folder Header & Conversation Row
-
-private struct FolderSectionHeader: View, @MainActor Equatable {
-    let group: ConversationGroup
-    let isCollapsed: Bool
-    let onToggle: () -> Void
-
-    static func == (lhs: FolderSectionHeader, rhs: FolderSectionHeader) -> Bool {
-        lhs.group == rhs.group && lhs.isCollapsed == rhs.isCollapsed
-    }
-
-    var body: some View {
-        Button(action: onToggle) {
-            HStack(spacing: 7) {
-                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                    .font(.caption2.bold())
-                    .foregroundStyle(.secondary)
-                Image(systemName: group.id == ConversationGroup.recentID ? "clock.fill" :
-                        (group.id == ConversationGroup.otherID ? "tray.fill" : "folder.fill"))
-                    .font(.caption)
-                    .foregroundStyle(group.id == ConversationGroup.otherID ? Color.secondary : Color.blue)
-                Text(group.name)
-                    .font(.caption.bold())
-                    .foregroundStyle(.primary)
-                    .textCase(nil)
-                Text("\(group.conversations.count)")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Color.secondary.opacity(0.14), in: Capsule())
-                    .foregroundStyle(.secondary)
-                if group.hasRunning {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(.blue)
-                            .frame(width: 5, height: 5)
-                        Text("运行中")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.blue)
-                    }
-                }
-                if group.pendingApprovalCount > 0 {
-                    Text("\(group.pendingApprovalCount) 待审")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(.orange.opacity(0.2), in: Capsule())
-                        .foregroundStyle(.orange)
-                }
-                Spacer()
-            }
-            .padding(.vertical, 2)
-        }
-        .buttonStyle(.plain)
-    }
-}
+// MARK: - Conversation Row
 
 struct ConversationRowView: View, @MainActor Equatable {
     let conversation: ConversationSummary
     var showFolder: Bool = true
+    var showEngineChip: Bool = false
+    var theme: AppUITheme = .modularCards
+    var isDark: Bool = false
     var draftPreview: String? = nil
     var unavailableReason: String? = nil
 
     static func == (lhs: ConversationRowView, rhs: ConversationRowView) -> Bool {
         lhs.conversation == rhs.conversation &&
         lhs.showFolder == rhs.showFolder &&
+        lhs.showEngineChip == rhs.showEngineChip &&
+        lhs.theme == rhs.theme &&
+        lhs.isDark == rhs.isDark &&
         lhs.draftPreview == rhs.draftPreview &&
         lhs.unavailableReason == rhs.unavailableReason
     }
@@ -1473,17 +1533,26 @@ struct ConversationRowView: View, @MainActor Equatable {
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
             ZStack {
-                Circle()
-                    .fill(providerTint.opacity(0.14))
-                    .frame(width: 34, height: 34)
-                Image(systemName: providerIcon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(providerTint)
-                Circle()
-                    .fill(stateColor)
-                    .frame(width: 9, height: 9)
-                    .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
-                    .offset(x: 12, y: 12)
+                if theme == .ideTree {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(providerTint.opacity(isDark ? 0.18 : 0.13))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: providerIcon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(providerTint)
+                } else {
+                    Circle()
+                        .fill(providerTint.opacity(isDark ? 0.18 : 0.14))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: providerIcon)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(providerTint)
+                    Circle()
+                        .fill(stateColor)
+                        .frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(isDark ? Color(red: 0.10, green: 0.11, blue: 0.14) : Color.white, lineWidth: 1.5))
+                        .offset(x: 12, y: 12)
+                }
             }
             .padding(.top, 2)
 
@@ -1491,26 +1560,37 @@ struct ConversationRowView: View, @MainActor Equatable {
                 HStack(spacing: 6) {
                     Text(conversation.title)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: 4)
                     if conversation.pendingApprovalCount > 0 {
                         Text("\(conversation.pendingApprovalCount) 待审")
                             .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(.orange.opacity(0.2), in: Capsule())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(.orange.opacity(isDark ? 0.24 : 0.18), in: Capsule())
                             .foregroundStyle(.orange)
                     } else if conversation.runState == .running {
-                        HStack(spacing: 3) {
-                            ProgressView()
-                                .controlSize(.mini)
+                        HStack(spacing: 4) {
+                            if theme == .modularCards {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
                             Text("运行中")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.blue)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(theme == .ideTree ? Color.cyan : Color.blue)
                         }
+                        .padding(.horizontal, theme == .modularCards ? 0 : 7)
+                        .padding(.vertical, theme == .modularCards ? 0 : 2)
+                        .background(
+                            theme == .modularCards
+                                ? Color.clear
+                                : (theme == .ideTree ? Color.cyan : Color.blue).opacity(isDark ? 0.18 : 0.12),
+                            in: Capsule()
+                        )
                     } else {
                         Text(compactRelativeTime(conversation.updatedAt))
-                            .font(.caption2)
+                            .font(theme == .ideTree ? .system(size: 11, design: .monospaced) : .caption2)
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -1529,7 +1609,7 @@ struct ConversationRowView: View, @MainActor Equatable {
                     Text(stripMarkdownForPreview(preview))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(theme == .ideTree ? 1 : 2)
                 }
 
                 if let unavailableReason {
@@ -1539,15 +1619,40 @@ struct ConversationRowView: View, @MainActor Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if showFolder {
-                    Label(conversation.groupDisplayName, systemImage: "folder")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                if showFolder || showEngineChip {
+                    HStack(spacing: 6) {
+                        if showFolder {
+                            Label(conversation.groupDisplayName, systemImage: "folder.fill")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.05), in: Capsule())
+                        }
+                        if showEngineChip {
+                            Text(providerBadgeLabel)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.05), in: Capsule())
+                        }
+                    }
+                    .padding(.top, 2)
                 }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 1)
+    }
+
+    private var providerBadgeLabel: String {
+        switch conversation.effectiveProvider {
+        case .codex: "Codex"
+        case .claude: "Claude"
+        case .deepseek: "DeepSeek"
+        case .antigravity: "AGY"
+        }
     }
 
     private var providerIcon: String {
@@ -1754,8 +1859,14 @@ struct ConversationDetailView: View {
     @Bindable var store: ApprovalStore
     @Bindable var draftStore: ChatDraftStore
     let conversation: ConversationSummary
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
     @FocusState private var composerFocused: Bool
     @State private var pendingPrompt: String?
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     private func editPrompt(_ text: String) {
         if !currentDraft.text.isEmpty && currentDraft.text != text {
@@ -1810,6 +1921,7 @@ struct ConversationDetailView: View {
     @State private var showQuotaSheet = false
     @State private var showInlineQuota = false
     @State private var showProjectFiles = false
+    @State private var projectFilesTab: ProjectBrowserTab = .files
     @State private var showSkillPicker = false
     @State private var insertedSkill: SkillOption?
 
@@ -2464,10 +2576,10 @@ struct ConversationDetailView: View {
                     .lineLimit(1...5)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                    .background(palette.card, in: RoundedRectangle(cornerRadius: 18))
                     .overlay(
                         RoundedRectangle(cornerRadius: 18)
-                            .stroke(Color.primary.opacity(0.1), lineWidth: 0.75)
+                            .stroke(palette.border, lineWidth: 0.85)
                     )
 
                     let canSend = !openingThread && store.canAttemptSend && currentDraft.hasContent && (liveConversation.runState == .idle || delivery != nil)
@@ -2481,7 +2593,7 @@ struct ConversationDetailView: View {
                         } else {
                             Image(systemName: "arrow.up.circle.fill")
                                 .font(.system(size: 32))
-                                .foregroundStyle(canSend ? Color.indigo : Color.secondary.opacity(0.4))
+                                .foregroundStyle(canSend ? palette.accent : Color.secondary.opacity(0.4))
                         }
                     }
                     .disabled(isSending || !canSend)
@@ -2496,10 +2608,10 @@ struct ConversationDetailView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
             }
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) { Divider() }
+            .background(palette.isDark ? AnyShapeStyle(palette.elevated.opacity(0.96)) : AnyShapeStyle(.ultraThinMaterial))
+            .overlay(alignment: .top) { Divider().overlay(palette.hairline) }
         }
-        .background(Color(.systemGroupedBackground))
+        .background(palette.canvas.ignoresSafeArea())
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -2516,13 +2628,24 @@ struct ConversationDetailView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showProjectFiles = true
+                Menu {
+                    Button {
+                        projectFilesTab = .files
+                        showProjectFiles = true
+                    } label: {
+                        Label("查看项目文件", systemImage: "doc.text.magnifyingglass")
+                    }
+                    Button {
+                        projectFilesTab = .git
+                        showProjectFiles = true
+                    } label: {
+                        Label("查看 Git 提交记录", systemImage: "clock.arrow.circlepath")
+                    }
                 } label: {
                     Image(systemName: "doc.text.magnifyingglass")
                         .symbolRenderingMode(.hierarchical)
                 }
-                .accessibilityLabel("查看项目文件")
+                .accessibilityLabel("项目文件与 Git 记录")
             }
         }
         .navigationDestination(item: $branch) { target in
@@ -2550,7 +2673,7 @@ struct ConversationDetailView: View {
             Text("复制已保存的上下文和当前草稿，不自动发送。原任务会继续运行，两个会话可能修改同一目录。")
         }
         .sheet(isPresented: $showProjectFiles) {
-            ProjectFilesSheet(store: store, initialPath: conversation.projectPath)
+            ProjectFilesSheet(store: store, initialPath: conversation.projectPath, initialTab: projectFilesTab)
         }
         .sheet(isPresented: $showSkillPicker) {
             SkillPickerSheet(store: store, provider: conversation.effectiveProvider) { skill in
@@ -3168,7 +3291,13 @@ struct TranscriptItemRow: View, @MainActor Equatable {
     let onEdit: (String) -> Void
     let onBranch: (TranscriptItem) -> Void
     var branchTarget: TranscriptItem? = nil
+    @Environment(\.appUITheme) private var uiTheme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isExpanded = false
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: uiTheme, colorScheme: colorScheme)
+    }
 
     static func == (lhs: TranscriptItemRow, rhs: TranscriptItemRow) -> Bool {
         lhs.item == rhs.item && lhs.branchTarget == rhs.branchTarget
@@ -3294,13 +3423,13 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                             .padding(.vertical, 8)
                             .background(
                                 LinearGradient(
-                                    colors: [Color.indigo, Color.blue],
+                                    colors: [palette.userBubbleStart, palette.userBubbleEnd],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
                                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                             )
-                            .shadow(color: Color.indigo.opacity(0.16), radius: 4, y: 2)
+                            .shadow(color: palette.accent.opacity(palette.isDark ? 0.24 : 0.16), radius: 4, y: 2)
                             .contextMenu {
                                 messageContextMenu
                             }
@@ -3328,7 +3457,7 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                                         isExpanded.toggle()
                                     }
                                     .font(.caption2.bold())
-                                    .foregroundStyle(.indigo)
+                                    .foregroundStyle(palette.accent)
                                 }
                                 Text(item.timestamp, style: .time)
                                     .font(.system(size: 10))
@@ -3336,12 +3465,12 @@ struct TranscriptItemRow: View, @MainActor Equatable {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .background(palette.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.75)
+                                    .stroke(palette.border, lineWidth: 0.8)
                             )
-                            .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
+                            .shadow(color: palette.shadow, radius: 4, y: 1)
                             .contextMenu {
                                 messageContextMenu
                             }

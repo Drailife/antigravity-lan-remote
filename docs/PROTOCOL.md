@@ -346,3 +346,9 @@ Windows 的 Codex 控制端点通过目录枚举发现，避免 Node 对 AF_UNIX
 ### 会话同步范围
 
 iOS 默认同步最近一个月，支持最近三个月、半年、一年或全部。客户端按公历月份计算起点，在 WebSocket 握手和 GET /api/v1/conversations 请求中使用可选请求头 `X-Conversation-Since`（Unix 毫秒，含边界），全部模式省略此头。服务端先按 updatedAt 筛选再应用条数限制，非空闲或有待审批项的会话始终保留。手机对增量更新和旧版主机的返回值同样筛选。设置仅保存在当前手机，切换范围会重新获取快照，不改变归档或删除任何会话。
+
+
+## 只读 Git 提交记录（Git Log & Commit Detail）
+
+- `GET /api/v1/git/log?path=<dir>&limit=30&skip=0`：仅允许读取允许工作区目录内的只读 Git 历史，返回 `{ isGitRepo, repoRoot, name, branch, dirtyCount, commits: [{ hash, shortHash, author, date, subject, refs }], hasMore }`；非 Git 目录返回 `isGitRepo: false`。
+- `GET /api/v1/git/commit?path=<dir>&hash=<sha>`：校验十六进制提交哈希并返回 `{ hash, shortHash, author, date, subject, body, files: [{ path, additions, deletions, binary }], totalAdditions, totalDeletions, diff, diffTruncated }`；自动屏蔽 `.env`、证书私钥等敏感文件的 diff 内容，且差异文本默认截断在 120 KB 以内。

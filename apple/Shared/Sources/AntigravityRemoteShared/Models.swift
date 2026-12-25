@@ -971,3 +971,45 @@ public struct SkillOption: Codable, Sendable, Equatable, Identifiable, Hashable 
         self.featured = featured
     }
 }
+
+public struct GitCommitSummary: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public var id: String { hash }
+    public var hash: String
+    public var shortHash: String
+    public var author: String
+    public var date: String
+    public var subject: String
+    public var refs: [String]
+}
+
+public struct GitLogResponse: Codable, Sendable, Equatable {
+    public var isGitRepo: Bool
+    public var repoRoot: String?
+    public var name: String
+    public var branch: String?
+    public var dirtyCount: Int
+    public var commits: [GitCommitSummary]
+    public var hasMore: Bool
+}
+
+public struct GitChangedFile: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public var id: String { path }
+    public var path: String
+    public var additions: Int
+    public var deletions: Int
+    public var binary: Bool
+}
+
+public struct GitCommitDetail: Codable, Sendable, Equatable {
+    public var hash: String
+    public var shortHash: String
+    public var author: String
+    public var date: String
+    public var subject: String
+    public var body: String
+    public var files: [GitChangedFile]
+    public var totalAdditions: Int
+    public var totalDeletions: Int
+    public var diff: String
+    public var diffTruncated: Bool
+}

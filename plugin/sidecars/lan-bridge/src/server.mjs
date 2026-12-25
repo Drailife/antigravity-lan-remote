@@ -20,6 +20,7 @@ import {
 import { Approvals, redact } from './approvals.mjs';
 import { Conversations } from './conversations.mjs';
 import { MAX_IMAGE_FILE_BYTES, listProjectDirectory, readProjectTextFile } from './files.mjs';
+import { getGitCommitDetail, getGitLog } from './git.mjs';
 import { Notifications } from './notifications.mjs';
 import { Questions } from './questions.mjs';
 import { addresses, advertise } from './bonjour.mjs';
@@ -749,6 +750,21 @@ export class Bridge {
       case 'GET files/list': {
         const extraRoots = (this.conversations.listWorkspaces().workspaces ?? []).map((w) => w.path);
         return listProjectDirectory(url.searchParams.get('path'), { extraRoots });
+      }
+      case 'GET git/log': {
+        const extraRoots = (this.conversations.listWorkspaces().workspaces ?? []).map((w) => w.path);
+        const rawSkip = url.searchParams.get('skip');
+        const skip = rawSkip == null ? 0 : Number(rawSkip);
+        if (!Number.isSafeInteger(skip) || skip < 0) throw invalid('Invalid skip');
+        return getGitLog(url.searchParams.get('path'), {
+          extraRoots,
+          limit: limit(url, 30),
+          skip,
+        });
+      }
+      case 'GET git/commit': {
+        const extraRoots = (this.conversations.listWorkspaces().workspaces ?? []).map((w) => w.path);
+        return getGitCommitDetail(url.searchParams.get('path'), url.searchParams.get('hash'), { extraRoots });
       }
       default:
         throw notFound();

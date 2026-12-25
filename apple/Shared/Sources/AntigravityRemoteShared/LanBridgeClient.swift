@@ -384,6 +384,21 @@ public actor LanBridgeClient {
         try await get(["files", "read"], query: [.init(name: "path", value: path)])
     }
 
+    public func fetchGitLog(path: String, limit: Int = 30, skip: Int = 0) async throws -> GitLogResponse {
+        try await get(["git", "log"], query: [
+            .init(name: "path", value: path),
+            .init(name: "limit", value: String(limit)),
+            .init(name: "skip", value: String(skip))
+        ])
+    }
+
+    public func fetchGitCommitDetail(path: String, hash: String) async throws -> GitCommitDetail {
+        try await get(["git", "commit"], query: [
+            .init(name: "path", value: path),
+            .init(name: "hash", value: hash)
+        ])
+    }
+
     public func revokeDevice(deviceId: String) async throws { _ = try await data("DELETE", ["devices", deviceId]) }
 
     public struct WebSocketTicket: Codable, Sendable, Equatable {

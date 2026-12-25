@@ -85,7 +85,7 @@ export function defaultAllowedProjectRoots(extraRoots = []) {
   ];
 }
 
-function resolveAllowedPath(rawPath, extraRoots = []) {
+export function resolveAllowedPath(rawPath, extraRoots = []) {
   if (!isLocalAbsPath(rawPath)) {
     throw invalid('Invalid file path');
   }

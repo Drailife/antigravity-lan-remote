@@ -5,13 +5,72 @@ struct SettingsView: View {
     @Bindable var store: ApprovalStore
     @Bindable var discovery: BonjourDiscovery
     var watchBridge: PhoneWatchBridge
+    @Binding var selectedTab: Int
+
+    @AppStorage(ThemeStorageKeys.uiTheme) private var uiThemeRaw = AppUITheme.modularCards.rawValue
+    @AppStorage(ThemeStorageKeys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.system.rawValue
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showPairingSheet = false
     @State private var editingNetworkProfile: HostProfile?
 
+    private var selectedTheme: AppUITheme {
+        AppUITheme(rawValue: uiThemeRaw) ?? .modularCards
+    }
+
+    private var selectedAppearance: AppAppearanceMode {
+        AppAppearanceMode(rawValue: appearanceModeRaw) ?? .system
+    }
+
+    private var palette: ThemePalette {
+        ThemePalette.resolve(theme: selectedTheme, colorScheme: colorScheme)
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 10) {
+                            ForEach(AppUITheme.allCases) { theme in
+                                ThemePreviewOptionCard(
+                                    theme: theme,
+                                    isSelected: selectedTheme == theme,
+                                    previewScheme: selectedAppearance.colorScheme ?? colorScheme
+                                ) {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        uiThemeRaw = theme.rawValue
+                                    }
+                                }
+                            }
+                        }
+
+                        Text(selectedTheme.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 6)
+
+                    Picker("显示外观", selection: Binding(
+                        get: { selectedAppearance },
+                        set: { newMode in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            appearanceModeRaw = newMode.rawValue
+                        }
+                    )) {
+                        ForEach(AppAppearanceMode.allCases) { mode in
+                            Label(mode.label, systemImage: mode.icon).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("外观与主题")
+                } footer: {
+                    Text("三套主题均支持浅色与夜间暗黑模式，切换后立即生效。")
+                }
+
                 Section("已绑定设备") {
                     if store.savedProfiles.isEmpty {
                         Text("尚未绑定任何电脑。")
@@ -180,6 +239,16 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+            .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, 76, for: .scrollContent)
+            .background(palette.canvas.ignoresSafeArea())
+            .overlay(alignment: .bottom) {
+                SlimFloatingTabBar(
+                    selectedTab: $selectedTab,
+                    pendingCount: store.pendingApprovals.count + store.pendingQuestions.count,
+                    palette: palette
+                )
             }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showPairingSheet) {
