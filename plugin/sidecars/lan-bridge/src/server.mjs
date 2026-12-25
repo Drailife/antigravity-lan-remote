@@ -180,7 +180,7 @@ export class Bridge {
     this.approvals = new Approvals({
       ...options,
       dataDir: this.dataDir,
-      online: () => this.online().size,
+      online: () => (this.canReachRemote('approval') ? 1 : 0),
       emit,
     });
     this.questions = new Questions({ emit });
@@ -189,6 +189,13 @@ export class Bridge {
     return new Set(
       [...this.peers].filter((p) => !p.closed && p.identity.deviceId).map((p) => p.identity.deviceId)
     );
+  }
+  canReachRemote(eventKind = 'approval') {
+    if (this.online().size > 0) return true;
+    if (!this.auth.devices.length) return false;
+    const { bark } = this.notifications.config;
+    if (!bark?.enabled) return false;
+    return eventKind === 'question' ? Boolean(bark.notifyOnQuestion) : Boolean(bark.notifyOnApproval);
   }
   health() {
     return {
@@ -348,7 +355,12 @@ export class Bridge {
         return json(
           res,
           200,
-          await this.questions.request(input, this.approvals.mode, this.online().size, abort.signal)
+          await this.questions.request(
+            input,
+            this.approvals.mode,
+            this.canReachRemote('question') ? 1 : 0,
+            abort.signal
+          )
         );
       default:
         throw notFound();

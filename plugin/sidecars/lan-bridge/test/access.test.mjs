@@ -200,6 +200,79 @@ test('PreToolUse IPC returns host-specific decisions when offline, at Desk, and 
   assert.deepEqual(bridge.approvals.list(), []);
 });
 
+test('Remote mode queues approvals and questions when WebSocket is offline if Bark push is enabled for paired devices', { timeout: 4000 }, async (t) => {
+  const pushes = [];
+  const { bridge, request, postIPC } = harness(t, {
+    hostName: 'Test Mac',
+    approvalTimeoutMs: 2000,
+    notificationFetchImpl: async (url, options) => {
+      pushes.push({ url, payload: JSON.parse(options.body) });
+      return Response.json({ code: 200 });
+    },
+  });
+  const ip = '10.0.0.2';
+  const { data: pairing } = await request('/api/v1/local/pairing/start', { method: 'POST' });
+  const { data: paired } = await request('/api/v1/pair', {
+    ip,
+    method: 'POST',
+    body: JSON.stringify({
+      pairCode: pairing.code,
+      deviceName: 'Phone',
+      deviceType: 'ios',
+      devicePublicId: 'bark-offline-test',
+    }),
+  });
+  const authHeader = { ip, headers: { authorization: 'Bearer ' + paired.deviceToken } };
+  assert.equal(bridge.online().size, 0);
+
+  // Enable Bark for approvals & questions.
+  assert.equal((await request('/api/v1/local/notifications', {
+    method: 'PUT',
+    body: JSON.stringify({
+      bark: { enabled: true, deviceKey: 'test-key', notifyOnApproval: true, notifyOnQuestion: true },
+    }),
+  })).status, 200);
+  assert.equal((await request('/api/v1/local/mode', {
+    method: 'PUT',
+    body: JSON.stringify({ mode: 'remote' }),
+  })).status, 200);
+
+  // Approval should wait for phone & send Bark push even with 0 active WS peers.
+  const hookPromise = postIPC('hooks/pre-tool-use', {
+    conversationId: 'conv-bark',
+    cwd: '/project',
+    workspacePaths: ['/project'],
+    toolCall: { name: 'run_command', args: { command: 'ssh host ls' } },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const pending = bridge.approvals.list();
+  assert.equal(pending.length, 1);
+  assert.equal(pushes.length, 1);
+
+  // Phone wakes up and approves via REST API.
+  const decide = await request(`/api/v1/approvals/${pending[0].id}/decision`, {
+    ...authHeader,
+    method: 'POST',
+    body: JSON.stringify({ decision: 'allow' }),
+  });
+  assert.equal(decide.status, 200);
+  const hookRes = await hookPromise;
+  assert.equal(hookRes.data.decision, 'allow');
+
+  // Desk mode still defers immediately even when Bark is enabled.
+  assert.equal((await request('/api/v1/local/mode', {
+    method: 'PUT',
+    body: JSON.stringify({ mode: 'desk' }),
+  })).status, 200);
+  const deskRes = await postIPC('hooks/pre-tool-use', {
+    conversationId: 'conv-bark',
+    cwd: '/project',
+    workspacePaths: ['/project'],
+    toolCall: { name: 'run_command', args: { command: 'ssh host ls' } },
+  });
+  assert.deepEqual(deskRes, { status: 200, data: { decision: 'ask', reason: 'Desk mode active' } });
+});
+
 test('notification routes share settings and enforce bearer or loopback access', async (t) => {
   const calls = [];
   const { request } = harness(t, {
