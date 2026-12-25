@@ -2512,29 +2512,34 @@ struct ConversationDetailView: View {
                             }
                             .buttonStyle(.plain)
 
-                            Button {
-                                showSkillPicker = true
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "wand.and.stars")
-                                        .font(.system(size: 10))
-                                    Text(conversation.effectiveProvider == .codex ? "$ Skill" : "/ Skill")
-                                        .font(.caption2.weight(.semibold))
+                            if let project = conversation.projectPath, !project.isEmpty {
+                                Button {
+                                    showProjectFiles = true
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "folder")
+                                            .font(.system(size: 10))
+                                        Text(ConversationSummary.folderLabel(project))
+                                            .font(.caption2.weight(.medium))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                    .overlay(
+                                        Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+                                    )
+                                    .foregroundStyle(.primary)
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(Color.purple.opacity(0.11), in: Capsule())
-                                .overlay(Capsule().stroke(Color.purple.opacity(0.28), lineWidth: 0.6))
-                                .foregroundStyle(.purple)
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 12)
                         .padding(.top, showInlineQuota ? 2 : 7)
                     }
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     let modelPillTint: Color = switch conversation.effectiveProvider {
                     case .deepseek: .cyan
                     case .claude: .orange
@@ -2574,7 +2579,7 @@ struct ConversationDetailView: View {
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.system(size: 9))
                         }
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(modelPillTint.opacity(0.13), in: Capsule())
                         .foregroundStyle(modelPillTint)
@@ -2604,49 +2609,30 @@ struct ConversationDetailView: View {
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(.system(size: 8))
                             }
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 7.5)
                             .padding(.vertical, 4)
                             .background(Color.purple.opacity(0.13), in: Capsule())
                             .foregroundStyle(.purple)
                         }
                     }
 
-                    if let project = conversation.projectPath, !project.isEmpty {
-                        Button {
-                            showProjectFiles = true
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 10))
-                                Text(ConversationSummary.folderLabel(project))
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(Color.secondary.opacity(0.1), in: Capsule())
-                            .foregroundStyle(.secondary)
+                    Button {
+                        showSkillPicker = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 9.5))
+                            Text(conversation.effectiveProvider == .codex ? "$ Skill" : "/ Skill")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 4)
+                        .background(Color.purple.opacity(0.11), in: Capsule())
+                        .overlay(Capsule().stroke(Color.purple.opacity(0.28), lineWidth: 0.6))
+                        .foregroundStyle(.purple)
                     }
-
-                    if !currentDraft.text.isEmpty || !pendingImages.isEmpty {
-                        Button {
-                            showSkillPicker = true
-                        } label: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "wand.and.stars")
-                                    .font(.system(size: 9.5))
-                                Text("/")
-                                    .font(.caption2.bold())
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(Color.purple.opacity(0.12), in: Capsule())
-                            .foregroundStyle(.purple)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .buttonStyle(.plain)
 
                     Spacer(minLength: 4)
 
